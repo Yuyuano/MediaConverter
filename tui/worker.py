@@ -1,0 +1,990 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""TUI 后台业务层：ffmpeg 初始化、媒体探测、单文件/批量转换、命令预览
+
+分层约定（照 ``D:\\局域网扫描\\src\\tui\\worker.py``）：
+
+- 本模块**只做业务**：不 import ``textual``、不碰任何 widget、不调用
+  ``call_from_thread``；UI 线程通过 :class:`Events` 回调拿到进度与日志，
+  由 ``app.py`` 负责投递到界面。
+- 所有函数都是阻塞实现，必须在 ``@work(thread=True)`` 工作线程中调用；
+  唯一例外是纯字符串/路径计算（``output_path`` / ``build_options`` 等），
+  UI 线程可安全直调。
+- 复用 ``core/``：``MediaConverter`` / ``ConvertOptions`` / ``ConversionQueue``
+  / ``validators``；``core/`` 一行不改。
+
+UI 传入的原始值（``ConvertRequest.options``）键名见 :func:`build_options`。
+"""
+
+import logging
+import os
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
+
+from core.constants import AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS
+from core.options import ConvertOptions
+from core.queue import ConversionQueue
+from core.validators import validate_output_dir
+
+from .i18n import t
+
+logger = logging.getLogger('MediaConverter')
+
+# 媒体类型（与 GUI 的页面顺序一致）
+MEDIA_TYPES = ('video', 'image', 'audio')
+
+# 各媒体类型可选输出格式（扩展名，不带点）
+FORMATS: Dict[str, Tuple[str, ...]] = {
+    'video': ('mp4', 'avi', 'mkv', 'mov', 'webm', 'gif'),
+    'image': ('jpg', 'png', 'webp', 'bmp'),
+    'audio': ('mp3', 'wav', 'aac', 'flac', 'ogg', 'wma', 'm4a'),
+}
+
+# 分辨率预设：(取值, 中文, English)
+RESOLUTION_CHOICES: Tuple[Tuple[str, str, str], ...] = (
+    ('', '原始尺寸', 'Original size'),
+    ('4K', '4K (3840×2160)', '4K (3840×2160)'),
+    ('1080p', '1080p (1920×1080)', '1080p (1920×1080)'),
+    ('720p', '720p (1280×720)', '720p (1280×720)'),
+    ('480p', '480p (854×480)', '480p (854×480)'),
+    ('custom', '自定义', 'Custom'),
+)
+
+# 分辨率预设 -> 像素尺寸
+RESOLUTION_PIXELS: Dict[str, Tuple[int, int]] = {
+    '4K': (3840, 2160),
+    '1080p': (1920, 1080),
+    '720p': (1280, 720),
+    '480p': (854, 480),
+}
+
+# 视频编码器：(取值, 中文, English)；空值表示交给 FFmpeg 默认
+CODEC_CHOICES: Tuple[Tuple[str, str, str], ...] = (
+    ('', '自动', 'Auto'),
+    ('libx264', 'H.264 (libx264)', 'H.264 (libx264)'),
+    ('libx265', 'H.265 (libx265)', 'H.265 (libx265)'),
+    ('libvpx-vp9', 'VP9 (libvpx-vp9)', 'VP9 (libvpx-vp9)'),
+    ('mpeg2video', 'MPEG-2', 'MPEG-2'),
+    ('wmv2', 'WMV2', 'WMV2'),
+)
+
+# 编码预设：(取值, 中文, English)
+PRESET_CHOICES: Tuple[Tuple[str, str, str], ...] = (
+    ('', '默认', 'Default'),
+    ('ultrafast', 'ultrafast（最快）', 'ultrafast'),
+    ('veryfast', 'veryfast', 'veryfast'),
+    ('fast', 'fast', 'fast'),
+    ('medium', 'medium', 'medium'),
+    ('slow', 'slow（更小体积）', 'slow'),
+    ('veryslow', 'veryslow（最小体积）', 'veryslow'),
+)
+
+# 音频编码器：(取值, 中文, English)
+AUDIO_CODEC_CHOICES: Tuple[Tuple[str, str, str], ...] = (
+    ('', '自动', 'Auto'),
+    ('aac', 'AAC', 'AAC'),
+    ('libmp3lame', 'MP3 (libmp3lame)', 'MP3 (libmp3lame)'),
+    ('libopus', 'Opus (libopus)', 'Opus (libopus)'),
+    ('libvorbis', 'Vorbis (libvorbis)', 'Vorbis (libvorbis)'),
+    ('flac', 'FLAC', 'FLAC'),
+    ('pcm_s16le', 'PCM 16-bit', 'PCM 16-bit'),
+    ('wmav2', 'WMA v2', 'WMA v2'),
+    ('copy', '复制（不重编码）', 'Copy (no re-encode)'),
+)
+
+# 音频码率选项（空值表示自动）
+AUDIO_BITRATE_CHOICES: Tuple[str, ...] = ('', '64k', '96k', '128k', '192k', '256k', '320k')
+
+# 旋转选项：(取值, 中文, English)
+ROTATE_CHOICES: Tuple[Tuple[str, str, str], ...] = (
+    ('', '不旋转', 'No rotation'),
+    ('90', '顺时针 90°', '90° clockwise'),
+    ('270', '逆时针 90°（270°）', '90° counter-clockwise (270°)'),
+)
+
+# 阶段文案：(中文, English)
+_PHASE_LABELS: Dict[str, Tuple[str, str]] = {
+    'init': ('正在初始化 FFmpeg…', 'Initializing FFmpeg…'),
+    'install': ('正在通过 winget 安装 FFmpeg…', 'Installing FFmpeg via winget…'),
+    'probe': ('正在读取文件信息…', 'Reading file info…'),
+    'convert': ('正在转换…', 'Converting…'),
+    'batch': ('批量转换中…', 'Batch converting…'),
+    'crop': ('正在检测黑边…', 'Detecting crop area…'),
+    'done': ('完成', 'Done'),
+    'cancelled': ('已取消', 'Cancelled'),
+    'failed': ('失败', 'Failed'),
+    'idle': ('就绪', 'Ready'),
+}
+
+
+def phase_label(phase: str) -> str:
+    """
+    返回阶段文案（中英成对）
+
+    Args:
+        phase: 阶段标识（init / probe / convert / batch / crop / done …）
+
+    Returns:
+        str: 当前语言的阶段文案；未知阶段原样返回
+    """
+    pair = _PHASE_LABELS.get(phase)
+    return t(pair[0], pair[1]) if pair else phase
+
+
+@dataclass
+class Events:
+    """工作线程 → UI 的事件回调集合（全部可选，未设置时静默忽略）
+
+    App 在构造时把这些回调包装成 ``call_from_thread`` 投递，因此工作线程
+    只负责「报告发生了什么」，不接触任何 Textual 对象。
+    """
+
+    log: Optional[Callable[[str, str], None]] = None
+    progress: Optional[Callable[[str], None]] = None
+    progress_pct: Optional[Callable[[int], None]] = None
+    eta: Optional[Callable[[str], None]] = None
+    phase: Optional[Callable[[str], None]] = None
+    task_done: Optional[Callable[[int, str, bool], None]] = None
+    all_done: Optional[Callable[[int, int], None]] = None
+
+    def emit_log(self, level: str, message: str) -> None:
+        """上报一行日志（level: info / warning / error）"""
+        if self.log is not None:
+            self.log(level, message)
+
+    def emit_progress(self, line: str) -> None:
+        """上报 FFmpeg 原始进度行"""
+        if self.progress is not None:
+            self.progress(line)
+
+    def emit_pct(self, percent: int) -> None:
+        """上报百分比进度（0-100）"""
+        if self.progress_pct is not None:
+            try:
+                self.progress_pct(max(0, min(100, int(percent))))
+            except (TypeError, ValueError):
+                pass
+
+    def emit_eta(self, text: str) -> None:
+        """上报预计剩余时间"""
+        if self.eta is not None:
+            self.eta(text)
+
+    def emit_phase(self, phase: str) -> None:
+        """上报阶段标识（由 App 转成界面文案）"""
+        if self.phase is not None:
+            self.phase(phase)
+
+    def emit_task_done(self, task_id: int, input_file: str, success: bool) -> None:
+        """上报批量任务完成"""
+        if self.task_done is not None:
+            self.task_done(task_id, input_file, success)
+
+    def emit_all_done(self, success_count: int, total: int) -> None:
+        """上报批量任务全部结束"""
+        if self.all_done is not None:
+            self.all_done(success_count, total)
+
+
+@dataclass
+class ConvertRequest:
+    """一次转换请求（UI → 业务层的纯数据）
+
+    Attributes:
+        input_file: 输入文件绝对/相对路径
+        media_type: video / image / audio
+        output_format: 输出扩展名（不带点）
+        options: UI 原始值字典（见 build_options）
+        output_dir: 输出目录；空 = 与源文件同目录
+        suffix: 输出文件后缀（converted / compressed）
+        output_file: 已确定的输出路径（批量与覆盖确认后填充）；空则自动推导
+    """
+
+    input_file: str
+    media_type: str = 'video'
+    output_format: str = 'mp4'
+    options: Dict[str, object] = field(default_factory=dict)
+    output_dir: str = ''
+    suffix: str = 'converted'
+    output_file: str = ''
+
+
+# ---------------------------------------------------------------- 路径与选项
+
+
+def media_type_of(path: str) -> str:
+    """
+    按扩展名推断媒体类型
+
+    Args:
+        path: 文件路径
+
+    Returns:
+        str: ``video`` / ``image`` / ``audio``；未知扩展名返回空串
+    """
+    ext = Path(str(path)).suffix.lower()
+    if ext in VIDEO_EXTS or ext == '.gif':
+        return 'video'
+    if ext in IMAGE_EXTS:
+        return 'image'
+    if ext in AUDIO_EXTS:
+        return 'audio'
+    return ''
+
+
+def output_dir_for(request: ConvertRequest) -> str:
+    """
+    解析输出目录（非法目录回退到源文件目录）
+
+    Args:
+        request: 转换请求
+
+    Returns:
+        str: 实际使用的输出目录
+    """
+    source = Path(request.input_file)
+    text = str(request.output_dir or '').strip()
+    if not text:
+        return str(source.parent)
+    validated = validate_output_dir(text)
+    return validated if validated else str(source.parent)
+
+
+def is_output_dir_valid(request: ConvertRequest) -> bool:
+    """
+    判断用户填写的输出目录是否合法（空值视为合法＝源目录）
+
+    Args:
+        request: 转换请求
+
+    Returns:
+        bool: True 表示无需回退
+    """
+    text = str(request.output_dir or '').strip()
+    if not text:
+        return True
+    return validate_output_dir(text) is not None
+
+
+def output_path(request: ConvertRequest) -> str:
+    """
+    生成输出文件路径：``<目录>/<原名>_<suffix>.<格式>``
+
+    与 GUI 的命名规则保持一致（``_converted`` / ``_compressed`` 后缀）。
+
+    Args:
+        request: 转换请求（``output_file`` 非空时直接返回）
+
+    Returns:
+        str: 输出文件路径
+    """
+    if request.output_file:
+        return str(request.output_file)
+    source = Path(request.input_file)
+    directory = Path(output_dir_for(request))
+    ext = str(request.output_format or source.suffix.lstrip('.')).lstrip('.').lower()
+    return str(directory / f"{source.stem}_{request.suffix}.{ext}")
+
+
+def unique_path(path: str) -> str:
+    """
+    文件已存在时生成不冲突的新路径（追加 _1、_2 …）
+
+    Args:
+        path: 目标路径
+
+    Returns:
+        str: 不存在的路径（极端情况下返回原路径）
+    """
+    target = Path(path)
+    if not target.exists():
+        return str(target)
+    for index in range(1, 10000):
+        candidate = target.with_name(f"{target.stem}_{index}{target.suffix}")
+        if not candidate.exists():
+            return str(candidate)
+    return str(target)
+
+
+def _to_int(value: object) -> Optional[int]:
+    """
+    宽松转 int（失败或空值返回 None）
+
+    Args:
+        value: 原始值
+
+    Returns:
+        Optional[int]: 转换结果
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return int(float(text))
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_float(value: object) -> Optional[float]:
+    """
+    宽松转 float（失败或空值返回 None）
+
+    Args:
+        value: 原始值
+
+    Returns:
+        Optional[float]: 转换结果
+    """
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _to_text(value: object) -> str:
+    """
+    宽松转去空白字符串
+
+    Args:
+        value: 原始值
+
+    Returns:
+        str: 字符串（None → 空串）
+    """
+    return '' if value is None else str(value).strip()
+
+
+def build_options(converter, request: ConvertRequest) -> ConvertOptions:
+    """
+    把 UI 原始值转换成 ``ConvertOptions``
+
+    先取 ``converter.get_default_opts(format, media_type)`` 作为基线（与 GUI
+    的默认参数一致），再用 UI 里有值的字段覆盖；非法/空值一律忽略，
+    交由 FFmpeg 使用默认行为。
+
+    支持的 options 键（全部为字符串或 bool，空串/None 表示不设置）：
+
+    - 视频：``resolution`` / ``width`` / ``height`` / ``fps`` / ``quality`` /
+      ``bitrate`` / ``codec`` / ``preset`` / ``use_gpu`` / ``start_time`` /
+      ``trim_duration`` / ``audio_codec`` / ``audio_bitrate`` /
+      ``stream_copy`` / ``remove_audio`` / ``rotate`` / ``flip_h`` /
+      ``flip_v`` / ``crop_w`` / ``crop_h`` / ``crop_x`` / ``crop_y``
+    - 图片：``img_quality`` / ``img_width`` / ``img_height``
+    - 音频：``audio_codec`` / ``audio_bitrate``
+
+    Args:
+        converter: MediaConverter 实例（只用于读取默认参数）
+        request: 转换请求
+
+    Returns:
+        ConvertOptions: 可直接交给 ``converter.convert`` 的参数对象
+    """
+    media_type = request.media_type if request.media_type in MEDIA_TYPES else 'video'
+    try:
+        opts = converter.get_default_opts(request.output_format, media_type)
+    except (AttributeError, TypeError, ValueError):
+        opts = ConvertOptions()
+
+    raw = request.options or {}
+
+    if media_type == 'video':
+        resolution = _to_text(raw.get('resolution'))
+        box = RESOLUTION_PIXELS.get(resolution)
+        if box is not None:
+            opts.width, opts.height = box
+        elif resolution == 'custom':
+            width = _to_int(raw.get('width'))
+            height = _to_int(raw.get('height'))
+            if width and width > 0:
+                opts.width = width
+            if height and height > 0:
+                opts.height = height
+
+        fps = _to_float(raw.get('fps'))
+        if fps and fps > 0:
+            opts.fps = int(fps) if fps == int(fps) else fps
+
+        quality = _to_int(raw.get('quality'))
+        if quality is not None and quality >= 0:
+            opts.quality = quality
+
+        bitrate = _to_text(raw.get('bitrate'))
+        if bitrate:
+            opts.bitrate = bitrate
+
+        codec = _to_text(raw.get('codec'))
+        if codec:
+            opts.codec = codec
+
+        preset = _to_text(raw.get('preset'))
+        if preset:
+            opts.preset = preset
+
+        opts.use_gpu = bool(raw.get('use_gpu'))
+
+        start = _to_text(raw.get('start_time'))
+        if start:
+            opts.start_time = start
+        duration = _to_text(raw.get('trim_duration'))
+        if duration:
+            opts.trim_duration = duration
+
+        audio_codec = _to_text(raw.get('audio_codec'))
+        if audio_codec:
+            opts.audio_codec = audio_codec
+        audio_bitrate = _to_text(raw.get('audio_bitrate'))
+        if audio_bitrate:
+            opts.audio_bitrate = audio_bitrate
+
+        opts.stream_copy = bool(raw.get('stream_copy'))
+        opts.remove_audio = bool(raw.get('remove_audio'))
+
+        rotate = _to_text(raw.get('rotate'))
+        if rotate in ('90', '180', '270'):
+            opts.rotate = int(rotate)
+
+        opts.flip_h = bool(raw.get('flip_h'))
+        opts.flip_v = bool(raw.get('flip_v'))
+
+        crop_w = _to_int(raw.get('crop_w'))
+        crop_h = _to_int(raw.get('crop_h'))
+        if crop_w and crop_h and crop_w > 0 and crop_h > 0:
+            opts.crop_w = crop_w
+            opts.crop_h = crop_h
+            opts.crop_x = _to_int(raw.get('crop_x')) or 0
+            opts.crop_y = _to_int(raw.get('crop_y')) or 0
+
+    elif media_type == 'image':
+        quality = _to_int(raw.get('img_quality'))
+        if quality is not None:
+            opts.quality = max(1, min(100, quality))
+        width = _to_int(raw.get('img_width'))
+        height = _to_int(raw.get('img_height'))
+        if width and width > 0:
+            opts.width = width
+        if height and height > 0:
+            opts.height = height
+
+    else:  # audio
+        audio_codec = _to_text(raw.get('audio_codec'))
+        if audio_codec:
+            opts.audio_codec = audio_codec
+        audio_bitrate = _to_text(raw.get('audio_bitrate'))
+        if audio_bitrate:
+            opts.audio_bitrate = audio_bitrate
+
+    directory = str(request.output_dir or '').strip()
+    if directory:
+        opts.output_dir = directory
+
+    return opts
+
+
+# ---------------------------------------------------------------- 业务动作
+
+
+def _set_callbacks(converter, events: Optional[Events]) -> None:
+    """
+    把业务事件接到 converter 的四个回调上
+
+    Args:
+        converter: MediaConverter 实例
+        events: 事件集合；None 时接空回调
+    """
+    if events is None:
+        converter.set_callbacks(
+            on_log=lambda level, message: None,
+            on_progress=lambda line: None,
+            on_progress_pct=lambda percent: None,
+            on_eta=lambda text: None,
+        )
+        return
+    converter.set_callbacks(
+        on_log=lambda level, message: events.emit_log(level, message),
+        on_progress=lambda line: events.emit_progress(line),
+        on_progress_pct=lambda percent: events.emit_pct(percent),
+        on_eta=lambda text: events.emit_eta(text),
+    )
+
+
+def _ensure_ffmpeg(converter, events: Optional[Events]) -> bool:
+    """
+    确保 FFmpeg 已初始化（未找到时上报错误）
+
+    Args:
+        converter: MediaConverter 实例
+        events: 事件集合
+
+    Returns:
+        bool: True 表示可用
+    """
+    if converter.ffmpeg_path:
+        return True
+    if events is not None:
+        events.emit_phase('init')
+    try:
+        return bool(converter.init())
+    except (OSError, RuntimeError, ValueError):
+        logger.error('FFmpeg 初始化异常', exc_info=True)
+        if events is not None:
+            events.emit_log('error', t('FFmpeg 初始化异常，请查看日志',
+                                       'FFmpeg initialization failed, see the log'))
+        return False
+
+
+def bootstrap(converter, events: Optional[Events] = None) -> Dict:
+    """
+    启动初始化：定位 FFmpeg 并检测 GPU 加速能力（阻塞，需在工作线程调用）
+
+    ``converter.init()`` 内部会写日志（FFmpeg 版本 / GPU / CPU 模式），
+    这里临时挂上回调让这些日志进入 TUI 日志面板。
+
+    Args:
+        converter: MediaConverter 实例
+        events: 事件集合
+
+    Returns:
+        Dict: ``ok`` / ``ffmpeg`` / ``gpu_type`` / ``gpu_name``
+    """
+    if events is not None:
+        events.emit_phase('init')
+    try:
+        _set_callbacks(converter, events)
+        ok = bool(converter.init())
+    except (OSError, RuntimeError, ValueError):
+        logger.error('TUI 初始化 FFmpeg 失败', exc_info=True)
+        ok = False
+    finally:
+        converter.reset_callbacks()
+
+    detected = detect_ffmpeg_info()
+    return {
+        'ok': ok,
+        'ffmpeg': converter.ffmpeg_path or detected.get('path'),
+        'source': detected.get('source'),
+        'gpu_type': converter.gpu_type,
+        'gpu_name': converter.gpu_name,
+    }
+
+
+def probe_file(converter, path: str) -> Dict:
+    """
+    读取媒体文件信息（阻塞，需在工作线程调用）
+
+    Args:
+        converter: MediaConverter 实例
+        path: 文件路径
+
+    Returns:
+        Dict: ``get_file_summary`` 结果；文件不存在或类型未知时 ``valid=False``
+    """
+    if not path or not os.path.isfile(path):
+        return {'valid': False, 'reason': 'missing'}
+    if media_type_of(path) == '':
+        return {'valid': False, 'reason': 'unsupported'}
+    # 初始化阶段 ffprobe 可能尚未解析完成：明确回报「未就绪」而不是静默失败
+    if getattr(converter, 'ffprobe_path', None) is None:
+        return {'valid': False, 'reason': 'not-ready'}
+    try:
+        info = converter.get_file_summary(path)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        logger.error('读取媒体信息失败: %s', path, exc_info=True)
+        return {'valid': False, 'reason': 'probe-failed'}
+    if not info or not info.get('valid'):
+        return {'valid': False, 'reason': 'probe-failed'}
+    return info
+
+
+def run_conversion(
+    converter,
+    request: ConvertRequest,
+    events: Optional[Events] = None,
+) -> bool:
+    """
+    执行一次单文件转换（阻塞，需在工作线程调用）
+
+    内部流程：确保 FFmpeg → 构建参数 → 解冻取消状态 → ``converter.convert``。
+    取消（``converter.cleanup()``）会让本次转换返回 False。
+
+    Args:
+        converter: MediaConverter 实例
+        request: 转换请求
+        events: 事件集合
+
+    Returns:
+        bool: 转换是否成功
+    """
+    if events is not None:
+        events.emit_phase('convert')
+    if not _ensure_ffmpeg(converter, events):
+        return False
+
+    try:
+        _set_callbacks(converter, events)
+        converter.reset_cancellation()
+        opts = build_options(converter, request)
+        target = output_path(request)
+        if events is not None:
+            events.emit_log('info', t(
+                f'开始转换: {Path(request.input_file).name} → {Path(target).name}',
+                f'Converting: {Path(request.input_file).name} → {Path(target).name}',
+            ))
+        success = bool(converter.convert(request.input_file, target, opts))
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.error('转换异常: %s', exc, exc_info=True)
+        if events is not None:
+            events.emit_log('error', t(f'转换异常: {exc}', f'Conversion failed: {exc}'))
+        return False
+    finally:
+        converter.reset_callbacks()
+
+    if events is not None:
+        if success:
+            events.emit_log('info', t('转换完成', 'Conversion complete'))
+        else:
+            events.emit_log('error', t('转换失败', 'Conversion failed'))
+    return success
+
+
+def run_batch(
+    converter,
+    requests: Sequence[ConvertRequest],
+    events: Optional[Events] = None,
+    max_workers: int = 2,
+) -> Tuple[int, int]:
+    """
+    执行批量转换（阻塞，需在工作线程调用）
+
+    Args:
+        converter: MediaConverter 实例
+        requests: 转换请求列表（输出路径由 :func:`output_path` 推导）
+        events: 事件集合
+        max_workers: 并发线程数
+
+    Returns:
+        Tuple[int, int]: (成功数, 总数)
+    """
+    tasks = list(requests)
+    if not tasks:
+        return (0, 0)
+    if events is not None:
+        events.emit_phase('batch')
+    if not _ensure_ffmpeg(converter, events):
+        return (0, len(tasks))
+
+    queue = None
+    try:
+        _set_callbacks(converter, events)
+        queue = ConversionQueue(
+            converter,
+            max_workers,
+            on_task_done=(
+                lambda task, ok: events.emit_task_done(task.id, task.input_file, ok)
+            ) if events is not None else None,
+            on_all_done=(
+                lambda done, total: events.emit_all_done(done, total)
+            ) if events is not None else None,
+        )
+        for request in tasks:
+            queue.add_task(request.input_file, output_path(request),
+                           build_options(converter, request))
+        converter.reset_cancellation()
+        results = queue.process()
+    except (OSError, ValueError, RuntimeError) as exc:
+        logger.error('批量转换异常: %s', exc, exc_info=True)
+        if events is not None:
+            events.emit_log('error', t(f'批量转换异常: {exc}',
+                                       f'Batch conversion failed: {exc}'))
+        return (0, len(tasks))
+    finally:
+        converter.reset_callbacks()
+
+    success_count = sum(1 for result in results if result)
+    return (success_count, len(results))
+
+
+def command_preview(converter, request: ConvertRequest) -> Optional[List[str]]:
+    """
+    构建 FFmpeg 命令行（不执行）
+
+    Args:
+        converter: MediaConverter 实例
+        request: 转换请求
+
+    Returns:
+        Optional[List[str]]: 命令行参数列表；参数非法时返回 None
+    """
+    try:
+        opts = build_options(converter, request)
+        return converter.build_command(request.input_file, output_path(request), opts)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        logger.error('构建命令失败', exc_info=True)
+        return None
+
+
+def detect_crop(converter, path: str) -> Optional[Dict]:
+    """
+    自动检测黑边（阻塞，需在工作线程调用）
+
+    Args:
+        converter: MediaConverter 实例
+        path: 视频文件路径
+
+    Returns:
+        Optional[Dict]: ``{'w','h','x','y'}``；检测失败返回 None
+    """
+    try:
+        return converter.detect_crop(path)
+    except (OSError, ValueError, RuntimeError, TypeError):
+        logger.error('黑边检测失败', exc_info=True)
+        return None
+
+
+def history_rows(converter, count: int = 20) -> List[Dict]:
+    """
+    读取最近的转换历史（阻塞，通常很快，可在 UI 线程直调）
+
+    Args:
+        converter: MediaConverter 实例
+        count: 记录条数
+
+    Returns:
+        List[Dict]: 历史记录列表
+    """
+    try:
+        return converter.history.get_recent(count)
+    except (OSError, ValueError, KeyError, TypeError):
+        logger.error('读取历史记录失败', exc_info=True)
+        return []
+
+
+def batch_requests_from_text(
+    text: str,
+    media_type: str,
+    output_format: str,
+    options: Dict[str, object],
+    output_dir: str = '',
+) -> Tuple[List[ConvertRequest], List[str]]:
+    """
+    解析批量输入文本（每行一个文件路径）为请求列表
+
+    Args:
+        text: 多行文本，每行一个文件路径
+        media_type: 媒体类型
+        output_format: 输出扩展名
+        options: UI 原始值字典
+        output_dir: 输出目录
+
+    Returns:
+        Tuple[List[ConvertRequest], List[str]]: (有效请求, 无效路径列表)
+    """
+    requests: List[ConvertRequest] = []
+    invalid: List[str] = []
+    seen = set()
+    for raw_line in str(text or '').splitlines():
+        line = raw_line.strip().strip('"').strip("'")
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        if not os.path.isfile(line):
+            invalid.append(line)
+            continue
+        requests.append(ConvertRequest(
+            input_file=line,
+            media_type=media_type,
+            output_format=output_format,
+            options=dict(options),
+            output_dir=output_dir,
+            suffix='converted',
+        ))
+    return requests, invalid
+
+
+def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
+    """
+    通过 winget 安装 FFmpeg 并重新初始化转换器（阻塞，需在工作线程调用）
+
+    安装过程中的 winget 输出会作为日志行送到 UI；完成后重新探测 FFmpeg
+    （winget 装好的路径不必等新进程 PATH 刷新，探测函数会直接查 WinGet
+    Links / 包目录）。
+
+    Args:
+        converter: MediaConverter 实例
+        events: 事件集合（用于日志/阶段提示）
+
+    Returns:
+        Dict: 与 :func:`bootstrap` 相同结构，另含 ``installed`` 表示 winget 是否成功
+    """
+    from core import ffmpeg_setup
+
+    if events is not None:
+        events.emit_phase('install')
+
+    def _log(line: str) -> None:
+        """把 winget 输出转成界面日志"""
+        if events is not None:
+            events.emit_log('info', line)
+
+    installed = False
+    try:
+        installed = ffmpeg_setup.install_ffmpeg_via_winget(on_log=_log)
+    except (OSError, RuntimeError, ValueError):
+        logger.error('winget 安装 FFmpeg 异常', exc_info=True)
+        installed = False
+
+    if not installed:
+        if events is not None:
+            events.emit_log('error', t(
+                '自动安装 FFmpeg 失败，请手动安装或把 ffmpeg.exe 放到程序目录',
+                'Automatic FFmpeg installation failed; install manually or put '
+                'ffmpeg.exe next to the program',
+            ))
+        return {
+            'ok': False,
+            'installed': False,
+            'ffmpeg': converter.ffmpeg_path,
+            'gpu_type': converter.gpu_type,
+            'gpu_name': converter.gpu_name,
+        }
+
+    # 安装成功后重新探测并初始化（本机优先、内置兜底）
+    result = bootstrap(converter, events)
+    result['installed'] = True
+    return result
+
+
+def ffmpeg_source_label(source: Optional[str]) -> str:
+    """
+    把 FFmpeg 来源标识转成界面文案
+
+    Args:
+        source: ``env`` / ``system`` / ``bundled`` / None
+
+    Returns:
+        str: 当前语言的来源说明
+    """
+    labels = {
+        'env': t('环境变量 FFMPEG_PATH', 'FFMPEG_PATH environment variable'),
+        'system': t('本机已安装', 'Installed on this PC'),
+        'bundled': t('程序内置', 'Bundled with the app'),
+    }
+    return labels.get(str(source), t('未知来源', 'Unknown source'))
+
+
+def detect_ffmpeg_info() -> Dict:
+    """
+    探测 FFmpeg 来源（env / 本机 / 内置），供 UI 展示状态
+
+    Returns:
+        Dict: ``path`` / ``source`` / ``winget``
+    """
+    try:
+        from core import ffmpeg_setup
+
+        return ffmpeg_setup.detect_ffmpeg()
+    except (ImportError, OSError):
+        logger.error('FFmpeg 探测失败', exc_info=True)
+        return {'path': None, 'source': None, 'winget': False}
+
+
+def should_prompt_install() -> bool:
+    """
+    是否需要弹一次「用 winget 安装 FFmpeg」的询问
+
+    Returns:
+        bool: True 表示本机/内置都没有 FFmpeg、winget 可用且从未询问过
+    """
+    try:
+        from core import ffmpeg_setup
+
+        return ffmpeg_setup.should_prompt_install()
+    except (ImportError, OSError):
+        return False
+
+
+def mark_install_prompted(choice: str) -> None:
+    """
+    记录安装询问已发生（保证只提醒一次）
+
+    Args:
+        choice: ``asked`` / ``install`` / ``skipped``
+    """
+    try:
+        from core import ffmpeg_setup
+
+        ffmpeg_setup.mark_prompted(choice)
+    except (ImportError, OSError):
+        logger.warning('记录 FFmpeg 安装询问状态失败', exc_info=True)
+
+
+def winget_available() -> bool:
+    """
+    本机是否可用 winget
+
+    Returns:
+        bool: True 表示可自动安装
+    """
+    try:
+        from core import ffmpeg_setup
+
+        return ffmpeg_setup.winget_available()
+    except (ImportError, OSError):
+        return False
+
+
+def winget_install_hint() -> str:
+    """
+    winget 手动安装命令（给界面展示，便于用户在终端自行安装）
+
+    Returns:
+        str: 可直接复制的命令行
+    """
+    try:
+        from core import ffmpeg_setup
+
+        return 'winget install --id {} -e'.format(ffmpeg_setup.WINGET_PACKAGE_ID)
+    except (ImportError, OSError):
+        return 'winget install --id Gyan.FFmpeg -e'
+
+
+def summary_lines(info: Dict) -> List[Tuple[str, str]]:
+    """
+    把探测结果整理成「键 → 值」展示对（仅格式化，不做本地化）
+
+    Args:
+        info: :func:`probe_file` 返回的信息字典
+
+    Returns:
+        List[Tuple[str, str]]: 键值对（键为固定英文标识，由 UI 本地化）
+    """
+    if not info or not info.get('valid'):
+        return []
+
+    def _round(value, digits=2):
+        try:
+            return round(float(value), digits)
+        except (TypeError, ValueError):
+            return 0
+
+    width = int(info.get('width') or 0)
+    height = int(info.get('height') or 0)
+    duration = _round(info.get('duration') or 0, 1)
+    size_mb = _round(info.get('size_mb') or 0, 2)
+    bitrate = int(info.get('bitrate') or 0) // 1000
+    fps = _round(info.get('fps') or 0, 2)
+    return [
+        ('codec', str(info.get('codec') or '?')),
+        ('resolution', f'{width}×{height}' if width and height else '?'),
+        ('fps', f'{fps}'),
+        ('duration', str(duration)),
+        ('size_mb', f'{size_mb}'),
+        ('bitrate', f'{bitrate}'),
+    ]

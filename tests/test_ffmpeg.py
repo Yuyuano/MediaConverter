@@ -26,8 +26,9 @@ class TestFFmpegManager(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=0, stdout='ffmpeg version 7.0')
         mgr = FFmpegManager()
         mgr.base_dir = Path("/fake")
-        result = mgr.find_ffmpeg()
-        self.assertIsNotNone(result)
+        with patch('core.ffmpeg_setup.candidate_paths', return_value=['/fake/ffmpeg']):
+            result = mgr.find_ffmpeg()
+        self.assertEqual(result, '/fake/ffmpeg')
 
     @patch('subprocess.run')
     @patch('pathlib.Path.exists', return_value=False)
@@ -35,7 +36,8 @@ class TestFFmpegManager(unittest.TestCase):
         mock_run.side_effect = subprocess.SubprocessError()
         mgr = FFmpegManager()
         mgr.base_dir = Path("/fake")
-        result = mgr.find_ffmpeg()
+        with patch('core.ffmpeg_setup.candidate_paths', return_value=[]):
+            result = mgr.find_ffmpeg()
         self.assertIsNone(result)
 
     @patch('subprocess.run')
@@ -141,14 +143,21 @@ class TestFFmpegManager(unittest.TestCase):
 
 
     @patch('subprocess.run')
-    @patch('pathlib.Path.exists', return_value=True)
-    @patch.dict('os.environ', {'FFMPEG_PATH': '/custom/ffmpeg'})
-    def test_find_ffmpeg_env_var(self, mock_exists, mock_run):
+    def test_find_ffmpeg_env_var(self, mock_run):
+        """FFMPEG_PATH 优先于本机与内置版本"""
+        import os
+        import tempfile
+
         mock_run.return_value = MagicMock(returncode=0, stdout='ffmpeg version 7.0')
-        mgr = FFmpegManager()
-        mgr.base_dir = Path("/fake")
-        result = mgr.find_ffmpeg()
-        self.assertIn('custom', result)
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / 'ffmpeg.exe'
+            exe.write_bytes(b'')
+            with patch.dict(os.environ, {'FFMPEG_PATH': tmp}, clear=False), \
+                    patch('core.ffmpeg_setup.system_candidates', return_value=[]):
+                mgr = FFmpegManager()
+                mgr.base_dir = Path("/fake")
+                result = mgr.find_ffmpeg()
+        self.assertIn(tmp, result)
 
 
 if __name__ == '__main__':

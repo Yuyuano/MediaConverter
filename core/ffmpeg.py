@@ -1,5 +1,6 @@
 import os
 import re
+import shutil
 import sys
 import hashlib
 import subprocess
@@ -47,27 +48,29 @@ class FFmpegManager:
         self._hwaccel: Optional[str] = None
 
     def find_ffmpeg(self) -> Optional[str]:
+        """按「env → 本机安装 → 打包内置」的顺序查找可用的 ffmpeg
+
+        本机优先、内置兜底：用户自己装过 FFmpeg 时用本机的（通常更新），
+        没有时回退到随包分发的版本。
+
+        Returns:
+            Optional[str]: 已验证可用的 ffmpeg 路径；找不到返回 None
+        """
         if self.ffmpeg_path and Path(self.ffmpeg_path).exists():
             return self.ffmpeg_path
-        paths = [
-            self.base_dir / "ffmpeg.exe",
-            self.base_dir / "ffmpeg" / "ffmpeg.exe",
-            self.app_dir / "ffmpeg.exe",
-            self.app_dir / "ffmpeg" / "ffmpeg.exe",
-        ]
-        ffmpeg_env = os.environ.get('FFMPEG_PATH', '')
-        if ffmpeg_env:
-            p = Path(ffmpeg_env) / "ffmpeg.exe"
-            if not p.exists():
-                p = Path(ffmpeg_env)
-            if p.exists():
-                paths.insert(0, p)
-        for p in paths:
-            if p.exists() and self._verify(str(p)):
-                self.ffmpeg_path = str(p)
+
+        # 延迟导入：ffmpeg_setup 只依赖 paths，不反向依赖本模块，避免潜在环
+        from .ffmpeg_setup import candidate_paths
+
+        for candidate in candidate_paths():
+            if Path(candidate).exists() and self._verify(candidate):
+                self.ffmpeg_path = str(candidate)
                 self._find_ffprobe()
                 self._verify_ffmpeg_hash()
                 return self.ffmpeg_path
+
+        # 兜底：PATH 中 where ffmpeg（candidate_paths 已含 shutil.which，
+        # 这里保留旧行为以兼容个别 PATH 特殊情况）
         try:
             result = subprocess.run(
                 ['where', 'ffmpeg'], capture_output=True, text=True,
@@ -131,6 +134,11 @@ class FFmpegManager:
             if self._verify_ffprobe(str(probe)):
                 self.ffprobe_path = str(probe)
                 return
+        # PATH 搜索（shutil.which 跨平台；where 兜底旧行为）
+        found = shutil.which('ffprobe')
+        if found and self._verify_ffprobe(found):
+            self.ffprobe_path = found
+            return
         try:
             result = subprocess.run(
                 ['where', 'ffprobe'], capture_output=True, text=True,

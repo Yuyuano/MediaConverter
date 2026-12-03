@@ -1,0 +1,576 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""TUI 界面（headless）测试
+
+用 Textual 的 ``App.run_test()`` 在无终端环境下验证：布局层级、媒体类型切换、
+结果表与过滤、工作线程 → call_from_thread 的投递、转换/批量/取消/预览流程、
+控制台日志闸门。
+
+真实 ffmpeg 探测与转换在各用例里被 patch 或替换为轻量假 converter，
+因此不依赖本机是否安装 FFmpeg。
+"""
+
+import sys
+import tempfile
+import threading
+import unittest
+from contextlib import asynccontextmanager
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+
+from textual.widgets import (  # noqa: E402
+    Button,
+    DataTable,
+    Footer,
+    Header,
+    Input,
+    ProgressBar,
+    RichLog,
+    Select,
+    Static,
+    TabbedContent,
+)
+
+from core.options import ConvertOptions  # noqa: E402
+from tui import log_bridge  # noqa: E402
+from tui.app import (  # noqa: E402
+    BatchModal,
+    CommandModal,
+    InstallFFmpegModal,
+    MediaConverterTUI,
+    OverwriteModal,
+)
+from tui.i18n import configure_language, reset_language  # noqa: E402
+
+BOOTSTRAP_OK = {'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
+                'gpu_type': None, 'gpu_name': ''}
+BOOTSTRAP_FAIL = {'ok': False, 'ffmpeg': None, 'source': None,
+                  'gpu_type': None, 'gpu_name': ''}
+
+
+class FakeConverter:
+    """轻量假 converter：只实现 TUI 用到的公开接口"""
+
+    def __init__(self):
+        self.ffmpeg_path = 'ffmpeg.exe'
+        self.ffprobe_path = 'ffprobe.exe'
+        self.gpu_type = None
+        self.gpu_name = ''
+        self.history = SimpleNamespace(get_recent=lambda count=20: [])
+        self.callbacks = {}
+        self.cleaned = 0
+        self.convert_calls = 0
+
+    def init(self):
+        return True
+
+    def set_callbacks(self, **kwargs):
+        self.callbacks = kwargs
+
+    def reset_callbacks(self):
+        self.callbacks = {}
+
+    def cleanup(self):
+        self.cleaned += 1
+
+    def get_default_opts(self, fmt, media_type='video'):
+        return ConvertOptions()
+
+    def build_command(self, *args, **kwargs):
+        return ['ffmpeg', '-i', 'in.mp4', 'out.mkv']
+
+    def convert(self, *args, **kwargs):
+        self.convert_calls += 1
+        return True
+
+    def detect_crop(self, path):
+        return {'w': 1280, 'h': 720, 'x': 0, 'y': 0}
+
+    def get_file_summary(self, path):
+        return {
+            'valid': True, 'codec': 'h264', 'width': 1920, 'height': 1080,
+            'duration': 12.5, 'size_mb': 2.5, 'bitrate': 2_000_000, 'fps': 30.0,
+        }
+
+
+@asynccontextmanager
+async def _app(size=(120, 40)):
+    """启动 headless App（bootstrap 用假结果，避免真实探测 FFmpeg）"""
+    converter = FakeConverter()
+    app = MediaConverterTUI(converter=converter)
+    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_OK)):
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause()
+            yield app, pilot, converter
+
+
+@asynccontextmanager
+async def _app_no_ffmpeg(prompt: bool = True):
+    """启动 headless App：模拟「本机 + 内置都没有 FFmpeg」的场景"""
+    converter = FakeConverter()
+    converter.ffmpeg_path = None
+    app = MediaConverterTUI(converter=converter)
+    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_FAIL)), \
+            patch('tui.app.should_prompt_install', return_value=prompt), \
+            patch('tui.app.mark_install_prompted') as marked:
+        async with app.run_test(size=(120, 40)) as pilot:
+            await pilot.pause()
+            yield app, pilot, converter, marked
+
+
+async def _wait_until(pilot, predicate, attempts=80, delay=0.05):
+    """轮询等待条件成立（跨线程投递需要事件循环转几圈）"""
+    for _ in range(attempts):
+        if predicate():
+            return True
+        await pilot.pause(delay)
+    return predicate()
+
+
+class TestTuiLayout(unittest.IsolatedAsyncioTestCase):
+    """布局 = Header + 左栏配置 + 右栏(进度 + 日志/结果 TabbedContent) + Footer"""
+
+    def setUp(self):
+        reset_language()
+        configure_language('zh')
+
+    async def test_header_footer_and_body(self):
+        async with _app() as (app, pilot, _converter):
+            self.assertIsNotNone(app.query_one(Header))
+            self.assertIsNotNone(app.query_one(Footer))
+            self.assertIsNotNone(app.query_one('#body'))
+            self.assertIsNotNone(app.query_one('#sidebar'))
+            self.assertIsNotNone(app.query_one('#main'))
+
+    async def test_right_column_progress_and_tabs(self):
+        async with _app() as (app, pilot, _converter):
+            self.assertIsInstance(app.query_one('#progress', ProgressBar), ProgressBar)
+            tabs = app.query_one('#tabs', TabbedContent)
+            panes = {pane.id for pane in app.query('TabPane')}
+            self.assertEqual(panes, {'pane-log', 'pane-result'})
+            self.assertIsNotNone(tabs)
+            self.assertIsInstance(app.query_one('#log', RichLog), RichLog)
+            self.assertIsInstance(app.query_one('#results', DataTable), DataTable)
+
+    async def test_left_column_config_widgets(self):
+        async with _app() as (app, pilot, _converter):
+            for selector in (
+                '#media-type', '#input-file', '#format', '#resolution',
+                '#fps', '#quality', '#bitrate', '#codec', '#preset',
+                '#output-dir', '#btn-convert', '#btn-cancel', '#btn-batch',
+                '#btn-preview',
+            ):
+                self.assertIsNotNone(app.query_one(selector), selector)
+            self.assertTrue(app.query_one('#btn-cancel', Button).disabled)
+
+    async def test_sidebar_content_scrollable_and_not_clipped(self):
+        """回归：左栏参数组曾因容器 height: 1fr 溢出，导致下方选项框被压盖/截断"""
+        async with _app(size=(120, 40)) as (app, pilot, _converter):
+            sidebar = app.query_one('#sidebar')
+            self.assertGreater(
+                sidebar.virtual_size.height, sidebar.size.height,
+                '侧栏内容高于视口时必须可滚动（容器高度不能是 1fr）',
+            )
+            self.assertGreater(sidebar.max_scroll_y, 0)
+
+            video = app.query_one('#video-params')
+            output_dir = app.query_one('#output-dir')
+            button_row = app.query_one('#btn-row')
+            self.assertGreaterEqual(output_dir.region.y, video.region.bottom)
+            self.assertGreater(button_row.region.y, output_dir.region.y)
+
+            # 所有可见控件都必须落在侧栏宽度内（不能被右边界截断）
+            from textual.widgets import Select as _Select
+            for widget in list(app.query(_Select)) + list(app.query(Input)):
+                if widget.display and widget.region.width > 0:
+                    self.assertLessEqual(
+                        widget.region.right, sidebar.region.right,
+                        f'{widget.id} 超出侧栏右边界（会被截断）',
+                    )
+
+            # 滚到底部后按钮可在视口内显示
+            sidebar.scroll_end(animate=False)
+            await pilot.pause(0.2)
+            self.assertGreaterEqual(button_row.region.y, 0)
+            self.assertLessEqual(button_row.region.bottom, app.size.height)
+
+    async def test_console_gate_closed_while_running(self):
+        """App 运行期间控制台日志闸门必须是关闭的（否则日志会覆盖界面）"""
+        async with _app() as (app, pilot, _converter):
+            self.assertFalse(log_bridge.is_console_enabled())
+
+    async def test_runtime_ready_flag_set(self):
+        """后台初始化完成后置位 runtime_ready（探测前置条件）"""
+        async with _app() as (app, pilot, _converter):
+            await _wait_until(pilot, lambda: app._runtime_ready)
+            self.assertTrue(app._runtime_ready)
+
+    async def test_bindings_declared(self):
+        actions = {binding[1] for binding in MediaConverterTUI.BINDINGS}
+        for action in (
+            'convert', 'cancel', 'batch', 'preview', 'probe',
+            'detect_crop', 'focus_filter', 'refresh_history', 'quit',
+        ):
+            self.assertIn(action, actions)
+
+
+class TestTuiInteractions(unittest.IsolatedAsyncioTestCase):
+    """交互行为"""
+
+    def setUp(self):
+        reset_language()
+        configure_language('zh')
+
+    async def test_media_type_switch(self):
+        async with _app() as (app, pilot, _converter):
+            # 默认视频：视频参数可见、图片/音频参数隐藏
+            self.assertTrue(app.query_one('#video-params').display)
+            self.assertFalse(app.query_one('#image-params').display)
+            self.assertFalse(app.query_one('#audio-params').display)
+
+            app.query_one('#media-type', Select).value = 'image'
+            await pilot.pause()
+            self.assertFalse(app.query_one('#video-params').display)
+            self.assertTrue(app.query_one('#image-params').display)
+            self.assertIn(app.query_one('#format', Select).value, ('jpg', 'png', 'webp', 'bmp'))
+
+            app.query_one('#media-type', Select).value = 'audio'
+            await pilot.pause()
+            self.assertTrue(app.query_one('#audio-params').display)
+            self.assertIn(app.query_one('#format', Select).value,
+                          ('mp3', 'wav', 'aac', 'flac', 'ogg', 'wma', 'm4a'))
+
+    async def test_custom_resolution_toggles_size_row(self):
+        async with _app() as (app, pilot, _converter):
+            self.assertFalse(app.query_one('#size-row').display)
+            app.query_one('#resolution', Select).value = 'custom'
+            await pilot.pause()
+            self.assertTrue(app.query_one('#size-row').display)
+
+    async def test_results_table_and_filter(self):
+        async with _app() as (app, pilot, _converter):
+            table = app.query_one('#results', DataTable)
+            app._append_result('10:00:00', 'alpha.mp4', 'MP4', 'alpha_converted.mp4')
+            app._append_result('10:01:00', 'beta.mp4', 'MKV', 'beta_converted.mkv')
+            await _wait_until(pilot, lambda: len(table.rows) == 2)
+
+            app.query_one('#filter', Input).value = 'alpha'
+            await _wait_until(pilot, lambda: len(table.rows) == 1)
+
+            app.query_one('#filter', Input).value = ''
+            await _wait_until(pilot, lambda: len(table.rows) == 2)
+            self.assertEqual(len(table.rows), 2)
+
+    async def test_filter_focus_action(self):
+        async with _app() as (app, pilot, _converter):
+            app.action_focus_filter()
+            await pilot.pause()
+            self.assertEqual(app.focused.id, 'filter')
+            self.assertEqual(app.query_one('#tabs', TabbedContent).active, 'pane-result')
+
+    async def test_worker_thread_updates_ui_via_call_from_thread(self):
+        """后台线程经 _post → call_from_thread 写入日志面板"""
+        async with _app() as (app, pilot, _converter):
+            errors = []
+
+            def worker():
+                try:
+                    app._post('log_line', 'from-worker-thread-XYZ')
+                except Exception as exc:  # noqa: BLE001 - 记录线程内异常供断言
+                    errors.append(exc)
+
+            thread = threading.Thread(target=worker)
+            thread.start()
+            # call_from_thread 会等待事件循环处理，因此不能先 join（会死锁），
+            # 而是让事件循环转起来，线程自然结束
+            log = app.query_one('#log', RichLog)
+
+            def rendered():
+                return ''.join(str(line) for line in log.lines)
+
+            await _wait_until(pilot, lambda: 'from-worker-thread-XYZ' in rendered())
+            thread.join(timeout=5)
+            self.assertFalse(errors, f'工作线程投递异常: {errors}')
+            self.assertIn('from-worker-thread-XYZ', rendered())
+
+    async def test_probe_blocked_while_initializing(self):
+        """初始化未完成时按 i 只提示，不启动探测（避免 ffprobe 未就绪静默失败）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'clip.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app._runtime_ready = False
+                app.query_one('#input-file', Input).value = str(source)
+                with patch('tui.app.probe_file') as probe:
+                    app.action_probe()
+                    await pilot.pause()
+                self.assertFalse(probe.called)
+                self.assertEqual(app._file_info, {})
+
+    async def test_probe_switches_media_type(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'clip.mp3'
+            source.write_bytes(b'')
+            info = {
+                'valid': True, 'codec': 'mp3', 'width': 0, 'height': 0,
+                'duration': 3.2, 'size_mb': 0.1, 'bitrate': 192_000, 'fps': 0,
+            }
+            async with _app() as (app, pilot, _converter):
+                app._runtime_ready = True
+                app.query_one('#input-file', Input).value = str(source)
+                with patch('tui.app.probe_file', return_value=info):
+                    app.action_probe()
+                    await _wait_until(pilot, lambda: bool(app._file_info))
+                self.assertEqual(app._media_type, 'audio')
+                self.assertEqual(app._file_info.get('codec'), 'mp3')
+                self.assertIn('mp3', str(app.query_one('#file-info', Static).content))
+
+    async def test_probe_missing_file_warns(self):
+        async with _app() as (app, pilot, _converter):
+            app.query_one('#input-file', Input).value = 'C:/definitely/missing.mp4'
+            app.action_probe()
+            await pilot.pause()
+            self.assertEqual(app._file_info, {})
+
+
+class TestTuiFlows(unittest.IsolatedAsyncioTestCase):
+    """转换 / 批量 / 取消 / 预览 / 覆盖确认"""
+
+    def setUp(self):
+        reset_language()
+        configure_language('zh')
+
+    async def test_convert_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                with patch('tui.app.run_conversion', return_value=True) as run:
+                    app.action_convert()
+                    await _wait_until(pilot, lambda: not app._busy and run.called)
+                self.assertTrue(run.called)
+                self.assertFalse(app._busy)
+                self.assertIsNone(app._mode)
+                self.assertIsNone(app._pending_request)
+                self.assertGreaterEqual(len(app.query_one('#results', DataTable).rows), 1)
+
+    async def test_convert_requires_existing_input(self):
+        async with _app() as (app, pilot, _converter):
+            app.query_one('#input-file', Input).value = ''
+            app.action_convert()
+            await pilot.pause()
+            self.assertFalse(app._busy)
+            self.assertIsNone(app._pending_request)
+
+    async def test_convert_busy_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                app._busy = True
+                with patch('tui.app.run_conversion', return_value=True) as run:
+                    app.action_convert()
+                    await pilot.pause()
+                self.assertFalse(run.called)
+                app._busy = False
+
+    async def test_overwrite_modal_rename(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            target = Path(tmp) / 'a_converted.mp4'
+            target.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                app.action_convert()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, OverwriteModal)
+                with patch('tui.app.run_conversion', return_value=True) as run:
+                    await pilot.click('#rename')
+                    await _wait_until(pilot, lambda: run.called)
+                self.assertTrue(run.called)
+                request = run.call_args.args[1]
+                self.assertTrue(request.output_file.endswith('_1.mp4'))
+
+    async def test_overwrite_modal_cancel(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            target = Path(tmp) / 'a_converted.mp4'
+            target.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                app.action_convert()
+                await pilot.pause()
+                await pilot.press('escape')
+                await pilot.pause()
+                self.assertIsNone(app._pending_request)
+                self.assertFalse(app._busy)
+
+    async def test_cancel_when_idle_does_not_cleanup(self):
+        async with _app() as (app, pilot, converter):
+            app.action_cancel()
+            await pilot.pause()
+            self.assertEqual(converter.cleaned, 0)
+
+    async def test_cancel_when_busy_cleans_up_in_thread(self):
+        async with _app() as (app, pilot, converter):
+            app._busy = True
+            app._mode = 'single'
+            app.action_cancel()
+            await _wait_until(pilot, lambda: converter.cleaned > 0)
+            self.assertGreaterEqual(converter.cleaned, 1)
+            self.assertTrue(app._cancel_requested)
+            app._busy = False
+
+    async def test_preview_pushes_command_modal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                app.action_preview()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, CommandModal)
+                await pilot.press('escape')
+                await pilot.pause()
+                self.assertNotIsInstance(app.screen, CommandModal)
+
+    async def test_batch_flow(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            files = []
+            for name in ('a.mp4', 'b.mp4'):
+                path = Path(tmp) / name
+                path.write_bytes(b'')
+                files.append(str(path))
+            async with _app() as (app, pilot, _converter):
+                with patch('tui.app.run_batch', return_value=(2, 2)) as run:
+                    app._on_batch_text('\n'.join(files))
+                    await _wait_until(pilot, lambda: run.called and not app._busy)
+                self.assertTrue(run.called)
+                self.assertEqual(app._batch_total, 2)
+                self.assertFalse(app._busy)
+                self.assertEqual(app.query_one('#progress', ProgressBar).total, 2)
+
+    async def test_batch_without_valid_files(self):
+        async with _app() as (app, pilot, _converter):
+            with patch('tui.app.run_batch', return_value=(0, 0)) as run:
+                app._on_batch_text('C:/definitely/missing.mp4')
+                await pilot.pause()
+            self.assertFalse(run.called)
+            self.assertFalse(app._busy)
+
+    async def test_detect_crop_fills_inputs(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                app.action_detect_crop()
+                await _wait_until(pilot, lambda: app.query_one('#crop-w', Input).value == '1280')
+                self.assertEqual(app.query_one('#crop-w', Input).value, '1280')
+                self.assertEqual(app.query_one('#crop-h', Input).value, '720')
+
+    async def test_batch_modal_composes(self):
+        async with _app() as (app, pilot, _converter):
+            app.action_batch()
+            await pilot.pause()
+            self.assertIsInstance(app.screen, BatchModal)
+            await pilot.press('escape')
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, BatchModal)
+
+    async def test_running_state_disables_buttons(self):
+        async with _app() as (app, pilot, _converter):
+            app._set_running(True)
+            await pilot.pause()
+            self.assertTrue(app.query_one('#btn-convert', Button).disabled)
+            self.assertFalse(app.query_one('#btn-cancel', Button).disabled)
+            app._set_running(False)
+            await pilot.pause()
+            self.assertFalse(app.query_one('#btn-convert', Button).disabled)
+            self.assertTrue(app.query_one('#btn-cancel', Button).disabled)
+
+
+class TestTuiFfmpegSetup(unittest.IsolatedAsyncioTestCase):
+    """FFmpeg 缺失时的检测 / 询问 / winget 安装流程"""
+
+    def setUp(self):
+        reset_language()
+        configure_language('zh')
+
+    async def test_missing_ffmpeg_prompts_install_once(self):
+        """本机与内置都没有时弹一次安装询问，并先落盘「已询问」"""
+        async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
+            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            self.assertIsInstance(app.screen, InstallFFmpegModal)
+            self.assertFalse(app._runtime_ready)
+            self.assertIn('asked', [call.args[0] for call in marked.call_args_list])
+
+    async def test_skip_marks_skipped(self):
+        """选择跳过后记录状态（只提醒一次）"""
+        async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
+            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            await pilot.press('escape')
+            await _wait_until(
+                pilot, lambda: 'skipped' in [call.args[0] for call in marked.call_args_list])
+            self.assertIn('skipped', [call.args[0] for call in marked.call_args_list])
+            self.assertFalse(app._runtime_ready)
+
+    async def test_install_choice_runs_worker_and_becomes_ready(self):
+        """选择安装 → 后台安装 → 成功后进入就绪状态"""
+        async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
+            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            result = dict(BOOTSTRAP_OK)
+            result['installed'] = True
+            with patch('tui.app.install_ffmpeg', return_value=result) as install:
+                await pilot.click('#install')
+                await _wait_until(
+                    pilot, lambda: install.called and not app._installing_ffmpeg)
+            self.assertTrue(install.called)
+            self.assertIn('install', [call.args[0] for call in marked.call_args_list])
+            self.assertTrue(app._runtime_ready)
+
+    async def test_install_failure_keeps_not_ready(self):
+        """安装失败时不进入就绪状态，也不崩溃"""
+        async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
+            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            failure = {'installed': False, 'ok': False, 'ffmpeg': None,
+                       'source': None, 'gpu_type': None, 'gpu_name': ''}
+            with patch('tui.app.install_ffmpeg', return_value=failure):
+                await pilot.click('#install')
+                await _wait_until(pilot, lambda: not app._installing_ffmpeg)
+            self.assertFalse(app._installing_ffmpeg)
+            self.assertFalse(app._runtime_ready)
+
+    async def test_no_prompt_when_disabled(self):
+        """winget 不可用 / 已询问过时不弹窗"""
+        async with _app_no_ffmpeg(prompt=False) as (app, pilot, _converter, marked):
+            await pilot.pause()
+            self.assertNotIsInstance(app.screen, InstallFFmpegModal)
+            self.assertFalse(app._runtime_ready)
+            self.assertEqual(marked.call_args_list, [])
+
+    async def test_convert_blocked_while_installing(self):
+        """安装期间禁止起转换任务"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                app._installing_ffmpeg = True
+                with patch('tui.app.run_conversion', return_value=True) as run:
+                    app.action_convert()
+                    await pilot.pause()
+                self.assertFalse(run.called)
+                app._installing_ffmpeg = False
+
+
+if __name__ == '__main__':
+    unittest.main()

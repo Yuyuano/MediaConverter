@@ -8,6 +8,7 @@ build/
 
 # 运行时数据（用户路径/隐私）
 history/
+tmp/
 ffmpeg.sha256
 
 # 虚拟环境
@@ -22,6 +23,8 @@ venv/
 
 # 打包输出
 MediaConverter/
+MediaConverterTUI/
+dist-release/
 MediaConverter.zip
 
 # 备份文件
@@ -40,3 +43,4 @@ Thumbs.db
 
 # 日志
 *.log
+

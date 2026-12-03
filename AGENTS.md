@@ -5,13 +5,18 @@
 ```bash
 # All commands use the venv python directly (no activate needed)
 .venv\Scripts\python.exe main.py              # Run GUI
-.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (270 tests across 12 files)
-.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 289)
-.venv\Scripts\python.exe build.py             # Package to exe (needs FFmpeg binaries in ffmpeg/ dir)
+.venv\Scripts\python.exe tui.py               # Run TUI (Textual terminal UI)
+.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (422 tests across 19 files)
+.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 441)
+.venv\Scripts\python.exe build.py             # Package GUI to exe (needs FFmpeg binaries in ffmpeg/ dir)
+.venv\Scripts\python.exe build.py --ui tui    # Package TUI to MediaConverterTUI/ (console kept)
+.venv\Scripts\python.exe build.py --ui both   # Package both GUI + TUI
+.venv\Scripts\python.exe build.py --ui tui --dry-run  # Print PyInstaller args only
 ```
 
 Install deps: `.venv\Scripts\pip.exe install -r requirements.txt`
 (colorama is now uncommented in requirements.txt for legacy backup tests)
+TUI deps: `textual` 已包含在 requirements.txt（运行 `tui.py` 必需，GUI 不需要）
 Build deps (optional): `.venv\Scripts\pip.exe install pyinstaller>=5.0`
 
 Create venv (if missing): `python -m venv .venv`
@@ -30,6 +35,8 @@ The venv python path must be the full `.venv\Scripts\python.exe` — do not rely
 
 Three-layer design: `core/` (pure logic, no Qt), `gui/` (PyQt6 widgets + workers), `gui/pages/` (page-level composition).
 
+TUI 版本（`tui.py` + `tui/`）与 GUI 并列，复用同一套 `core/`，UI 层完全独立：`tui.py` 是入口（先关控制台日志闸门 → 装日志 → 定语言 → 再 import App）；`tui/app.py` 只做 UI（Textual App/ModalScreen/CSS/BINDINGS/`@work(thread=True)` 启动器/`call_from_thread` 落点）；`tui/worker.py` 只做业务（ffmpeg 初始化、探测、单文件与批量转换、命令预览、输出路径与选项构建，零 textual/PyQt 依赖）；`tui/log_bridge.py` 是控制台日志闸门 + logging→日志面板桥接（不依赖 textual，入口在 import App 之前就要能用）；`tui/i18n.py` 提供 `t('中文','English')` 成对文案与语言解析（环境变量 `MEDIACONVERTER_LANG` 或系统语言）。`gui/` 与 `tui/` 互不 import，只共享 `core/`；FFmpeg 检测/安装等共用逻辑放在 `core/ffmpeg_setup.py`，由 GUI 与 TUI 分别弹各自的询问 UI。
+
 - `main.py` — GUI entrypoint; `main()` function handles `sys.path` setup, logging config, QApplication creation, stylesheet loading, and MainWindow launch. No module-level side effects.
 - `core/constants.py` — shared file extension sets (`VIDEO_EXTS`, `IMAGE_EXTS`, `AUDIO_EXTS`, `ALL_MEDIA_EXTS`) + `APP_VERSION` + `DEFAULT_CRF`, `DEFAULT_AUDIO_BITRATE`, `DEFAULT_IMAGE_QUALITY`, `MAX_HISTORY_RECORDS`, `FFMPEG_SUBPROCESS_TIMEOUT`
 - `core/converter.py` — MediaConverter engine, **composes** `MediaProbe` + `CommandBuilder` + `ProgressParser`. Uses callbacks (`set_callbacks()` API) not print(). `convert()` validates `ffmpeg_path` before building command. Exposes `build_command(input, output, opts)` for preview. `_cancel_event` (threading.Event) checked inside `_process_lock` before Popen to prevent TOCTOU race. `_callback_lock` protects `set_callbacks()`. **`_run_ffmpeg()` reads stdout via a dedicated reader thread + `queue.Queue` with a deadline** (see Key gotchas) so timeout still fires when ffmpeg hangs with an open pipe.
@@ -38,7 +45,9 @@ Three-layer design: `core/` (pure logic, no Qt), `gui/` (PyQt6 widgets + workers
 - `core/command_builder.py` — CommandBuilder: all FFmpeg command-building logic extracted from MediaConverter (build_video_opts/build_gif_opts/build_audio_opts/build_image_opts/build_filter/build_img_to_video_cmd/build_stream_copy_cmd/get_gpu_encoder/map_gpu_preset). Stateless — reads GPU state from shared FFmpegManager.
 - `core/progress_parser.py` — ProgressParser: `parse_progress(line, total_duration)` and `compute_eta(line, total_duration)`. Microsecond parsing uses `rjust(6,'0')` (not the old buggy `ljust`). `parse_time_to_seconds()` for HH:MM:SS / MM:SS / plain seconds.
 - `core/queue.py` — batch queue with ThreadPoolExecutor; `_tasks_lock` protects task list mutations; results returned in **submission order** via `results_map[task.id]`; catches `TypeError` in addition to `OSError/ValueError/RuntimeError/SubprocessError`
-- `core/ffmpeg.py` — FFmpegManager (path finder + GPU detection + SHA256 fingerprint); `find_ffmpeg()` caches result after first successful detection; `_verify_ffmpeg_hash()` writes SHA256 on first run, warns on mismatch; reads `FFMPEG_PATH` env var; `_find_ffprobe()` falls back to PATH search; uses compiled regex for version extraction. **`detect_gpu()` caches results in a module-level `_GPU_DETECT_CACHE` keyed by (ffmpeg path, mtime_ns, size)** so the 3 per-page converters don't re-run the 1-frame lavfi verify on every first conversion; `clear_gpu_cache()` exists for tests.
+- `core/ffmpeg.py` — FFmpegManager (path finder + GPU detection + SHA256 fingerprint); `find_ffmpeg()` 现在复用 `core.ffmpeg_setup.candidate_paths()`，顺序为 **`FFMPEG_PATH` → 本机安装（PATH/WinGet/Scoop/Chocolatey/`C:\ffmpeg\bin`）→ 打包内置（程序目录 / `ffmpeg/` / `_MEIPASS`）**，并保留 `where ffmpeg` 兜底；`_find_ffprobe()` 先找同目录，再用 `shutil.which('ffprobe')` 回退；`_verify_ffmpeg_hash()` 写入 SHA256 指纹；读取 `FFMPEG_PATH` 环境变量。**`detect_gpu()` caches results in a module-level `_GPU_DETECT_CACHE` keyed by (ffmpeg path, mtime_ns, size)** so the 3 per-page converters don't re-run the 1-frame lavfi verify on every first conversion; `clear_gpu_cache()` exists for tests.
+- `core/ffmpeg_setup.py` — FFmpeg 来源探测 + winget 自动安装（纯业务、无 UI）：`candidate_paths()`（env → system → bundled）、`detect_ffmpeg()`、`winget_available()` / `winget_install_command()` / `install_ffmpeg_via_winget(on_log)`（流式输出、超时 kill）、`should_prompt_install()` / `mark_prompted(choice)`（状态存 `history/ffmpeg_setup.json`，**只询问一次**）、`reset_prompt_state()`。GUI 与 TUI 共用这一份逻辑，不要各自实现。
+- `gui/workers/install_ffmpeg_worker.py` — QThread 包装 `install_ffmpeg_via_winget`：`log(str)` 实时输出、`done(bool)` 结果；`gui/main_window.py` 在 `_on_gpu_detected` 后调用 `_maybe_prompt_install_ffmpeg()`（QMessageBox 询问一次）→ `_start_install_ffmpeg()`，安装完成重新 `init()` 三个转换器。
 - `core/history.py` — HistoryManager (conversion records in program dir `history/`); **frozen-aware** (uses `sys.executable.parent` when bundled); `add_record()` accepts optional `output_file` parameter to store output path; thread-safe via `_lock`; supports `delete_record(index)` and `clear_history()`; uses **atomic writes** (`tempfile.mkstemp` + `os.replace`) to prevent corruption on crash
 - `core/options.py` — ConvertOptions dataclass (fields: width, height, **fps: Optional[float]**, quality, bitrate, audio_bitrate, audio_codec, codec, preset, extra_args, output_dir, start_time, trim_duration, use_gpu, **rotate: Optional[int]**, **flip_h: bool**, **flip_v: bool**). `crop_*` fields are `Optional[int] = None`. `__post_init__` validates: quality >= 0, fps > 0, codec in `_VALID_CODECS`, preset in `_VALID_PRESETS`, **audio_codec in `_VALID_AUDIO_CODECS`**, **bitrate/audio_bitrate regex**, **start_time/trim_duration regex**, **width/height/crop_* non-negative**.
 - `core/validators.py` — extra_args whitelist (`SAFE_FFMPEG_FLAGS`) + value blacklist (`_EXTRA_ARG_DENY_RE` blocks `;&|`$(){}\n\r=<>`), output_dir validation (resolves symlinks via `os.path.realpath`), `SIZE_PRESETS` (4K/2K/1080p/720p/480p), precompiled `_SIZE_RE`, `parse_size` supports height-only (`x720`), **rejects zero dimensions**
@@ -64,6 +73,7 @@ Three-layer design: `core/` (pure logic, no Qt), `gui/` (PyQt6 widgets + workers
   - `InfoWorker` — async file info loading (replaces sync `get_file_summary` in main thread); emits `info_ready(dict)`
   - `ConcatWorker` — video concatenation worker (moved from concat_dialog); emits `log`, `progress`, `progress_pct`, `eta`, `finished`
   - `ThumbnailWorker` — thumbnail extraction worker (moved from info_dialog); emits `thumb_ready(str)`; writes temp JPG to `tmp_dir()` (project-local, never %TEMP%) and unlinks it on failure or interruption
+  - InstallFFmpegWorker — runs core.ffmpeg_setup.install_ffmpeg_via_winget on a QThread; emits log(str) per winget output line and done(bool); MainWindow re-init()s the converters on success
 - `gui/styles/dark.qss` — legacy Catppuccin theme (unused; superseded by material.qss + ThemeManager)
 - `gui/styles/material.qss` — **MD3 dual-theme template** (400+ lines). All colors are `{token_name}` placeholders rendered by `ThemeManager.render_qss()`. Covers: QMainWindow, QPushButton (base/checkable/convertBtn/formatChip/presetBtn), QLineEdit/SpinBox, QComboBox, QGroupBox, QCheckBox, QSlider, QProgressBar, QPlainTextEdit/TextEdit, QTableWidget, QListWidget, QStatusBar, QDialog, QMessageBox, sidebar (#sidebarBtn), labels (#dropLabel/#sectionLabel/#fileInfo), section toggle (#sectionToggle).
 - `gui/theme.py` — **ThemeManager** (singleton, set by main.py). Dual-theme token system: `LIGHT_TOKENS` + `DARK_TOKENS` + derived rgba tokens. API: `load_theme(name)`, `toggle()`, `color(key)`, `log_colors`. Persists user preference to `history/.theme_pref`; `_load_pref()` defaults to **dark** on missing/corrupt/invalid preference (unified, v5.3). Also contains legacy `LOG_COLORS`/`format_log_html()` for backward compat, and `format_log_html_md3()` for new code.
@@ -90,7 +100,7 @@ Three-layer design: `core/` (pure logic, no Qt), `gui/` (PyQt6 widgets + workers
 - `core/converter.py` `concat_videos()` escapes backslashes in file list (`f.replace("\\", "\\\\").replace("'", "'\\''").replace("\n", "_").replace("\r", "_")`) to prevent FFmpeg concat demuxer escape injection. The concat filelist is written to **`tmp_dir()`** (project-local, never system %TEMP%).
 - `core/queue.py` uses `_tasks_lock` to protect `self.tasks` mutations (`add_task`/`reset`/`process`). `_do_convert` catches `TypeError` in addition to `OSError/ValueError/RuntimeError/SubprocessError`.
 - Worker lifecycle: **always** set `self._worker = None` in `_on_convert_done`, `_on_cancel`, and `cleanup`. Never rely solely on `deleteLater` — it defers C++ deletion, leaving a dangling Python reference. When disconnecting old worker signals, catch both `TypeError` and `RuntimeError` to handle already-deleted C++ objects. **Use `requestInterruption()` + `wait(10000)` instead of `terminate()`** — `QThread.terminate()` can permanently hold locks and leak subprocesses. ConvertPage has `_stop_worker(worker, wait_ms)` helper: on wait timeout it parks the worker in `_pending_workers` and connects `finished → deleteLater` (never delete a running QThread); it returns the still-running worker so callers can abort their flow.
-- Tests in `tests/` test `core/` modules (options, validators, ffmpeg, converter, history, queue, probe, command_builder, progress_parser), `gui/workers/` (convert_worker, crop_worker, detect_worker, batch_worker), plus `test_imports.py` smoke test and `test_param_panel.py` GUI widget test — 270 tests, 12 files. The `_run_ffmpeg` timeout regression test (`test_run_ffmpeg_timeout_kills_hung_process`) simulates a hung pipe with `patch('queue.Queue.get', side_effect=Empty())` + faked `time.monotonic` — do NOT simulate hangs with an infinite stdout iterator, it feeds the reader forever and the loop never reaches the deadline branch (real hang deadlock, seen in v5.3 dev). `test_ffmpeg.py` calls `clear_gpu_cache()` in `setUp` — the module-level GPU cache would otherwise leak results between tests sharing the same fake ffmpeg path.
+- Tests in `tests/` test `core/` modules (options, validators, ffmpeg, converter, history, queue, probe, command_builder, progress_parser), `gui/workers/` (convert_worker, crop_worker, detect_worker, batch_worker), plus `test_imports.py` smoke test, `test_param_panel.py` GUI widget test, the TUI suite (`test_tui_layers/i18n/worker/app.py`, `test_build_ui.py`), the FFmpeg setup suite (`test_ffmpeg_setup.py`) and the GUI install worker test — 422 tests, 19 files. The `_run_ffmpeg` timeout regression test (`test_run_ffmpeg_timeout_kills_hung_process`) simulates a hung pipe with `patch('queue.Queue.get', side_effect=Empty())` + faked `time.monotonic` — do NOT simulate hangs with an infinite stdout iterator, it feeds the reader forever and the loop never reaches the deadline branch (real hang deadlock, seen in v5.3 dev). `test_ffmpeg.py` calls `clear_gpu_cache()` in `setUp` — the module-level GPU cache would otherwise leak results between tests sharing the same fake ffmpeg path.
 - `tests/test_imports.py` verifies ALL modules (core + gui, including all 7 workers and gui.theme) can be imported without error. Any structural change that breaks imports will fail this test immediately.
 - Tests in `backup/test_converter.py` test the legacy CLI module `backup/converter.py` — 19 tests. Both test suites should pass.
 - `backup/cli-v2/` was removed (isolated dead code). `backup/__init__.py` exists — required for `python -m unittest backup.test_converter` discovery.
@@ -128,6 +138,14 @@ Three-layer design: `core/` (pure logic, no Qt), `gui/` (PyQt6 widgets + workers
 - Codec selector in `param_panel.py` stores codec name in `combo_codec.itemData()`; GPU codecs (`h264_nvenc`/`h264_amf`/`h264_qsv`) are dynamically added/removed in `set_gpu_available()`.
 - Version is defined once in `core/constants.py:5` (`APP_VERSION`). Reference it everywhere else.
 - Never assign `converter._on_progress` / `converter._on_log` directly. Use `converter.set_callbacks(on_log=..., on_progress=..., on_progress_pct=...)` instead.
+- **TUI 入口顺序（硬约束）**：`tui.py` 必须在 `from tui.app import ...` **之前**调用 `log_bridge.set_console_enabled(False)`；语言（`configure_language()`）也要先于导入 App —— `BINDINGS` 文案在类定义时生成，且启动空窗期产生的日志会覆盖终端界面。
+- **TUI 线程模型（硬约束）**：所有耗时动作（bootstrap / probe / convert / batch / crop detect）必须 `@work(thread=True)`；后台线程更新 UI 只能经 `call_from_thread`（统一走 `App._post()` 投递），不得直接改控件。
+- **TUI 禁止 `print`（硬约束）**：`tui/` 与 `tui.py` 零 `print`，输出一律走 `RichLog` / `notify` / `logging`（`tests/test_tui_layers.py` 静态扫描兜底）。
+- **TUI 文案成对**：新增用户可见文案一律 `t('中文', 'English')`，不要硬编码单语；GUI 文案保持中文不变。
+- **`build.py` 的 PyInstaller 必须延迟导入（硬约束）**：`import PyInstaller.__main__` 只能留在 `build_ui()` 内部，不要提到模块顶层 —— 否则未安装 PyInstaller 的环境无法 `import build`（`tests/test_build_ui.py` 依赖这一点）。
+- **FFmpeg 获取顺序（硬约束）**：FFMPEG_PATH → 本机安装（PATH/WinGet/Scoop/Chocolatey）→ 打包内置；三者都无时才询问安装。检测/安装统一走 core/ffmpeg_setup.py，GUI（QMessageBox + InstallFFmpegWorker）与 TUI（InstallFFmpegModal）不得各自实现一套。
+- **安装询问只提醒一次**：`core.ffmpeg_setup.mark_prompted(choice)` 在弹窗/对话框**显示前**就写入 `history/ffmpeg_setup.json`（用户直接关窗也不会重复打扰）；`reset_prompt_state()` 供测试与「重新询问」使用。
+- **TUI 安装期间闸门**：`app._installing_ffmpeg=True` 时转换/批量/探测/退出都会被拦截提示；`install_ffmpeg()` 失败必须给出可复制的 `winget install --id Gyan.FFmpeg -e` 提示。
 
 ## Batch conversion concurrency model
 
@@ -179,3 +197,6 @@ Core converter methods and their purposes:
 | `_run_ffmpeg()` | Executes ffmpeg subprocess, tracks in `_active_processes`, uses trimmed duration for progress when `opts.trim_duration` is set; emits `_on_eta` with `ETA H:MM:SS`; has **timeout protection**; calls `compute_eta()` on ProgressParser |
 | `cleanup()` | Terminates all active ffmpeg subprocesses; sets `_cancel_event` before killing processes |
 | `cleanup()` | Terminates all active ffmpeg subprocesses |
+
+
+

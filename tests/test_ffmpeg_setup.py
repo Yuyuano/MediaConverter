@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""FFmpeg 来源探测与 winget 自动安装（core.ffmpeg_setup）测试
+
+全部用例通过 mock 隔离真实环境：不真的调用 winget、不写项目 history/、
+不依赖本机是否安装 FFmpeg。
+"""
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core import ffmpeg_setup  # noqa: E402
+
+
+class TestCandidates(unittest.TestCase):
+    """候选路径优先级与来源"""
+
+    def test_env_candidate_accepts_dir_and_file(self):
+        """FFMPEG_PATH 既支持目录也支持可执行文件"""
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / ffmpeg_setup.FFMPEG_EXE
+            exe.write_bytes(b'')
+            with patch.dict(os.environ, {'FFMPEG_PATH': tmp}, clear=False):
+                self.assertEqual(ffmpeg_setup.env_candidate(), str(exe))
+            with patch.dict(os.environ, {'FFMPEG_PATH': str(exe)}, clear=False):
+                self.assertEqual(ffmpeg_setup.env_candidate(), str(exe))
+
+    def test_env_candidate_missing(self):
+        """FFMPEG_PATH 指向不存在的路径时返回 None"""
+        with patch.dict(os.environ, {'FFMPEG_PATH': 'C:/definitely/not/here'}, clear=False):
+            self.assertIsNone(ffmpeg_setup.env_candidate())
+        with patch.dict(os.environ, {'FFMPEG_PATH': ''}, clear=False):
+            self.assertIsNone(ffmpeg_setup.env_candidate())
+
+    def test_candidate_order_env_system_bundled(self):
+        """顺序必须是 env → 本机 → 内置"""
+        with patch.object(ffmpeg_setup, 'env_candidate', return_value='/env/ffmpeg'), \
+                patch.object(ffmpeg_setup, 'system_candidates', return_value=['/sys/ffmpeg']), \
+                patch.object(ffmpeg_setup, 'bundled_candidates', return_value=['/bundled/ffmpeg']):
+            self.assertEqual(
+                ffmpeg_setup.candidate_paths(),
+                ['/env/ffmpeg', '/sys/ffmpeg', '/bundled/ffmpeg'],
+            )
+
+    def test_bundled_candidates_include_app_dir(self):
+        """内置候选包含程序目录与 ffmpeg 子目录"""
+        with patch.object(ffmpeg_setup, 'program_dir', return_value=Path('C:/app')):
+            candidates = ffmpeg_setup.bundled_candidates()
+        self.assertIn(str(Path('C:/app') / ffmpeg_setup.FFMPEG_EXE), candidates)
+        self.assertIn(str(Path('C:/app') / 'ffmpeg' / ffmpeg_setup.FFMPEG_EXE), candidates)
+
+    def test_system_candidates_include_winget_links(self):
+        """WinGet Links 是安装后无需刷新 PATH 也能找到的关键位置"""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict(os.environ, {'LOCALAPPDATA': tmp}, clear=False):
+                candidates = ffmpeg_setup.system_candidates()
+        self.assertTrue(any('WinGet' in c and 'Links' in c for c in candidates))
+
+    def test_find_ffprobe_near_sibling(self):
+        """优先取与 ffmpeg 同目录的 ffprobe"""
+        with tempfile.TemporaryDirectory() as tmp:
+            ffmpeg = Path(tmp) / ffmpeg_setup.FFMPEG_EXE
+            probe = Path(tmp) / ffmpeg_setup.FFPROBE_EXE
+            ffmpeg.write_bytes(b'')
+            probe.write_bytes(b'')
+            self.assertEqual(ffmpeg_setup.find_ffprobe_near(str(ffmpeg)), str(probe))
+
+    def test_find_ffprobe_near_missing(self):
+        """同目录没有 ffprobe 时回退 PATH（这里 patch 成 None）"""
+        with patch('shutil.which', return_value=None):
+            self.assertIsNone(ffmpeg_setup.find_ffprobe_near('/no/such/ffmpeg'))
+
+
+class TestDetect(unittest.TestCase):
+    """detect_ffmpeg 的来源判定"""
+
+    def test_detect_env(self):
+        with patch.object(ffmpeg_setup, 'env_candidate', return_value='/env/ffmpeg'), \
+                patch.object(ffmpeg_setup, 'find_ffprobe_near', return_value='/env/ffprobe'):
+            result = ffmpeg_setup.detect_ffmpeg()
+        self.assertEqual(result['source'], ffmpeg_setup.SOURCE_ENV)
+        self.assertEqual(result['path'], '/env/ffmpeg')
+        self.assertEqual(result['ffprobe'], '/env/ffprobe')
+
+    def test_detect_system(self):
+        with patch.object(ffmpeg_setup, 'env_candidate', return_value=None), \
+                patch.object(ffmpeg_setup, 'system_candidates', return_value=['/sys/ffmpeg']), \
+                patch.object(ffmpeg_setup, '_is_ffmpeg_file', return_value=True), \
+                patch.object(ffmpeg_setup, 'find_ffprobe_near', return_value='/sys/ffprobe'):
+            result = ffmpeg_setup.detect_ffmpeg()
+        self.assertEqual(result['source'], ffmpeg_setup.SOURCE_SYSTEM)
+        self.assertEqual(result['path'], '/sys/ffmpeg')
+
+    def test_detect_bundled(self):
+        with patch.object(ffmpeg_setup, 'env_candidate', return_value=None), \
+                patch.object(ffmpeg_setup, 'system_candidates', return_value=['/sys/ffmpeg']), \
+                patch.object(ffmpeg_setup, 'bundled_candidates', return_value=['/bundled/ffmpeg']), \
+                patch.object(ffmpeg_setup, '_is_ffmpeg_file',
+                             side_effect=lambda p: Path(p) == Path('/bundled/ffmpeg')), \
+                patch.object(ffmpeg_setup, 'find_ffprobe_near', return_value='/bundled/ffprobe'):
+            result = ffmpeg_setup.detect_ffmpeg()
+        self.assertEqual(result['source'], ffmpeg_setup.SOURCE_BUNDLED)
+
+    def test_detect_none(self):
+        with patch.object(ffmpeg_setup, 'env_candidate', return_value=None), \
+                patch.object(ffmpeg_setup, 'system_candidates', return_value=[]), \
+                patch.object(ffmpeg_setup, 'bundled_candidates', return_value=[]), \
+                patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+            result = ffmpeg_setup.detect_ffmpeg()
+        self.assertIsNone(result['source'])
+        self.assertIsNone(result['path'])
+        self.assertTrue(result['winget'])
+
+
+class TestWinget(unittest.TestCase):
+    """winget 可用性与安装命令"""
+
+    def test_winget_command(self):
+        command = ffmpeg_setup.winget_install_command()
+        self.assertEqual(command[0], 'winget')
+        self.assertIn('--id', command)
+        self.assertIn(ffmpeg_setup.WINGET_PACKAGE_ID, command)
+        for flag in ('--exact', '--accept-package-agreements',
+                     '--accept-source-agreements', '--silent'):
+            self.assertIn(flag, command)
+
+    def test_winget_available(self):
+        with patch('shutil.which', return_value='C:/winget.exe'):
+            self.assertTrue(ffmpeg_setup.winget_available())
+        with patch('shutil.which', return_value=None):
+            self.assertFalse(ffmpeg_setup.winget_available())
+
+    @patch('subprocess.Popen')
+    def test_install_success_streams_logs(self, mock_popen):
+        process = MagicMock()
+        process.stdout = iter(['Installing...\n', 'done\n'])
+        process.wait.return_value = 0
+        mock_popen.return_value = process
+        logs = []
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+            ok = ffmpeg_setup.install_ffmpeg_via_winget(on_log=logs.append)
+        self.assertTrue(ok)
+        self.assertTrue(any('Installing' in line for line in logs))
+        self.assertTrue(any('winget 安装完成' in line for line in logs))
+
+    @patch('subprocess.Popen')
+    def test_install_failure_returncode(self, mock_popen):
+        process = MagicMock()
+        process.stdout = iter(['error'])
+        process.wait.return_value = 1
+        mock_popen.return_value = process
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+            self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget())
+
+    @patch('subprocess.Popen')
+    def test_install_timeout_kills_process(self, mock_popen):
+        process = MagicMock()
+        process.stdout = iter([])
+        process.wait.side_effect = subprocess.TimeoutExpired('winget', 1)
+        mock_popen.return_value = process
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+            self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget(timeout=1))
+        process.kill.assert_called_once()
+
+    def test_install_without_winget(self):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=False):
+            self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget())
+
+    def test_install_popen_error(self):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch('subprocess.Popen', side_effect=OSError('no winget')):
+            self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget())
+
+
+class TestPromptState(unittest.TestCase):
+    """安装询问只提醒一次（状态持久化）"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.state_path = Path(self._tmp.name) / 'ffmpeg_setup.json'
+        patcher = patch.object(ffmpeg_setup, 'state_file', return_value=self.state_path)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_default_state(self):
+        self.assertFalse(ffmpeg_setup.load_prompt_state().get('asked'))
+
+    def test_mark_prompted_persists_choice(self):
+        ffmpeg_setup.mark_prompted('skipped')
+        state = json.loads(self.state_path.read_text(encoding='utf-8'))
+        self.assertTrue(state['asked'])
+        self.assertEqual(state['choice'], 'skipped')
+        self.assertIn('at', state)
+
+    def test_reset_prompt_state(self):
+        ffmpeg_setup.mark_prompted('install')
+        self.assertTrue(self.state_path.exists())
+        ffmpeg_setup.reset_prompt_state()
+        self.assertFalse(self.state_path.exists())
+        self.assertFalse(ffmpeg_setup.load_prompt_state().get('asked'))
+
+    def test_should_prompt_when_missing_and_winget(self):
+        with patch.object(ffmpeg_setup, 'detect_ffmpeg',
+                          return_value={'path': None, 'winget': True}):
+            self.assertTrue(ffmpeg_setup.should_prompt_install())
+            ffmpeg_setup.mark_prompted('skipped')
+            self.assertFalse(ffmpeg_setup.should_prompt_install(), '只应询问一次')
+
+    def test_should_not_prompt_when_ffmpeg_found(self):
+        with patch.object(ffmpeg_setup, 'detect_ffmpeg',
+                          return_value={'path': 'C:/ffmpeg.exe', 'winget': True}):
+            self.assertFalse(ffmpeg_setup.should_prompt_install())
+
+    def test_should_not_prompt_without_winget(self):
+        with patch.object(ffmpeg_setup, 'detect_ffmpeg',
+                          return_value={'path': None, 'winget': False}):
+            self.assertFalse(ffmpeg_setup.should_prompt_install())
+
+    def test_corrupted_state_treated_as_unasked(self):
+        self.state_path.write_text('not json', encoding='utf-8')
+        self.assertFalse(ffmpeg_setup.load_prompt_state().get('asked'))
+
+
+class TestDescribe(unittest.TestCase):
+    """缺少 FFmpeg 时的提示文案"""
+
+    def test_describe_mentions_winget_when_available(self):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+            text = ffmpeg_setup.describe_unavailable()
+        self.assertIn('winget', text)
+
+    def test_describe_without_winget(self):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=False):
+            text = ffmpeg_setup.describe_unavailable()
+        self.assertIn('ffmpeg.exe', text)
+
+
+if __name__ == '__main__':
+    unittest.main()

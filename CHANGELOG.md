@@ -1,0 +1,40 @@
+# 更新日志
+
+MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP_VERSION` 保持同一序列，发版时同步更新 `APP_VERSION`。
+
+> 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
+
+## v5.4
+
+### 新增
+
+- **Textual TUI 终端界面**：入口 `tui.py`，包 `tui/`；布局为顶部 `Header` + 左栏配置（媒体类型 / 输入文件 / 输出格式 / 视频·图片·音频参数 / 输出目录 / 操作按钮）+ 右栏（状态文案 + 进度条 + ETA + 日志·结果 `TabbedContent`）+ 底部 `Footer`。
+- TUI 功能：单文件转换、批量转换（弹窗多行粘贴路径，并发 2）、文件信息探测、黑边检测、命令预览、转换历史（结果表 + 过滤）。
+- TUI 快捷键：`c` 转换 / `x` 取消 / `b` 批量 / `p` 预览命令 / `i` 读取信息 / `d` 检测黑边 / `f` 过滤结果 / `r` 刷新历史 / `q` 退出。
+- `tui/i18n.py`：`t('中文', 'English')` 成对文案，语言由环境变量 `MEDIACONVERTER_LANG=zh|en` 或系统语言决定。
+- `tui/log_bridge.py`：控制台日志闸门 + logging → 日志面板桥接；运行日志写入 `history/converter.log`。
+- **FFmpeg 本机检测 + winget 一键自动安装**（新增 `core/ffmpeg_setup.py`）：按「`FFMPEG_PATH` → 本机安装（PATH / WinGet / Scoop / Chocolatey / 常见目录）→ 随包内置」顺序选择 FFmpeg；本机与内置都没有时弹一次安装询问（GUI 对话框 / TUI 模态），选「是」后台执行 `winget install --id Gyan.FFmpeg -e` 并自动重新检测。
+- 安装询问**只提醒一次**：状态持久化在 `history/ffmpeg_setup.json`，删除该文件可恢复询问。
+- GUI 新增 `gui/workers/install_ffmpeg_worker.py`（QThread 包装 winget 安装，输出实时进日志面板）；TUI 新增 `InstallFFmpegModal` 安装询问弹窗。
+
+### 变更
+
+- GUI（`main.py` + `gui/`）与 TUI（`tui.py` + `tui/`）完全解耦、互不 import，只共享 `core/`。
+- `build.py` 支持 `--ui gui|tui|both`（默认 `gui`，兼容旧用法）与环境变量 `MC_UI`，新增 `--dry-run` 只打印 PyInstaller 参数。
+- TUI 打包产物 `MediaConverterTUI/` 保留控制台窗口（不加 `--windowed`），并用 `--collect-all=textual --collect-all=rich` 收集样式与数据文件；GUI 产物 `MediaConverter/` 行为不变。
+- PyInstaller 改为延迟导入，`build.py` 可被测试直接 import。
+- `core/ffmpeg.py` 的 `find_ffmpeg()` 改为复用 `core.ffmpeg_setup.candidate_paths()`：**本机安装优先、内置兜底**（`FFMPEG_PATH` 仍最高）；`_find_ffprobe()` 增加 `shutil.which` 回退。
+- `APP_VERSION` 升至 `5.4`（版本号与 README / CHANGELOG 同步）。
+
+### 修复
+
+- **TUI 左栏参数被截断**：`#video-params` 等容器默认 `height: 1fr`，导致参数组撑满视口、子控件溢出压盖下方「输出目录 / 操作按钮」且侧栏无法滚动；改为 `height: auto` 后侧栏内容可滚动（回归测试 `test_sidebar_content_scrollable_and_not_clipped`）。
+- TUI 初始化未完成时按 `i` 会因 ffprobe 尚未就绪而静默失败；现在明确提示并拦截，初始化日志也不再丢失。
+
+### 说明
+
+- 视频拼接（concat）与主题切换为 GUI 专属，TUI 不提供。
+- TUI 运行依赖 `textual`（已加入 `requirements.txt`；GUI 不需要）。
+- 冻结环境冒烟可用 `MC_TUI_SMOKE=1` 只验证「可导入」、不启动界面。
+
+

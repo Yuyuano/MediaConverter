@@ -87,6 +87,24 @@ class TestImports(unittest.TestCase):
         self.assertIsNotNone(format_log_html)
         self.assertIsNone(get_theme())
 
+    def test_import_core_ffmpeg_setup(self):
+        from core import ffmpeg_setup
+        self.assertTrue(hasattr(ffmpeg_setup, 'detect_ffmpeg'))
+        self.assertTrue(hasattr(ffmpeg_setup, 'install_ffmpeg_via_winget'))
+        self.assertTrue(hasattr(ffmpeg_setup, 'should_prompt_install'))
+
+    def test_import_gui_install_ffmpeg_worker(self):
+        from gui.workers.install_ffmpeg_worker import InstallFFmpegWorker
+        self.assertIsNotNone(InstallFFmpegWorker)
+
+    def test_import_tui_modules(self):
+        from tui import i18n, log_bridge, worker
+        from tui.app import MediaConverterTUI
+        self.assertIsNotNone(MediaConverterTUI)
+        self.assertTrue(hasattr(i18n, 't'))
+        self.assertTrue(hasattr(worker, 'run_conversion'))
+        self.assertTrue(hasattr(log_bridge, 'set_console_enabled'))
+
     def test_import_gui_workers(self):
         from gui.workers.convert_worker import ConvertWorker, BatchWorker
         from gui.workers.detect_worker import DetectWorker
