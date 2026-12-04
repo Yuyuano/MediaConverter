@@ -10,7 +10,7 @@
 ---
 
 MediaConverter 是 Windows 上的一体化媒体转换工具，基于 **FFmpeg**，支持视频 / 图片 / 音频格式互转。
-同时提供两套完全解耦的界面：**PyQt6 GUI**（拖拽、主题、拼接、智能压缩）与 **Textual TUI**（纯键盘、中英双语），
+同时提供两套完全解耦的界面：**PyQt6 GUI**（拖拽、主题、拼接、智能压缩）与 **Textual TUI**（终端界面、中英双语，支持鼠标点击与键盘快捷键），
 两者共享同一套 `core/` 业务层，可分别打包为 **Slim**（不内置 FFmpeg）或 **Full**（内置 FFmpeg）版本。
 
 启动时会自动检测本机 FFmpeg；找不到时可**一键用 winget 安装**（只询问一次），最后回退到随包内置版本。
@@ -21,7 +21,7 @@ MediaConverter 是 Windows 上的一体化媒体转换工具，基于 **FFmpeg**
 |:---:|:---:|
 | <img src="docs/screenshots/gui.png" width="520" alt="GUI"> | <img src="docs/screenshots/tui.png" width="520" alt="TUI"> |
 
-<sub>TUI 为纯键盘操作，左侧配置 + 右侧「进度 / 日志·结果」；截图使用中文界面。</sub>
+<sub>TUI 左侧配置 + 右侧「进度 / 日志·结果」，支持鼠标点击（按钮、下拉框、Tab、滚动）与键盘快捷键；截图使用中文界面。</sub>
 
 ### 📋 功能特性
 
@@ -100,6 +100,8 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 <img src="docs/screenshots/tui-ffmpeg.png" width="640" alt="FFmpeg 安装询问">
 
 ### ⌨️ TUI 快捷键
+
+TUI 同时支持**鼠标点击**（按钮、下拉框、Tab 切换、滚动、结果表行）与键盘操作，常用快捷键如下：
 
 | 按键 | 功能 |
 |------|------|
