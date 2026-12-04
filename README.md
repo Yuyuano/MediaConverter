@@ -3,9 +3,9 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
-![Version](https://img.shields.io/badge/version-5.4.1-green.svg)
+![Version](https://img.shields.io/badge/version-5.5.0-green.svg)
 
-**v5.4.1** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.5.0** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -74,10 +74,10 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 
 | 发布包 | 体积 | 说明 |
 |--------|------|------|
-| `MediaConverter-v5.4.1-full.zip` | 116 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
-| `MediaConverter-v5.4.1-slim.zip` | 37 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
-| `MediaConverterTUI-v5.4.1-full.zip` | 93 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
-| `MediaConverterTUI-v5.4.1-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
+| `MediaConverter-v5.5.0-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
+| `MediaConverter-v5.5.0-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-v5.5.0-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
+| `MediaConverterTUI-v5.5.0-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
 
 > Full 包内置的 FFmpeg 位于程序目录的 `_internal/` 下（PyInstaller 目录布局），程序自动识别；
 > 即使使用 Full 包，只要本机已安装 FFmpeg 仍会**优先使用本机版本**，没有时才回退到内置版本。
@@ -98,6 +98,16 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 - 自动安装需要系统可用 `winget`（Windows 10 1809+ 一般自带），否则程序会给出手动安装命令。
 
 <img src="docs/screenshots/tui-ffmpeg.png" width="640" alt="FFmpeg 安装询问">
+
+### ⚡ GPU 硬件加速与驱动兼容
+
+启动时会先枚举 FFmpeg 的硬件编码器（NVENC / AMF / QSV），再用 1 帧实测确认可用，同时通过 `nvidia-smi` / WMI 识别**真实显卡型号与驱动版本**：
+
+- 可用：状态栏显示 `GPU: NVIDIA GeForce RTX 4060`，可勾选「启用 GPU 加速」；
+- **识别到显卡但编码不可用**（例如内置 FFmpeg 9.1 的 NVENC 要求 NVIDIA 驱动 **≥ 610.00**，本机驱动较旧）：状态栏显示 `GPU: NVIDIA GeForce RTX 4060（未启用：驱动过旧）`，悬停可看完整原因与修复建议，日志面板也会给出同样的可执行提示；
+- 修复方式（任选其一）：**① 更新显卡驱动**（推荐，更新后重启程序）；② 使用 **7.x 及更早版本的 FFmpeg**（其 NVENC 兼容旧驱动），并把 `FFMPEG_PATH` 指向该 `ffmpeg.exe`；
+- 未修复前程序会自动用 CPU 编码；若 GPU 路径在实际转换中失败（如硬件解码与某个视频不兼容），会自动改用 CPU **重试一次**，不会白等一场；
+- 转换失败时 `history/converter.log` 会记录完整 FFmpeg 命令、返回码、输出文件大小和错误输出尾部，日志面板同时给出中文原因（磁盘空间不足 / 权限被占用 / 输入文件损坏 / 驱动过旧等）。
 
 ### ⌨️ TUI 快捷键
 

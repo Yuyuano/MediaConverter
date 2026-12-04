@@ -4,6 +4,22 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.5.0（2026-12-04）
+
+### 修复
+
+- **转换成功却提示"转换失败，返回码: None"**（用户日志里连续出现 5 次）：`_run_ffmpeg()` 用独立读取线程消费 FFmpeg 输出，管道 EOF 时读取线程先结束、主循环直接 break，`process.returncode` 仍是 `None`，于是被当成失败。现在读取结束后显式 `wait()` 取真实返回码（`_wait_returncode()`）；返回码取不到但输出文件确实生成时按"完成（有警告）"处理；并用运行前后的 `(大小, mtime)` 快照判断输出是否真的写出来（避免旧文件残留误判）。取消后即使留下文件也不会被判成功。
+- **报错日志不明确**：失败时不再只写一行"转换失败，返回码: X"。现在日志文件 `history/converter.log` 会记录**完整 FFmpeg 命令、返回码、输出文件大小、FFmpeg 输出尾部 20 行**，并由 `_explain_failure()` 把常见错误归类成中文原因（磁盘空间不足 / 权限或文件被占用 / 输入文件损坏 / 编码器不支持 / 驱动过旧 / 输出无法写入…）；日志面板同步显示原因 + 最后几行 FFmpeg 输出，并提示完整日志路径。
+- **GPU 检测识别不到显卡、且静默回退 CPU**：新增 `core.ffmpeg.GPUStatus`，在编码器实测之外用 **nvidia-smi / WMI** 探测真实显卡（型号 + 驱动版本），把失败归类为 `driver_too_old`（例如内置 FFmpeg 9.1 的 NVENC 需要 NVIDIA 驱动 ≥ 610.00）、`driver_missing`、`runtime_missing`、`encoder_missing`、`verify_failed` 等，并生成可执行建议（更新驱动 / 使用 7.x 及更早的 FFmpeg / 自动回退 CPU）。"识别到显卡但不可用"改为 WARNING 级别，不再只记 DEBUG。
+- **GPU 转换失败不再白等**：GPU 编码/解码路径失败（如 `-hwaccel` 与具体视频不兼容）时自动用 CPU 重试一次（`_retry_with_cpu()`），超时、已取消、磁盘/权限/输入损坏类失败不重试。
+
+### 变更
+
+- GUI 状态栏显示真实显卡型号与不可用原因（`GPU: NVIDIA GeForce RTX 4060（未启用：驱动过旧）`），悬停可看完整诊断与修复建议；视频页日志面板输出同样的建议；GPU 复选框 tooltip 说明原因。
+- TUI 状态栏/日志用中英成对文案说明 GPU 结论与建议，英文界面不再出现中文段落。
+- `detect_gpu()` 的缓存改为保存完整 `GPUStatus`，三个页面的转换器仍共享一次检测。
+- 日志文件补充启动环境摘要（FFmpeg 路径、GPU 原因码/型号/驱动版本），便于排障。
+
 ## v5.4.1
 
 ### 变更
