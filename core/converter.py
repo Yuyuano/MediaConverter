@@ -6,14 +6,16 @@ import tempfile
 import subprocess
 import logging
 import threading
+from collections import deque
+from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from queue import Queue, Empty
 from typing import Optional, List, Callable, Dict
 
 from .options import ConvertOptions
-from .ffmpeg import FFmpegManager
+from .ffmpeg import FFmpegManager, GPU_REASON_LABELS
 from .history import HistoryManager
-from .paths import tmp_dir
+from .paths import tmp_dir, history_dir
 from .validators import validate_extra_args, validate_output_dir
 from .constants import VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from .probe import MediaProbe
@@ -25,6 +27,59 @@ logger = logging.getLogger('MediaConverter')
 _FFMPEG_ERROR_RE = re.compile(
     r'\b(error|invalid|failed|unable|no such|not found|permission denied|'
     r'cannot|denied|aborted|doesn.t exist)\b', re.IGNORECASE)
+
+# 诊断用：FFmpeg 错误输出 → 中文可读原因
+_FAILURE_HINTS = (
+    (re.compile(r'no space left|disk full|not enough space', re.IGNORECASE),
+     '磁盘空间不足'),
+    (re.compile(r'permission denied|access is denied', re.IGNORECASE),
+     '权限不足或文件正被其它程序占用'),
+    (re.compile(r'invalid data found|could not find codec parameters|moov atom not found',
+                re.IGNORECASE),
+     '输入文件损坏或格式不受支持'),
+    (re.compile(r'unknown encoder|encoder .* not found|unknown codec', re.IGNORECASE),
+     'FFmpeg 不支持所选编码器'),
+    (re.compile(r'driver does not support|minimum required nvidia driver', re.IGNORECASE),
+     '显卡驱动版本过旧，硬件编码不可用（请更新驱动或关闭 GPU 加速）'),
+    (re.compile(r'cannot load nvcuda|amfrt64.*failed|error creating a mfx session',
+                re.IGNORECASE),
+     '显卡驱动或硬件编码运行库异常（请更新驱动或关闭 GPU 加速）'),
+    (re.compile(r'error while opening encoder|initializeencoder failed', re.IGNORECASE),
+     '编码器初始化失败（编码参数与硬件不匹配）'),
+    (re.compile(r'error (?:while )?opening output|error initializing output|'
+                r'error writing trailer', re.IGNORECASE),
+     '输出文件无法写入（请检查路径、权限与磁盘空间）'),
+    (re.compile(r'matches no streams', re.IGNORECASE),
+     '源文件缺少所选轨道（例如没有音频流）'),
+    (re.compile(r'conversion failed', re.IGNORECASE),
+     'FFmpeg 转换未完成（详见下方 FFmpeg 输出）'),
+)
+
+# 失败时写进日志文件的输出行数（保留上下文，日志要"看得懂"）
+_FAILURE_TAIL_LINES = 20
+
+# 硬件编码器名（GPU 路径失败后回退 CPU 时需要清除用户显式选择的硬件编码器）
+_GPU_CODEC_NAMES = frozenset({
+    'h264_nvenc', 'hevc_nvenc', 'av1_nvenc',
+    'h264_amf', 'hevc_amf', 'av1_amf',
+    'h264_qsv', 'hevc_qsv', 'av1_qsv',
+})
+
+# 这些失败与硬件加速无关，CPU 重试也不会成功（避免白白多转一遍）
+_NO_GPU_RETRY_RE = re.compile(
+    r'no space left|disk full|permission denied|access is denied|'
+    r'invalid data found|could not find codec parameters|moov atom not found|'
+    r'no such file|could not open|could not find codec',
+    re.IGNORECASE,
+)
+
+
+def _format_cmd(cmd: List[str]) -> str:
+    """把命令列表整理成可直接复制的命令行（失败诊断用）"""
+    try:
+        return subprocess.list2cmdline([str(part) for part in cmd])
+    except (TypeError, ValueError):
+        return ' '.join(str(part) for part in cmd)
 
 
 class MediaConverter:
@@ -41,6 +96,7 @@ class MediaConverter:
         self._callback_lock = threading.Lock()
         self._cancel_event = threading.Event()
         self._cancel_gen = 0
+        self._gpu_warned = False
         self._probe = MediaProbe(self._ffmpeg_mgr)
         self._cmd_builder = CommandBuilder(self._ffmpeg_mgr)
         self._progress = ProgressParser()
@@ -84,6 +140,23 @@ class MediaConverter:
     def gpu_name(self) -> str:
         return self._ffmpeg_mgr.gpu_name
 
+    @property
+    def gpu_status(self):
+        """显卡硬件与硬件编码能力检测结论（core.ffmpeg.GPUStatus）"""
+        return self._ffmpeg_mgr.gpu_status
+
+    @property
+    def gpu_hint(self) -> str:
+        """一行中文的 GPU 加速结论（供状态栏 / TUI 展示）"""
+        status = self.gpu_status
+        if status.usable:
+            return f'GPU 加速: {status.display_name or self.gpu_name}'
+        if status.hardware_detected:
+            label = GPU_REASON_LABELS.get(status.reason, status.reason)
+            return (f'检测到 {status.display_name}，但硬件编码不可用'
+                    f'（{label}），已改用 CPU')
+        return '未检测到可用的显卡硬件编码，使用 CPU 编码'
+
     def init(self) -> bool:
         path = self._ffmpeg_mgr.find_ffmpeg()
         if not path:
@@ -92,10 +165,31 @@ class MediaConverter:
         ver = self._ffmpeg_mgr.get_version()
         self._on_log('info', f'FFmpeg: {ver}')
         self._ffmpeg_mgr.detect_gpu()
-        if self.gpu_type:
+        status = self.gpu_status
+        self._gpu_warned = False
+        # 写进日志文件的一行环境摘要（排障时不用猜硬件状态）
+        logger.info(
+            "GPU 状态: reason=%s usable=%s hardware=%s driver=%s required=%s encoder=%s",
+            status.reason, status.usable,
+            status.hardware_name or status.hardware_type or '-',
+            status.driver_version or '-', status.required_version or '-',
+            status.encoder or '-',
+        )
+        if status.usable:
             self._on_log('info', f'GPU 加速: {self.gpu_name}')
+            if status.hardware_name:
+                driver = f'，驱动 {status.driver_version}' if status.driver_version else ''
+                self._on_log('info', f'显卡: {status.hardware_name}{driver}')
+        elif status.hardware_detected:
+            # 识别到显卡但不可用：必须让用户看到原因与修复方法，
+            # 不能只记 DEBUG 后静默回退（旧行为会让用户以为"没识别到显卡"）。
+            self._on_log('warning', status.message or self.gpu_hint)
+            for advice_line in (status.advice or '').splitlines():
+                if advice_line.strip():
+                    self._on_log('warning', advice_line)
+            self._on_log('info', '已自动使用 CPU 软件编码，转换仍可正常完成')
         else:
-            self._on_log('info', '未检测到 GPU，使用 CPU 软解')
+            self._on_log('info', '未检测到可用的显卡硬件编码，使用 CPU 软件编码')
         return True
 
     def cleanup(self):
@@ -232,10 +326,122 @@ class MediaConverter:
             except OSError:
                 pass
 
+    # ── 输出文件判定 / 失败诊断 ──
+
+    @staticmethod
+    def _output_snapshot(path: str):
+        """记录输出文件的 (大小, mtime) 快照；文件不存在返回 None"""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        return (st.st_size, st.st_mtime_ns)
+
+    @staticmethod
+    def _output_produced(path: str, snapshot) -> bool:
+        """判断本次运行是否真的写出了输出文件（大小 > 0 且与运行前不同）"""
+        try:
+            st = os.stat(path)
+        except OSError:
+            return False
+        if st.st_size <= 0:
+            return False
+        if snapshot is None:
+            return True
+        return (st.st_size, st.st_mtime_ns) != snapshot
+
+    @staticmethod
+    def _wait_returncode(process, timeout: float = 60.0) -> Optional[int]:
+        """等待 FFmpeg 退出并取回返回码。
+
+        读取线程在管道 EOF 时先结束，此时 `process.returncode` 仍可能是 None；
+        必须显式 ``wait()`` 才能拿到真实返回码 —— 否则会把"已经转换成功"
+        误判成"转换失败，返回码: None"（本项目的已知缺陷）。
+        """
+        returncode = None
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning("FFmpeg 输出已结束但进程未退出，强制终止")
+            try:
+                process.kill()
+                returncode = process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                returncode = None
+        except (OSError, ValueError):
+            returncode = None
+        if returncode is None:
+            returncode = getattr(process, 'returncode', None)
+        return returncode
+
+    @staticmethod
+    def _explain_failure(output_lines, returncode: Optional[int]) -> str:
+        """按 FFmpeg 输出关键字给出中文可读的失败原因"""
+        text = '\n'.join(output_lines or [])
+        for pattern, hint in _FAILURE_HINTS:
+            if pattern.search(text):
+                return hint
+        if returncode is None:
+            return 'FFmpeg 进程未返回状态（可能被系统或安全软件终止）'
+        return 'FFmpeg 未能完成转换（详见下方 FFmpeg 输出）'
+
+    def _report_failure(self, cmd: List[str], output_file: str, returncode: Optional[int],
+                        output_lines, produced: bool,
+                        failure_sink: Optional[Dict] = None) -> str:
+        """把失败原因同时送到日志面板与日志文件（日志必须具体、可排查）
+
+        Args:
+            cmd: 实际执行的 FFmpeg 命令
+            output_file: 输出文件路径
+            returncode: FFmpeg 返回码（None 表示取不到）
+            output_lines: FFmpeg 输出行（含错误行）
+            produced: 输出文件是否已生成
+            failure_sink: 可选的诊断信息载体，供调用方决定是否回退 CPU 重试
+
+        Returns:
+            str: 中文原因摘要
+        """
+        explanation = self._explain_failure(output_lines, returncode)
+        rc_text = '未知' if returncode is None else str(returncode)
+        if failure_sink is not None:
+            failure_sink.update({
+                'returncode': returncode,
+                'explanation': explanation,
+                'lines': list(output_lines or []),
+                'produced': produced,
+            })
+        self._on_log('error', f'转换失败: {explanation}')
+        self._on_log('error', f'FFmpeg 返回码: {rc_text}')
+        shown = [line for line in (output_lines or [])
+                 if not any(key in line for key in ('frame=', 'size=', 'time=', 'out_time_ms'))]
+        for line in shown[-5:]:
+            self._on_log('error', line)
+        if produced:
+            self._on_log('warning', f'注意: 输出文件已生成但 FFmpeg 报错，文件可能不完整: {output_file}')
+
+        try:
+            size_text = f'{os.path.getsize(output_file) / 1024 / 1024:.2f} MB'
+        except OSError:
+            size_text = '不存在或无法读取'
+        body = '\n'.join(shown[-_FAILURE_TAIL_LINES:]) or '(无输出)'
+        log_path = history_dir() / 'converter.log'
+        logger.error(
+            "转换失败\n"
+            f"  返回码: {rc_text}\n"
+            f"  原因: {explanation}\n"
+            f"  命令: {_format_cmd(cmd)}\n"
+            f"  输出文件: {output_file}（{size_text}）\n"
+            f"  FFmpeg 输出（最后 {_FAILURE_TAIL_LINES} 行）:\n{body}"
+        )
+        self._on_log('warning', f'完整命令与错误输出已写入日志: {log_path}')
+        return explanation
+
     def _run_ffmpeg(self, cmd: List[str], input_file: str, output_file: str,
                     output_ext: str, opts: ConvertOptions, add_to_history: bool = True,
-                    gen: Optional[int] = None) -> bool:
+                    gen: Optional[int] = None,
+                    failure_sink: Optional[Dict] = None) -> bool:
         process = None
+        reader_thread = None
         try:
             total_duration = self.get_duration(input_file)
             if opts.trim_duration:
@@ -244,6 +450,10 @@ class MediaConverter:
                     total_duration = parsed
             if total_duration <= 0 and Path(input_file).suffix.lower() in IMAGE_EXTS:
                 total_duration = 5.0
+
+            logger.debug(f"FFmpeg 命令: {_format_cmd(cmd)}")
+            # 运行前输出文件快照：用于判断"是否真的写出来了"（旧文件可能残留）
+            snapshot = self._output_snapshot(output_file)
 
             with self._process_lock:
                 if self._cancel_event.is_set():
@@ -258,6 +468,7 @@ class MediaConverter:
                 self._active_processes.add(process)
 
             error_lines = []
+            tail_lines = deque(maxlen=80)
 
             # 用独立读取线程消费 stdout 管道，主线程以非阻塞方式取行，
             # 这样 ffmpeg 挂起（管道保持打开、不再输出）时超时仍能触发。
@@ -297,6 +508,7 @@ class MediaConverter:
                 line = line.strip()
                 if not line:
                     continue
+                tail_lines.append(line)
                 if any(x in line for x in ['frame=', 'size=', 'time=', 'out_time_ms']):
                     self._on_progress(line)
                     pct = self._progress.parse_progress(line, total_duration)
@@ -310,15 +522,36 @@ class MediaConverter:
                     self._on_log('error', line)
 
             if timed_out:
+                if failure_sink is not None:
+                    failure_sink.update({'returncode': None, 'timed_out': True,
+                                         'explanation': '转换超时', 'lines': list(tail_lines),
+                                         'produced': False})
                 self._on_log('error', f'转换超时 ({max_wait}s)，已终止')
-                logger.error(f"FFmpeg 执行超时 ({max_wait}s)，强制终止")
+                logger.error(
+                    "FFmpeg 执行超时，强制终止\n"
+                    f"  超时阈值: {max_wait}s\n"
+                    f"  命令: {_format_cmd(cmd)}\n"
+                    f"  最后输出:\n" + '\n'.join(list(tail_lines)[-10:])
+                )
                 try:
                     process.kill()
                     process.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
                 return False
-            if process.returncode == 0:
+
+            # 关键修复：读取线程先于进程回收结束，必须显式 wait() 才能拿到
+            # 真实返回码；否则成功转换也会被判成"返回码: None"。
+            returncode = self._wait_returncode(process)
+
+            if self._cancel_event.is_set() or (gen is not None and gen != self._cancel_gen):
+                self._on_log('warning', '转换已取消')
+                logger.info("转换已取消，未写入历史记录")
+                return False
+
+            produced = self._output_produced(output_file, snapshot)
+
+            if returncode == 0:
                 try:
                     size = os.path.getsize(output_file) / 1024 / 1024
                 except OSError as e:
@@ -330,10 +563,26 @@ class MediaConverter:
                     target_format = output_ext.replace('.', '')
                     self.history.add_record(input_file, target_format, opts, output_file)
                 return True
-            self._on_log('error', '转换失败')
-            for line in error_lines[-3:]:
-                self._on_log('error', line)
-            logger.error(f"转换失败，返回码: {process.returncode}")
+
+            if returncode is None and produced:
+                # 进程退出状态无法确定（例如被外部工具回收），但输出确实生成了：
+                # 判定为完成并明确告知，避免"转换完成却提示失败"。
+                try:
+                    size = os.path.getsize(output_file) / 1024 / 1024
+                except OSError:
+                    size = 0.0
+                message = (f'转换完成: {size:.2f} MB'
+                           f'（FFmpeg 未返回退出状态，已按输出文件判定成功）')
+                self._on_log('warning', message)
+                logger.warning(f"{message} 输出: {output_file}")
+                if add_to_history:
+                    target_format = output_ext.replace('.', '')
+                    self.history.add_record(input_file, target_format, opts, output_file)
+                return True
+
+            self._report_failure(cmd, output_file, returncode,
+                                 list(tail_lines) + error_lines, produced,
+                                 failure_sink=failure_sink)
             return False
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, TypeError, AttributeError) as e:
             self._on_log('error', f'错误: {e}')
@@ -356,7 +605,7 @@ class MediaConverter:
                         stdout.close()
                     except (OSError, ValueError):
                         pass
-                if 'reader_thread' in locals() and reader_thread.is_alive():
+                if reader_thread is not None and reader_thread.is_alive():
                     reader_thread.join(timeout=2)
                 with self._process_lock:
                     self._active_processes.discard(process)
@@ -471,12 +720,80 @@ class MediaConverter:
         elif is_audio_output and is_video_input:
             self._on_log('info', '视频提取音频模式')
 
+        if opts.use_gpu and not self.gpu_status.usable and not self._gpu_warned:
+            # 用户勾了 GPU 加速但硬件编码不可用：必须说清楚为什么回退 CPU（只提示一次）
+            self._gpu_warned = True
+            self._on_log('warning', f'GPU 加速不可用，本次将使用 CPU 编码：{self.gpu_hint}')
+            for advice_line in (self.gpu_status.advice or '').splitlines():
+                if advice_line.strip():
+                    self._on_log('warning', advice_line)
+
         cmd = self.build_command(input_file, output_file, opts)
         if cmd is None:
             self._on_log('error', '无法构建命令')
             return False
-        return self._run_ffmpeg(cmd, input_file, output_file,
-                                output_ext, opts, add_to_history, gen)
+        failure: Dict = {}
+        ok = self._run_ffmpeg(cmd, input_file, output_file,
+                              output_ext, opts, add_to_history, gen,
+                              failure_sink=failure)
+        if ok or not opts.use_gpu:
+            return ok
+        return self._retry_with_cpu(cmd, failure, input_file, output_file,
+                                    output_ext, opts, add_to_history, gen)
+
+    def _retry_with_cpu(self, gpu_cmd: List[str], failure: Dict, input_file: str,
+                        output_file: str, output_ext: str, opts: ConvertOptions,
+                        add_to_history: bool, gen: Optional[int]) -> bool:
+        """GPU 路径失败后自动用 CPU 重试一次。
+
+        现实里"编码器检测通过、实际转换却失败"很常见（硬件解码不兼容当前视频、
+        显卡被占用、驱动 bug 等）。旧行为直接报失败，用户只能自己关掉 GPU 重来；
+        这里在确认失败与硬件加速有关且换 CPU 有意义时自动重试，避免白折腾。
+
+        Returns:
+            bool: 重试结果；不满足重试条件时返回 False
+        """
+        if failure.get('timed_out'):
+            return False
+        if self._cancel_event.is_set() or (gen is not None and gen != self._cancel_gen):
+            return False
+        cmd_text = ' '.join(str(part) for part in gpu_cmd).lower()
+        used_gpu = ('-hwaccel' in cmd_text
+                    or any(name in cmd_text for name in _GPU_CODEC_NAMES))
+        if not used_gpu:
+            return False
+        output_text = '\n'.join(failure.get('lines') or [])
+        if _NO_GPU_RETRY_RE.search(output_text):
+            # 磁盘/权限/输入文件本身的问题，换 CPU 也一样失败
+            return False
+
+        fallback_opts = self._cpu_fallback_opts(opts)
+        fallback_cmd = self.build_command(input_file, output_file, fallback_opts)
+        if fallback_cmd is None:
+            return False
+        if self._cancel_event.is_set():
+            return False
+
+        logger.warning(
+            "GPU 硬件加速转换失败，自动改用 CPU 重试\n"
+            f"  GPU 命令: {_format_cmd(gpu_cmd)}\n"
+            f"  CPU 命令: {_format_cmd(fallback_cmd)}\n"
+            f"  失败原因: {failure.get('explanation', '')}"
+        )
+        self._on_log('warning', 'GPU 硬件加速转换失败，已自动改用 CPU 重新转换…')
+        ok = self._run_ffmpeg(fallback_cmd, input_file, output_file,
+                              output_ext, fallback_opts, add_to_history, gen)
+        if ok:
+            self._on_log('info', '已使用 CPU 编码完成转换')
+        else:
+            self._on_log('error', 'CPU 编码重试同样失败，请检查上面的 FFmpeg 错误输出')
+        return ok
+
+    @staticmethod
+    def _cpu_fallback_opts(opts: ConvertOptions) -> ConvertOptions:
+        """生成 CPU 回退参数：关闭 GPU，并清除用户显式选择的硬件编码器"""
+        codec = None if (opts.codec or '').lower() in _GPU_CODEC_NAMES else opts.codec
+        return dataclass_replace(opts, use_gpu=False, codec=codec)
 
     def get_default_opts(self, target_format: str, media_type: str = 'video') -> ConvertOptions:
         if media_type == 'video':

@@ -68,9 +68,14 @@ from .worker import (
     command_preview,
     detect_crop,
     ffmpeg_source_label,
+    gpu_advice_pairs,
+    gpu_status_message,
     history_rows,
     install_ffmpeg,
+    is_core_gpu_log,
+    is_core_gpu_noise,
     is_output_dir_valid,
+    localize_core_gpu_log,
     mark_install_prompted,
     media_type_of,
     output_path,
@@ -518,7 +523,8 @@ class MediaConverterTUI(App):
         self._apply_media_type('video')
         self._set_display('#size-row', False)   # 自定义分辨率输入默认隐藏
         self._load_history_rows()
-        self._log_handler = attach_tui_log_handler(self._on_log_record)
+        self._log_handler = attach_tui_log_handler(
+            self._on_log_record, record_filter=self._keep_log_record)
         if self._muted_console is None:
             self._muted_console = mute_console_logging()
         # 回放挂载前缓存的后台事件（初始化日志等）
@@ -600,6 +606,36 @@ class MediaConverterTUI(App):
         """
         self._post('log_line', line)
 
+    @staticmethod
+    def _keep_log_record(record: logging.LogRecord) -> bool:
+        """
+        logging 桥接过滤器：core 的中文 GPU 状态日志不进面板
+
+        core 的 GPU 结论/建议是中文单语（GUI 直接展示，是正确的）。TUI 用
+        :meth:`_write_gpu_report` 输出中英成对版本，因此这里把同一批日志从
+        logging 通道也滤掉：界面只出现一段结论，英文界面不出现成段中文。
+        日志文件（``history/converter.log``）不受影响，排障信息不丢。
+
+        Args:
+            record: logging 记录
+
+        Returns:
+            bool: True 表示保留，False 表示丢弃
+        """
+        try:
+            message = record.getMessage()
+        except (TypeError, ValueError):
+            return True
+        text = str(message)
+        if is_core_gpu_log(text):
+            return False
+        # 失败诊断块（返回码 + 完整命令 + FFmpeg 输出尾部）是写给
+        # history/converter.log 排障用的；面板已有简洁的「转换失败: 原因」
+        # 与错误行，不必把整块重复刷进界面。
+        if text.startswith('转换失败\n') or text.startswith('FFmpeg 执行超时，强制终止'):
+            return False
+        return True
+
     def _apply_event(self, kind: str, *args) -> None:
         """
         在 UI 线程应用一条工作线程事件
@@ -614,8 +650,7 @@ class MediaConverterTUI(App):
             return
         if kind == 'log':
             level, message = args
-            prefix = {'error': '✖ ', 'warning': '⚠ ', 'info': ''}.get(str(level), '')
-            self._write_log(f'{prefix}{message}')
+            self._apply_log_message(str(level), str(message))
         elif kind == 'log_line':
             self._write_log(str(args[0]))
         elif kind == 'progress':
@@ -698,11 +733,17 @@ class MediaConverterTUI(App):
         if result.get('ok'):
             source = result.get('source')
             source_text = ffmpeg_source_label(source) if source else ''
-            gpu = result.get('gpu_type')
-            if gpu:
+            gpu_name, gpu_usable = self._gpu_summary(result)
+            if gpu_usable:
                 self._set_text('#phase', t(
                     '就绪 · {src} · GPU: {name}', 'Ready · {src} · GPU: {name}',
-                    src=source_text, name=result.get('gpu_name') or gpu))
+                    src=source_text, name=gpu_name))
+            elif gpu_name:
+                # 有显卡但硬件编码不可用：明确写出型号，避免用户以为没识别到显卡
+                self._set_text('#phase', t(
+                    '就绪 · {src} · CPU 模式（检测到 {name}，硬件编码不可用）',
+                    'Ready · {src} · CPU mode (detected {name}; hardware encoding unavailable)',
+                    src=source_text, name=gpu_name))
             else:
                 self._set_text('#phase', t(
                     '就绪 · {src} · CPU 模式', 'Ready · {src} · CPU mode', src=source_text))
@@ -711,6 +752,7 @@ class MediaConverterTUI(App):
                 'FFmpeg initialized (source: {src}): {path}',
                 src=source_text, path=result.get('ffmpeg') or '?',
             ))
+            self._write_gpu_report(result)
             return
 
         self._set_text('#phase', t(
@@ -722,6 +764,58 @@ class MediaConverterTUI(App):
             title=t('初始化失败', 'Initialization failed'),
         )
         self._maybe_prompt_install()
+
+    @staticmethod
+    def _gpu_summary(result: Dict) -> Tuple[str, bool]:
+        """
+        从 bootstrap 结果提取显卡展示名与「硬件编码是否可用」
+
+        优先用 core 新增的 ``gpu_status``（``hardware_name`` / ``usable``），
+        旧字段 ``gpu_type`` / ``gpu_name`` 作为回退（core 尚未落地时同样可用）。
+
+        Args:
+            result: :func:`tui.worker.bootstrap` 的返回值
+
+        Returns:
+            Tuple[str, bool]: (显卡展示名, 硬件编码是否可用)；无显卡时名称为空串
+        """
+        status = result.get('gpu_status')
+        data = status if isinstance(status, dict) else {}
+        name = str(data.get('hardware_name') or '').strip()
+        if not name:
+            name = str(result.get('gpu_name') or '').strip()
+        usable = bool(data.get('usable')) or bool(result.get('gpu_type'))
+        if not name and usable:
+            name = str(result.get('gpu_type') or '').strip().upper()
+        return name, usable
+
+    def _write_gpu_report(self, result: Dict) -> None:
+        """
+        把 GPU 硬件编码状态写进日志面板
+
+        - 硬件编码可用 → INFO 一行结论；
+        - 检测到显卡但不可用 → WARNING 结论 + 逐行可执行建议；
+        - 没有可用显卡 → INFO 一行「使用 CPU 编码」。
+
+        core 自己输出的中文 GPU 结论/建议已被过滤（见 :func:`is_core_gpu_log`），
+        因此面板里同一结论只会出现这一段；文案一律取 :mod:`tui.worker` 里的
+        中英成对结果按当前语言选择，不把中文 message 塞进英文界面。
+
+        Args:
+            result: :func:`tui.worker.bootstrap` 的返回值
+        """
+        status = result.get('gpu_status')
+        if not isinstance(status, dict) or not status:
+            return
+        message_zh, message_en = gpu_status_message(status)
+        if bool(status.get('usable')) or not str(
+                status.get('hardware_type') or '').strip():
+            # 可用 / 无硬件：一行 INFO 即可（无硬件属正常回退 CPU，不吓用户）
+            self._write_log_level('info', t(message_zh, message_en))
+            return
+        self._write_log_level('warning', t(message_zh, message_en))
+        for advice_zh, advice_en in gpu_advice_pairs(status):
+            self._write_log(f'  · {t(advice_zh, advice_en)}')
 
     def _maybe_prompt_install(self) -> None:
         """缺 FFmpeg 时询问是否用 winget 安装（本机 + 内置都没有、且从未问过）"""
@@ -1389,6 +1483,39 @@ class MediaConverterTUI(App):
             self.query_one('#log', RichLog).write(line)
         except NoMatches:
             logger.debug('日志面板尚未挂载: %s', line)
+
+    def _write_log_level(self, level: str, message: str) -> None:
+        """
+        按日志级别写入日志面板（带级别前缀，必须在 UI 线程）
+
+        Args:
+            level: info / warning / error
+            message: 日志文本（已按当前语言本地化）
+        """
+        prefix = {'error': '✖ ', 'warning': '⚠ ', 'info': ''}.get(str(level), '')
+        self._write_log(f'{prefix}{message}')
+
+    def _apply_log_message(self, level: str, message: str) -> None:
+        """
+        把一条来自业务层（含 core）的日志落到面板，并处理 GPU 中文文案
+
+        - core 转换期的 GPU 回退警告（中文）→ 换成本地化成对文案；
+        - core 的中文 GPU 结论 / 建议（初始化阶段已由 TUI 用成对文案说明过）
+          → 丢弃，避免同一件事出现两段、英文界面出现成段中文；
+        - 其余日志原样按级别写入。
+
+        Args:
+            level: info / warning / error
+            message: 日志文本（可能由 core 直接给出中文）
+        """
+        pair = localize_core_gpu_log(message)
+        if pair is not None:
+            zh, en = pair
+            self._write_log_level(level, t(zh, en))
+            return
+        if is_core_gpu_noise(message):
+            return
+        self._write_log_level(level, message)
 
     def _warn(self, message: str) -> None:
         """

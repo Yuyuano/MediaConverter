@@ -132,6 +132,366 @@ def phase_label(phase: str) -> str:
     return t(pair[0], pair[1]) if pair else phase
 
 
+# ---------------------------------------------------------------- GPU 状态文案
+
+# GPU 检测原因码 → (中文, English)；键与 ``core.ffmpeg.GPU_*`` 常量一致
+_GPU_REASON_PAIRS: Dict[str, Tuple[str, str]] = {
+    'ok': ('硬件编码可用', 'hardware encoding available'),
+    'no_hardware': ('未检测到可用的显卡硬件编码',
+                    'no usable GPU hardware encoding detected'),
+    'encoder_missing': ('当前 FFmpeg 未包含对应的硬件编码器',
+                        'the current FFmpeg build lacks the matching hardware encoder'),
+    'driver_too_old': ('显卡驱动版本过旧', 'the graphics driver is too old'),
+    'driver_missing': ('显卡驱动未安装或无法加载',
+                       'the graphics driver is missing or cannot be loaded'),
+    'runtime_missing': ('硬件编码运行库缺失',
+                        'the hardware encoding runtime is missing'),
+    'verify_failed': ('硬件编码实测失败',
+                      'the hardware encoder failed a real test encode'),
+}
+
+# 未知原因码的兜底文案：(中文, English)
+_GPU_UNKNOWN_REASON: Tuple[str, str] = ('原因未知', 'unknown reason')
+
+# 没有硬件编码时的统一结论：(中文, English)
+_GPU_SOFTWARE_MESSAGE: Tuple[str, str] = (
+    '未检测到可用的显卡硬件编码，使用 CPU 编码',
+    'No usable GPU encoding detected; using CPU',
+)
+
+# 厂商 → (硬件编码家族名, 厂商展示名)
+_GPU_VENDORS: Dict[str, Tuple[str, str]] = {
+    'nvidia': ('NVENC', 'NVIDIA'),
+    'amd': ('AMF', 'AMD'),
+    'intel': ('QSV', 'Intel'),
+}
+
+# 识别不出具体厂商时的显卡展示名
+_GPU_GENERIC_NAME = 'GPU'
+
+# 修复前自动回退 CPU 的说明（各原因共用的最后一条建议）
+_GPU_CPU_FALLBACK: Tuple[str, str] = (
+    '修复前程序会自动使用 CPU 编码，转换仍可正常完成（只是速度较慢）',
+    'Until then the app falls back to CPU encoding; conversions still work, just slower',
+)
+
+
+def _gpu_dict(status: object) -> Dict:
+    """
+    把 GPUStatus（或同名字典）安全地转成普通字典
+
+    只接受 ``dict`` 或带 ``as_dict()`` 的 dataclass；其它输入（None / 字符串 /
+    MagicMock / 缺字段）一律返回空字典，保证文案函数永不抛异常。
+
+    Args:
+        status: GPUStatus 实例、字典或任意其它值
+
+    Returns:
+        Dict: GPU 状态字典；无法识别时返回空字典
+    """
+    if isinstance(status, dict):
+        return status
+    to_dict = getattr(status, 'as_dict', None)
+    if not callable(to_dict):
+        return {}
+    try:
+        data = to_dict()
+    except (AttributeError, TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _gpu_text(status: Dict, key: str) -> str:
+    """
+    读取 GPU 状态字典中的去空白字符串字段
+
+    Args:
+        status: GPU 状态字典
+        key: 字段名
+
+    Returns:
+        str: 字段文本；None / 缺字段 / 非字符串时返回空串
+    """
+    value = status.get(key)
+    if value is None:
+        return ''
+    return str(value).strip()
+
+
+def _gpu_display_name(status: Dict) -> str:
+    """
+    显卡展示名：真实型号 → 厂商名 → 'GPU'
+
+    Args:
+        status: GPU 状态字典
+
+    Returns:
+        str: 可用于界面的显卡名称
+    """
+    name = _gpu_text(status, 'hardware_name')
+    if name:
+        return name
+    vendor = _GPU_VENDORS.get(_gpu_text(status, 'hardware_type').lower())
+    if vendor is not None:
+        return vendor[1]
+    return _GPU_GENERIC_NAME
+
+
+def gpu_reason_pair(reason: str) -> Tuple[str, str]:
+    """
+    把 GPU 检测原因码转成中英成对文案
+
+    Args:
+        reason: 原因码（``ok`` / ``no_hardware`` / ``driver_too_old`` …）
+
+    Returns:
+        Tuple[str, str]: (中文, English)；未知原因时返回通用文案
+    """
+    key = str(reason or '').strip().lower()
+    return _GPU_REASON_PAIRS.get(key, _GPU_UNKNOWN_REASON)
+
+
+def gpu_status_message(status: Optional[Dict]) -> Tuple[str, str]:
+    """
+    把 GPU 检测结论整理成一行中英成对状态文案
+
+    - 硬件编码可用 → ``GPU 加速: <名称>``
+    - 检测到显卡但不可用 → ``检测到 <名称>，但硬件编码不可用：<原因>。已改用 CPU 编码``
+    - 没有可用显卡 → ``未检测到可用的显卡硬件编码，使用 CPU 编码``
+    - 输入为 None / 空 / 非字典 → 与「没有可用显卡」相同（安全兜底）
+
+    Args:
+        status: GPU 状态字典（``GPUStatus.as_dict()``）
+
+    Returns:
+        Tuple[str, str]: (中文, English)
+    """
+    data = _gpu_dict(status)
+    if not data:
+        return _GPU_SOFTWARE_MESSAGE
+
+    name = _gpu_display_name(data)
+    if bool(data.get('usable')):
+        return (f'GPU 加速: {name}', f'GPU acceleration: {name}')
+
+    if _gpu_text(data, 'hardware_type'):
+        reason_zh, reason_en = gpu_reason_pair(_gpu_text(data, 'reason'))
+        return (
+            f'检测到 {name}，但硬件编码不可用：{reason_zh}。已改用 CPU 编码',
+            f'Detected {name}, but hardware encoding is unavailable: {reason_en}. '
+            f'Falling back to CPU encoding',
+        )
+    return _GPU_SOFTWARE_MESSAGE
+
+
+def gpu_advice_pairs(status: Optional[Dict]) -> List[Tuple[str, str]]:
+    """
+    由 GPU 检测结论生成 1-3 条可执行建议（中英成对）
+
+    数字/名称一律取 ``status`` 里的实际值；``driver_version`` 为空时不会出现
+    悬空的「驱动 」字样。没有显卡硬件、硬件编码可用或输入非法时返回空列表。
+
+    Args:
+        status: GPU 状态字典（``GPUStatus.as_dict()``）
+
+    Returns:
+        List[Tuple[str, str]]: 建议列表，(中文, English)
+    """
+    data = _gpu_dict(status)
+    if not data or bool(data.get('usable')):
+        return []
+
+    reason = _gpu_text(data, 'reason').lower()
+    if reason in ('', 'ok', 'no_hardware'):
+        return []
+
+    hardware_type = _gpu_text(data, 'hardware_type').lower()
+    driver = _gpu_text(data, 'driver_version')
+    required = _gpu_text(data, 'required_version')
+
+    vendor = _GPU_VENDORS.get(hardware_type)
+    if vendor is not None:
+        family, vendor_name = vendor
+        # 带前导空格：与中文/英文句子拼接时自然分隔（'请安装或重装 NVIDIA 驱动'）
+        zh_driver_phrase = f' {vendor_name} 驱动'
+        en_driver_phrase = f' {vendor_name} driver'
+        zh_hw_phrase = f' {vendor_name} 显卡驱动'
+        en_hw_phrase = f' {vendor_name} graphics driver'
+    else:
+        family = _GPU_GENERIC_NAME
+        zh_driver_phrase = '显卡驱动'
+        en_driver_phrase = ' graphics driver'
+        zh_hw_phrase = '显卡驱动'
+        en_hw_phrase = ' graphics driver'
+
+    # 「（当前驱动 566.36）」这类补充说明只在有驱动版本时出现
+    zh_driver_note = f'（当前驱动 {driver}）' if driver else ''
+    en_driver_note = f' (current driver {driver})' if driver else ''
+
+    if reason == 'driver_too_old':
+        if required:
+            first_zh = (f'{family} 需要{zh_driver_phrase} {required} 或更新版本，'
+                        f'请更新显卡驱动后重启程序{zh_driver_note}')
+            first_en = (f'{family} requires{en_driver_phrase} {required} or newer; '
+                        f'update the driver and restart the app{en_driver_note}')
+        else:
+            first_zh = (f'{family} 需要更新版本的{zh_driver_phrase}，'
+                        f'请更新显卡驱动后重启程序{zh_driver_note}')
+            first_en = (f'{family} requires a newer{en_driver_phrase}; '
+                        f'update the driver and restart the app{en_driver_note}')
+        return [
+            (first_zh, first_en),
+            ('也可使用 7.x 及更早版本的 FFmpeg（设置 FFMPEG_PATH 指向它）以兼容当前驱动',
+             'Alternatively use FFmpeg 7.x or older (point FFMPEG_PATH at it) for '
+             'compatibility with the current driver'),
+            _GPU_CPU_FALLBACK,
+        ]
+
+    if reason == 'driver_missing':
+        return [
+            (f'请安装或重装{zh_driver_phrase}后重启程序{zh_driver_note}',
+             f'Install or reinstall the{en_driver_phrase}, '
+             f'then restart the app{en_driver_note}'),
+            _GPU_CPU_FALLBACK,
+        ]
+
+    if reason == 'runtime_missing':
+        return [
+            (f'请安装{zh_hw_phrase}运行库（更新显卡驱动即可）后重启程序{zh_driver_note}',
+             f'Install the{en_hw_phrase} runtime (updating the driver is enough), '
+             f'then restart the app{en_driver_note}'),
+            _GPU_CPU_FALLBACK,
+        ]
+
+    if reason == 'encoder_missing':
+        return [
+            (f'当前 FFmpeg 未包含 {family} 硬件编码器，请换用带硬件编码器的 FFmpeg，'
+             f'或把 FFMPEG_PATH 指向本机的 FFmpeg',
+             f'The current FFmpeg build has no {family} encoder; use an FFmpeg build '
+             f'with hardware encoders, or point FFMPEG_PATH at your local FFmpeg'),
+            _GPU_CPU_FALLBACK,
+        ]
+
+    if reason == 'verify_failed':
+        return [
+            (f'请尝试更新{zh_driver_phrase}后重启程序{zh_driver_note}',
+             f'Try updating the{en_driver_phrase}, then restart the app{en_driver_note}'),
+            ('若仍然失败，可关闭「GPU 加速」开关，改用 CPU 编码',
+             'If it still fails, turn off the "GPU acceleration" switch and use CPU encoding'),
+            _GPU_CPU_FALLBACK,
+        ]
+
+    # 未知原因码：给出通用可执行建议（仍限定在 1-3 条内）
+    return [
+        (f'请更新{zh_driver_phrase}后重启程序{zh_driver_note}',
+         f'Update the{en_driver_phrase}, then restart the app{en_driver_note}'),
+        _GPU_CPU_FALLBACK,
+    ]
+
+
+# ---------------------------------------------------------------- core 日志过滤
+
+# core 输出的中文 GPU 状态 / 建议日志前缀。TUI 在初始化后用中英成对文案重新
+# 说明同一结论（见 app._write_gpu_report），所以这些行不再进日志面板：
+# 界面只保留一段结论，英文界面也不会出现成段中文。
+_CORE_GPU_DROP_PREFIXES: Tuple[str, ...] = (
+    '未检测到可用的显卡硬件编码',
+    'GPU 硬件编码可用',
+    'GPU 状态:',
+    'GPU 加速: ',
+    '显卡: ',
+    '已自动使用 CPU 软件编码',
+    'GPU 硬件加速转换失败，自动改用 CPU 重试',
+    '解决办法一',
+    '解决办法二',
+    '当前 FFmpeg 的 ',
+    '本机识别到 ',
+    '在修复前',
+    '修复前',
+    '也可使用 7.x',
+    'FFmpeg 原始错误:',
+    '请安装/重装显卡驱动后重启本程序',
+    '请更新显卡驱动（AMD',
+    '请换用包含 nvenc',
+    '请更新显卡驱动后重启程序',
+)
+
+# core 的 GPU 结论行形如「检测到 <型号>，但…硬件编码不可用」：
+# 前缀 + 关键词双重判定，避免误伤其它以「检测到」开头的中文日志。
+_CORE_GPU_DETECT_PREFIX = '检测到 '
+_CORE_GPU_DETECT_KEYWORDS = ('硬件编码', '显卡驱动')
+
+# core 转换期的 GPU 回退警告 → (日志前缀, 中文, English)
+_CORE_GPU_LOCALIZE: Tuple[Tuple[str, str, str], ...] = (
+    (
+        'GPU 加速不可用，本次将使用 CPU 编码',
+        'GPU 加速不可用，本次将使用 CPU 编码',
+        'GPU acceleration unavailable; using CPU encoding for this conversion',
+    ),
+    (
+        'GPU 硬件加速转换失败，已自动改用 CPU 重新转换',
+        'GPU 硬件加速转换失败，已自动改用 CPU 重新转换…',
+        'GPU hardware encoding failed; retrying with CPU…',
+    ),
+)
+
+
+def is_core_gpu_noise(message: str) -> bool:
+    """
+    判断一行日志是否为 core 的中文 GPU 状态 / 建议输出
+
+    这类内容已由 TUI 用中英成对文案输出（初始化结论 + 可执行建议），
+    重复转发会在面板里出现两段结论，并让英文界面出现成段中文。
+
+    Args:
+        message: core 的原始日志文本（可能是多行）
+
+    Returns:
+        bool: True 表示应丢弃（界面已用成对文案说明同一结论）
+    """
+    text = str(message or '').strip()
+    if not text:
+        return False
+    if text.startswith(_CORE_GPU_DETECT_PREFIX):
+        return any(word in text for word in _CORE_GPU_DETECT_KEYWORDS)
+    return text.startswith(_CORE_GPU_DROP_PREFIXES)
+
+
+def localize_core_gpu_log(message: str) -> Optional[Tuple[str, str]]:
+    """
+    把 core 转换期的 GPU 回退警告换成中英成对文案
+
+    core 在 ``convert()`` 里会输出中文的「GPU 加速不可用…」/「硬件加速失败，
+    已自动改用 CPU…」；TUI 需要按当前语言展示，因此替换而不是原样转发。
+    警告后紧跟的中文建议行由 :func:`is_core_gpu_noise` 丢弃（初始化阶段已说过）。
+
+    Args:
+        message: core 的原始日志文本
+
+    Returns:
+        Optional[Tuple[str, str]]: (中文, English)；无需本地化时返回 None
+    """
+    text = str(message or '').strip()
+    for prefix, zh, en in _CORE_GPU_LOCALIZE:
+        if text.startswith(prefix):
+            return (zh, en)
+    return None
+
+
+def is_core_gpu_log(message: str) -> bool:
+    """
+    是否为需要拦截的 core GPU 日志（含可本地化的转换期警告）
+
+    Args:
+        message: core 的原始日志文本
+
+    Returns:
+        bool: True 表示 TUI 不应原样转发
+    """
+    return (localize_core_gpu_log(message) is not None
+            or is_core_gpu_noise(message))
+
+
 @dataclass
 class Events:
     """工作线程 → UI 的事件回调集合（全部可选，未设置时静默忽略）
@@ -540,24 +900,114 @@ def _ensure_ffmpeg(converter, events: Optional[Events]) -> bool:
         return False
 
 
+def _gpu_status_payload(converter) -> Optional[Dict]:
+    """
+    读取 ``converter.gpu_status`` 并转成字典
+
+    core 新增的 ``GPUStatus`` 是较新的契约：本机 core 尚未落地时应静默跳过，
+    而不是让整个初始化失败。
+
+    Args:
+        converter: MediaConverter 实例
+
+    Returns:
+        Optional[Dict]: ``GPUStatus.as_dict()``；取不到时返回 None
+    """
+    try:
+        status = getattr(converter, 'gpu_status', None)
+    except (AttributeError, TypeError, ValueError):
+        return None
+    data = _gpu_dict(status)
+    return data or None
+
+
+def _gpu_hint_text(converter) -> str:
+    """
+    读取 ``converter.gpu_hint``（core 尚未落地或非字符串时返回空串）
+
+    Args:
+        converter: MediaConverter 实例
+
+    Returns:
+        str: 一行 GPU 概要；取不到时返回 ''
+    """
+    try:
+        hint = getattr(converter, 'gpu_hint', '')
+    except (AttributeError, TypeError, ValueError):
+        return ''
+    return hint.strip() if isinstance(hint, str) else ''
+
+
+class _BootstrapLogFilter:
+    """``bootstrap()`` 期间的事件代理：滤掉 core 的中文 GPU 日志，其余原样转发
+
+    ``core.init()`` 会用中文通过 ``on_log`` 输出「识别到显卡但硬件编码不可用」
+    的结论 + 逐行建议（GUI 直接展示，是正确的）；TUI 随后由
+    ``App._write_gpu_report()`` 用中英成对文案重新输出同一结论。因此在
+    ``init()`` 这一段：
+
+    - 丢弃 **warning** 级日志（当前只用于 GPU 不可用说明）；
+    - 丢弃中文 GPU 结论行（例如「未检测到可用的显卡硬件编码…」）；
+    - info 级的普通信息（如 ``FFmpeg: 9.1``）照旧转发。
+
+    只代理 ``emit_log``，其余事件方法经 ``__getattr__`` 委托给真实 events，
+    因此不复制 :class:`Events` 的其它语义；``init()`` 结束后由
+    ``converter.reset_callbacks()`` 恢复，后续转换日志不受影响。
+    """
+
+    def __init__(self, events: Events):
+        """
+        初始化代理
+
+        Args:
+            events: 真实事件集合（App 构造的 events）
+        """
+        self._events = events
+
+    def emit_log(self, level: str, message: str) -> None:
+        """
+        转发日志（warning 与中文 GPU 结论行被丢弃）
+
+        Args:
+            level: 日志级别
+            message: 日志文本
+        """
+        if str(level or '').strip().lower() == 'warning':
+            return
+        text = '' if message is None else str(message)
+        if is_core_gpu_log(text):
+            return
+        self._events.emit_log(level, message)
+
+    def __getattr__(self, name: str):
+        """其余事件方法（emit_phase / emit_progress …）委托给真实 events"""
+        return getattr(self._events, name)
+
+
 def bootstrap(converter, events: Optional[Events] = None) -> Dict:
     """
     启动初始化：定位 FFmpeg 并检测 GPU 加速能力（阻塞，需在工作线程调用）
 
     ``converter.init()`` 内部会写日志（FFmpeg 版本 / GPU / CPU 模式），
-    这里临时挂上回调让这些日志进入 TUI 日志面板。
+    这里临时挂上回调让这些日志进入 TUI 日志面板；中文 GPU 结论由
+    :class:`_BootstrapLogFilter` 过滤掉（TUI 用中英成对文案另行输出）。
 
     Args:
         converter: MediaConverter 实例
         events: 事件集合
 
     Returns:
-        Dict: ``ok`` / ``ffmpeg`` / ``gpu_type`` / ``gpu_name``
+        Dict: ``ok`` / ``ffmpeg`` / ``source`` / ``gpu_type`` / ``gpu_name``
+        / ``gpu_status``（``GPUStatus.as_dict()``，取不到时 None）
+        / ``gpu_hint``（一行概要，取不到时 ''）
     """
     if events is not None:
         events.emit_phase('init')
     try:
-        _set_callbacks(converter, events)
+        _set_callbacks(
+            converter,
+            _BootstrapLogFilter(events) if events is not None else None,
+        )
         ok = bool(converter.init())
     except (OSError, RuntimeError, ValueError):
         logger.error('TUI 初始化 FFmpeg 失败', exc_info=True)
@@ -572,6 +1022,8 @@ def bootstrap(converter, events: Optional[Events] = None) -> Dict:
         'source': detected.get('source'),
         'gpu_type': converter.gpu_type,
         'gpu_name': converter.gpu_name,
+        'gpu_status': _gpu_status_payload(converter),
+        'gpu_hint': _gpu_hint_text(converter),
     }
 
 
@@ -853,6 +1305,8 @@ def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
             'ffmpeg': converter.ffmpeg_path,
             'gpu_type': converter.gpu_type,
             'gpu_name': converter.gpu_name,
+            'gpu_status': _gpu_status_payload(converter),
+            'gpu_hint': _gpu_hint_text(converter),
         }
 
     # 安装成功后重新探测并初始化（本机优先、内置兜底）

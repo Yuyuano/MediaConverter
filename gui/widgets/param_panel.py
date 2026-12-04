@@ -10,6 +10,31 @@ from core.options import ConvertOptions
 from core.validators import parse_size
 
 
+# GPUStatus.reason → GPU 控件 tooltip 用的中文说明
+_GPU_REASON_LABELS = {
+    'driver_too_old': '驱动版本过旧',
+    'driver_missing': '显卡驱动未安装',
+    'runtime_missing': '编码运行库缺失',
+    'encoder_missing': 'FFmpeg 缺少该编码器',
+    'verify_failed': '硬件编码实测失败',
+}
+
+# 识别不到具体型号时的厂商展示名
+_GPU_VENDOR_LABELS = {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}
+
+
+def _as_text(value) -> str:
+    """只接受 str，其余（None / MagicMock 等）一律视为空串。"""
+    return value if isinstance(value, str) else ''
+
+
+def _first_line(text: str) -> str:
+    for line in text.splitlines():
+        if line.strip():
+            return line.strip()
+    return ''
+
+
 def _make_btn_grid(buttons: list[tuple[str, QPushButton]], columns: int = 5) -> QGridLayout:
     grid = QGridLayout()
     grid.setSpacing(6)
@@ -805,14 +830,25 @@ class ParamPanel(QWidget):
         self.btn_auto_crop.setText("自动检测黑边")
 
     # ═══════ 公开接口 ═══════
-    def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = ''):
+    def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = '',
+                          hardware_name: str = '', reason: str = '',
+                          required_version: str = '', advice: str = ''):
+        """刷新 GPU 复选框与 GPU 编码器条目。
+
+        `available=False` 时控件保持禁用，并可通过 hardware_name/reason/advice
+        说明「有显卡但硬件编码不可用」的确切原因（驱动过旧等）。
+        """
         self._gpu_available = available
         self._gpu_type = gpu_type
         self.check_gpu.setEnabled(available)
         if available:
-            self.check_gpu.setText(f"启用 GPU 加速 ({gpu_name})")
+            display = hardware_name or gpu_name
+            self.check_gpu.setText(f"启用 GPU 加速 ({display})" if display else "启用 GPU 硬件加速")
+            self.check_gpu.setToolTip(f"GPU 加速: {display}" if display else '')
         else:
             self.check_gpu.setText("GPU 加速 (不可用)")
+            self.check_gpu.setToolTip(
+                self._gpu_unavailable_tooltip(hardware_name, reason, required_version, advice))
 
         gpu_items = {'nvidia': ('h264_nvenc', 'H.264 NVENC (GPU)'),
                      'amd': ('h264_amf', 'H.264 AMF (GPU)'),
@@ -824,6 +860,44 @@ class ParamPanel(QWidget):
         if available and gpu_type in gpu_items:
             codec_id, label = gpu_items[gpu_type]
             self.combo_codec.addItem(label, codec_id)
+
+    def _gpu_unavailable_tooltip(self, hardware_name: str, reason: str,
+                                 required_version: str, advice: str) -> str:
+        """GPU 不可用时的 tooltip：型号 + 中文原因 + 建议首行。"""
+        if not hardware_name and reason in ('', 'no_hardware'):
+            return '未检测到可用的显卡硬件编码'
+        head = (f"检测到 {hardware_name}，但硬件编码不可用"
+                if hardware_name else "硬件编码不可用")
+        label = _GPU_REASON_LABELS.get(reason, '')
+        text = f"{head}：{label}" if label else head
+        if required_version:
+            text += f"（需要 {required_version} 或更新）"
+        text += '。'
+        first = _first_line(advice)
+        if first:
+            text += f"\n{first}"
+        return text
+
+    def set_gpu_status(self, status):
+        """接收 core.ffmpeg.GPUStatus 并刷新 GPU 控件（None 时忽略）。"""
+        if status is None:
+            return
+        usable = getattr(status, 'usable', False)
+        if not isinstance(usable, bool):
+            return  # 非 GPUStatus 对象，忽略（避免测试替身/MagicMock 误改控件）
+        hardware_name = _as_text(getattr(status, 'hardware_name', ''))
+        hardware_type = _as_text(getattr(status, 'hardware_type', ''))
+        reason = _as_text(getattr(status, 'reason', ''))
+        required_version = _as_text(getattr(status, 'required_version', ''))
+        advice = _as_text(getattr(status, 'advice', ''))
+        # 硬件名优先真实型号，识别不到时退回厂商名（NVIDIA / AMD / Intel）
+        display_name = hardware_name or _GPU_VENDOR_LABELS.get(
+            hardware_type, hardware_type.upper())
+        self.set_gpu_available(
+            usable, display_name, hardware_type,
+            hardware_name=display_name, reason=reason,
+            required_version=required_version, advice=advice,
+        )
 
     def is_trim_enabled(self) -> bool:
         return self.check_trim.isChecked()

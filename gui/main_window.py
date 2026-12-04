@@ -22,6 +22,23 @@ logger = logging.getLogger('MediaConverter')
 
 _PAGE_ORDER = ['video', 'image', 'audio']
 
+# GPUStatus.reason → 状态栏用的简体中文短标签
+_GPU_REASON_SHORT = {
+    'driver_too_old': '驱动过旧',
+    'driver_missing': '驱动未安装',
+    'runtime_missing': '编码运行库缺失',
+    'encoder_missing': 'FFmpeg 缺少该编码器',
+    'verify_failed': '实测失败',
+}
+
+# 识别不到具体型号时的厂商展示名
+_GPU_VENDOR_LABELS = {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}
+
+
+def _as_text(value) -> str:
+    """只接受 str，其余（None / MagicMock 等）一律视为空串。"""
+    return value if isinstance(value, str) else ''
+
 
 def _fmt_to_media_type(fmt: str) -> str:
     ext = f".{fmt.lower()}"
@@ -49,6 +66,9 @@ class MainWindow(QMainWindow):
         self._converters = {}
         self._detect_worker = None
         self._install_worker = None
+        self._gpu_status = None
+        self._gpu_warning_logged = False   # 「硬件存在但不可用」警告只写一次
+        self._gpu_advice_shown = False     # 建议逐行写入日志面板只写一次
         self._init_ui()
         self._connect_signals()
         self._start_gpu_detect()
@@ -118,6 +138,7 @@ class MainWindow(QMainWindow):
                 '失败': t.get('error', '#f38ba8'),
                 '错误': t.get('error', '#f38ba8'),
                 '取消': t.get('warning', '#f9e2af'),
+                '未启用': t.get('warning', '#f9e2af'),
             }
             default = t.get('on_surface_variant', '#a6adc8')
         else:
@@ -147,6 +168,7 @@ class MainWindow(QMainWindow):
     def _start_gpu_detect(self):
         self._detect_worker = DetectWorker(self._converters['video'])
         self._detect_worker.detected.connect(self._on_gpu_detected)
+        self._detect_worker.gpu_status.connect(self._on_gpu_status)
         self._detect_worker.finished.connect(self._detect_worker.deleteLater)
         self._detect_worker.start()
 
@@ -159,6 +181,60 @@ class MainWindow(QMainWindow):
             self._set_status("就绪 (CPU 模式)")
         # 初始化同时会定位 FFmpeg：没有可用版本时按需询问一次 winget 安装
         self._maybe_prompt_install_ffmpeg()
+
+    def _on_gpu_status(self, status):
+        """显卡检测结论（可能为 None）：刷新状态栏文案/提示与视频页日志建议。
+
+        硬件存在但编码不可用（如 NVIDIA 驱动过旧）时，不再静默回退 CPU，
+        而是在状态栏写明型号与原因，并把可执行建议写进视频页日志面板。
+        """
+        if status is None:
+            return
+        usable = getattr(status, 'usable', False)
+        if not isinstance(usable, bool):
+            return  # 非 GPUStatus 对象，忽略（避免测试替身/MagicMock 误改界面）
+        self._gpu_status = status
+        hardware_type = _as_text(getattr(status, 'hardware_type', None)).lower()
+        hardware_name = _as_text(getattr(status, 'hardware_name', ''))
+        reason = _as_text(getattr(status, 'reason', ''))
+        message = _as_text(getattr(status, 'message', ''))
+        advice = _as_text(getattr(status, 'advice', ''))
+
+        # 参数面板同步同一份结论（GPU 复选框 tooltip 展示型号/原因/建议首行）
+        for page in self.pages.values():
+            page.set_gpu_status(status)
+
+        # 状态栏 label tooltip：一行结论 + 多行建议
+        if hardware_type:
+            tip_parts = [part for part in (message, advice) if part]
+            self._status_label.setToolTip('\n'.join(tip_parts))
+        else:
+            self._status_label.setToolTip('')
+
+        # 状态栏正文：无硬件时保留 _on_gpu_detected 的「就绪 (CPU 模式)」
+        vendor = _GPU_VENDOR_LABELS.get(hardware_type, hardware_type.upper())
+        if usable:
+            conv = self._converters.get('video')
+            fallback = _as_text(getattr(conv, 'gpu_name', '')) if conv is not None else ''
+            self._set_status(f"GPU: {hardware_name or fallback or vendor}")
+        elif hardware_type:
+            display = hardware_name or vendor
+            short = _GPU_REASON_SHORT.get(reason, '不可用')
+            self._set_status(f"GPU: {display}（未启用：{short}）")
+
+        # 硬件存在但不可用：把原因与逐行建议写进视频页日志，避免用户误以为没识别到显卡
+        if hardware_type and not usable:
+            page = self.pages.get('video')
+            if page is not None:
+                if message and not self._gpu_warning_logged:
+                    self._gpu_warning_logged = True
+                    page.progress_panel.append_log('warning', message)
+                if advice and not self._gpu_advice_shown:
+                    self._gpu_advice_shown = True
+                    for line in advice.splitlines():
+                        text = line.strip()
+                        if text:
+                            page.progress_panel.append_log('warning', text)
 
     def _maybe_prompt_install_ffmpeg(self):
         """缺 FFmpeg 时询问一次是否用 winget 自动安装（本机优先，内置兜底）"""

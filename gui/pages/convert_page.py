@@ -40,6 +40,7 @@ class ConvertPage(QWidget):
         self._media_type = media_type
         self._current_file = None
         self._file_info = {}
+        self._gpu_status = None
         self._worker = None
         self._crop_worker = None
         self._info_worker = None
@@ -417,6 +418,11 @@ class ConvertPage(QWidget):
 
     def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = ''):
         self.param_panel.set_gpu_available(available, gpu_name, gpu_type)
+
+    def set_gpu_status(self, status):
+        """缓存并转发显卡检测结论（core.ffmpeg.GPUStatus，可能为 None）。"""
+        self._gpu_status = status
+        self.param_panel.set_gpu_status(status)
 
     def load_file(self, filepath: str):
         self.file_drop.set_file(filepath)

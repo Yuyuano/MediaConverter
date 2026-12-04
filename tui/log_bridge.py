@@ -233,21 +233,30 @@ def install_tui_logging(
 class TUILogHandler(logging.Handler):
     """把日志记录转发给回调（回调负责跨线程投递到 UI）"""
 
-    def __init__(self, callback: Callable[[str], None], level: int = logging.INFO):
+    def __init__(
+        self,
+        callback: Callable[[str], None],
+        level: int = logging.INFO,
+        record_filter: Optional[Callable[[logging.LogRecord], bool]] = None,
+    ):
         """
         初始化桥接 handler
 
         Args:
             callback: 回调函数 callback(line: str)，将收到格式化后的日志行
             level: 面板显示级别
+            record_filter: 可选的记录过滤器，返回 False 的记录不会进入面板
         """
         super().__init__(level)
         self._callback = callback
+        self._record_filter = record_filter
         self.setFormatter(logging.Formatter(PANEL_FORMAT, PANEL_DATEFMT))
 
     def emit(self, record: logging.LogRecord) -> None:
         """格式化并转发日志记录；任何异常都吞掉以免影响工作线程"""
         try:
+            if self._record_filter is not None and not self._record_filter(record):
+                return
             self._callback(self.format(record))
         except Exception:  # noqa: BLE001 - 日志失败绝不能影响业务线程
             pass
@@ -281,17 +290,22 @@ def ensure_tui_log_handler(handler: logging.Handler) -> int:
     return attached
 
 
-def attach_tui_log_handler(callback: Callable[[str], None]) -> TUILogHandler:
+def attach_tui_log_handler(
+    callback: Callable[[str], None],
+    record_filter: Optional[Callable[[logging.LogRecord], bool]] = None,
+) -> TUILogHandler:
     """
     创建并挂载面板桥接 handler
 
     Args:
         callback: 日志行回调（一般由 App 用 ``call_from_thread`` 包装）
+        record_filter: 可选的记录过滤器（返回 False 的记录不进面板，
+            用于丢弃 core 的中文 GPU 状态日志——TUI 自己会输出成对文案）
 
     Returns:
         TUILogHandler: 已挂载的 handler（退出时用于 detach）
     """
-    handler = TUILogHandler(callback)
+    handler = TUILogHandler(callback, record_filter=record_filter)
     ensure_tui_log_handler(handler)
     return handler
 

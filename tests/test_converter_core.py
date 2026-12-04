@@ -644,5 +644,331 @@ class TestBuildCommand(unittest.TestCase):
         self.assertIsNone(cmd)
 
 
+class TestRunFfmpegCompletionDetection(unittest.TestCase):
+    """回归：FFmpeg 已成功完成却报"转换失败，返回码: None"。
+
+    根因：stdout 读取线程在管道 EOF 时先结束，主循环 break 后没有调用
+    wait()，`process.returncode` 仍是 None，于是被当成失败。
+    """
+
+    def setUp(self):
+        self.conv = MediaConverter()
+        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+        self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self.conv.history = MagicMock()
+        import tempfile
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.out = str(Path(self._tmp.name) / 'out.mp4')
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_wait_called_and_returncode_none_still_succeeds(self, mock_dur, mock_popen):
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter(['frame=1 time=00:00:01.00\n'])
+        mock_proc.returncode = None      # 读取结束时尚未回收 → 旧实现判失败
+        mock_proc.poll.return_value = None
+        mock_proc.wait.return_value = 0  # wait() 才能拿到真实返回码
+        mock_popen.return_value = mock_proc
+        Path(self.out).write_bytes(b'x' * 4096)
+
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
+
+        self.assertTrue(result)
+        self.assertTrue(mock_proc.wait.called, "必须在读取结束后显式 wait() 回收返回码")
+        self.conv.history.add_record.assert_called_once()
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_unknown_returncode_with_output_file_counts_as_success(self, mock_dur, mock_popen):
+        """返回码真的取不到（None）但输出文件确实生成 → 判定完成，不再误报失败"""
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter([])
+        mock_proc.returncode = None
+        mock_proc.poll.return_value = None
+        mock_proc.wait.return_value = None
+
+        def _produce(timeout=None):
+            Path(self.out).write_bytes(b'y' * 2048)
+            return None
+
+        mock_proc.wait.side_effect = _produce
+        mock_popen.return_value = mock_proc
+
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
+
+        self.assertTrue(result)
+        self.assertTrue(any(lvl == 'warning' and '转换完成' in msg for lvl, msg in logs))
+        self.conv.history.add_record.assert_called_once()
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_nonzero_returncode_without_output_is_failure(self, mock_dur, mock_popen):
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter(['Error: no such file or directory\n'])
+        mock_proc.returncode = 1
+        mock_proc.poll.return_value = 1
+        mock_proc.wait.return_value = 1
+        mock_popen.return_value = mock_proc
+
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
+
+        self.assertFalse(result)
+        self.assertTrue(any(lvl == 'error' and '转换失败' in msg for lvl, msg in logs))
+        self.assertTrue(any('返回码: 1' in msg for _, msg in logs))
+        self.conv.history.add_record.assert_not_called()
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_failure_logs_command_and_error_tail(self, mock_dur, mock_popen):
+        """"报错日志不明确"回归：失败必须把命令、返回码、FFmpeg 输出写进日志文件"""
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter(['No space left on device\n', 'Error writing trailer\n'])
+        mock_proc.returncode = 1
+        mock_proc.poll.return_value = 1
+        mock_proc.wait.return_value = 1
+        mock_popen.return_value = mock_proc
+
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
+        with self.assertLogs('MediaConverter', level='ERROR') as captured:
+            result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
+
+        self.assertFalse(result)
+        text = '\n'.join(captured.output)
+        self.assertIn('返回码: 1', text)
+        self.assertIn('命令:', text)
+        self.assertIn('-i in.mp4', text)
+        self.assertIn('磁盘空间不足', text)
+        self.assertIn('No space left on device', text)
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_cancel_during_run_is_not_reported_as_success(self, mock_dur, mock_popen):
+        """取消后即使输出文件有内容，也不能判成功（避免"取消了却提示完成"）"""
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter([])
+        mock_proc.returncode = -9
+        mock_proc.poll.return_value = -9
+        mock_proc.wait.return_value = -9
+        Path(self.out).write_bytes(b'partial')
+
+        def _cancel(*_args, **_kwargs):
+            self.conv._cancel_event.set()
+            return -9
+
+        mock_proc.wait.side_effect = _cancel
+        mock_popen.return_value = mock_proc
+
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
+
+        self.assertFalse(result)
+        self.assertTrue(any('取消' in msg for _, msg in logs))
+        self.conv.history.add_record.assert_not_called()
+
+    def test_explain_failure_known_patterns(self):
+        explain = MediaConverter._explain_failure
+        self.assertIn('磁盘空间不足', explain(['No space left on device'], 1))
+        self.assertIn('占用', explain(['Permission denied'], 1))
+        self.assertIn('损坏', explain(['Invalid data found when processing input'], 1))
+        self.assertIn('驱动版本过旧',
+                      explain(['Driver does not support the required nvenc API version'], 1))
+        self.assertIn('编码器初始化失败', explain(['Error while opening encoder'], 1))
+        self.assertIn('未返回状态', explain([], None))
+        self.assertIn('未能完成转换', explain(['random noise'], 1))
+
+    def test_output_produced_requires_new_content(self):
+        Path(self.out).write_bytes(b'old')
+        before = MediaConverter._output_snapshot(self.out)
+        self.assertFalse(MediaConverter._output_produced(self.out, before))
+        Path(self.out).write_bytes(b'new content that is longer')
+        self.assertTrue(MediaConverter._output_produced(self.out, before))
+        missing = str(Path(self._tmp.name) / 'nope.mp4')
+        self.assertIsNone(MediaConverter._output_snapshot(missing))
+        self.assertFalse(MediaConverter._output_produced(missing, None))
+
+
+class TestGpuStatusReporting(unittest.TestCase):
+    """初始化/转换时必须把"识别到显卡但不可用"说清楚（旧版只 DEBUG 后静默回退）"""
+
+    def setUp(self):
+        self.conv = MediaConverter()
+
+    def _status(self, **kwargs):
+        from core.ffmpeg import GPUStatus
+        return GPUStatus(**kwargs)
+
+    def test_gpu_hint_usable(self):
+        self.conv._ffmpeg_mgr._gpu_status = self._status(
+            hardware_type='nvidia', hardware_name='NVIDIA GeForce RTX 3060',
+            encoder='h264_nvenc', hwaccel='cuda', usable=True, reason='ok')
+        self.conv._ffmpeg_mgr.gpu_type = 'nvidia'
+        self.assertIn('RTX 3060', self.conv.gpu_hint)
+        self.assertIn('GPU 加速', self.conv.gpu_hint)
+
+    def test_gpu_hint_hardware_but_unusable(self):
+        self.conv._ffmpeg_mgr._gpu_status = self._status(
+            hardware_type='nvidia', hardware_name='NVIDIA GeForce RTX 4060',
+            driver_version='566.36', required_version='610.00',
+            reason='driver_too_old', usable=False,
+            message='检测到 NVIDIA GeForce RTX 4060，但显卡驱动版本过旧（需要 610.00 或更新版本），硬件编码不可用',
+            advice='解决办法一：更新驱动')
+        hint = self.conv.gpu_hint
+        self.assertIn('RTX 4060', hint)
+        self.assertIn('不可用', hint)
+        self.assertIn('驱动版本过旧', hint)
+
+    def test_gpu_hint_no_hardware(self):
+        self.conv._ffmpeg_mgr._gpu_status = self._status(reason='no_hardware')
+        self.assertIn('CPU', self.conv.gpu_hint)
+
+    def test_init_logs_actionable_warning(self):
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        status = self._status(
+            hardware_type='nvidia', hardware_name='NVIDIA GeForce RTX 4060',
+            driver_version='566.36', required_version='610.00',
+            reason='driver_too_old', usable=False,
+            message='检测到 NVIDIA GeForce RTX 4060，但显卡驱动版本过旧（需要 610.00 或更新版本），硬件编码不可用',
+            advice='解决办法一：到显卡厂商官网更新显卡驱动（推荐），更新后重启本程序。\n'
+                   '解决办法二：改用 7.x 及更早版本的 FFmpeg')
+        with patch.object(self.conv._ffmpeg_mgr, 'find_ffmpeg', return_value='/fake/ffmpeg'), \
+                patch.object(self.conv._ffmpeg_mgr, 'get_version', return_value='9.1'), \
+                patch.object(self.conv._ffmpeg_mgr, 'detect_gpu', return_value=(None, None)):
+            self.conv._ffmpeg_mgr._gpu_status = status
+            self.assertTrue(self.conv.init())
+
+        warnings = [msg for lvl, msg in logs if lvl == 'warning']
+        self.assertTrue(any('610.00' in msg for msg in warnings))
+        self.assertTrue(any('更新显卡驱动' in msg for msg in warnings))
+        self.assertIn('CPU', logs[-1][1])
+
+    def test_convert_warns_once_when_gpu_requested_but_unusable(self):
+        from core.ffmpeg import GPUStatus
+        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+        self.conv._ffmpeg_mgr._gpu_status = GPUStatus(
+            hardware_type='nvidia', hardware_name='RTX 4060', reason='driver_too_old',
+            usable=False, message='驱动过旧', advice='请更新驱动')
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        with patch('os.path.exists', return_value=True), \
+                patch('core.converter.MediaConverter.build_command', return_value=['ffmpeg']), \
+                patch('core.converter.MediaConverter._run_ffmpeg', return_value=True):
+            self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+            self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        gpu_warnings = [msg for lvl, msg in logs if lvl == 'warning' and 'GPU 加速不可用' in msg]
+        self.assertEqual(len(gpu_warnings), 1, "GPU 回退提示只应出现一次，避免刷屏")
+
+
+class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
+    """GPU 转换失败（硬件解码不兼容等）时自动用 CPU 重试一次"""
+
+    def setUp(self):
+        self.conv = MediaConverter()
+        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+        self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self.conv._ffmpeg_mgr.gpu_type = 'intel'
+        self.conv._ffmpeg_mgr._hwaccel = 'qsv'
+        self.conv.history = MagicMock()
+        self.gpu_cmd = ['ffmpeg', '-y', '-hwaccel', 'qsv', '-i', 'in.mp4',
+                        '-c:v', 'h264_qsv', 'out.mp4']
+        self.cpu_cmd = ['ffmpeg', '-y', '-i', 'in.mp4', '-c:v', 'libx264', 'out.mp4']
+
+    def _fake_build(self, *_args, **_kwargs):
+        opts = _args[2]
+        return self.gpu_cmd if opts.use_gpu else self.cpu_cmd
+
+    @patch('os.path.exists', return_value=True)
+    def test_gpu_failure_retries_with_cpu(self, mock_exists):
+        calls = []
+
+        def fake_run(cmd, input_file, output_file, output_ext, opts,
+                     add_to_history=True, gen=None, failure_sink=None):
+            calls.append((list(cmd), opts.use_gpu))
+            if failure_sink is not None:
+                failure_sink.update({'returncode': 1, 'lines': ['Decoding error: Invalid argument'],
+                                     'explanation': '硬件解码失败', 'produced': False})
+            return len(calls) > 1
+
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
+                patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
+            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+
+        self.assertTrue(result)
+        self.assertEqual(len(calls), 2)
+        self.assertIn('-hwaccel', calls[0][0])
+        self.assertNotIn('-hwaccel', calls[1][0])
+        self.assertIn('libx264', calls[1][0])
+        self.assertTrue(any('自动改用 CPU' in msg for _, msg in logs))
+
+    @patch('os.path.exists', return_value=True)
+    def test_no_retry_when_gpu_not_requested(self, mock_exists):
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            return False
+
+        with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
+                patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
+            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=False))
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 1)
+
+    @patch('os.path.exists', return_value=True)
+    def test_no_retry_for_disk_or_permission_errors(self, mock_exists):
+        calls = []
+
+        def fake_run(cmd, input_file, output_file, output_ext, opts,
+                     add_to_history=True, gen=None, failure_sink=None):
+            calls.append(list(cmd))
+            if failure_sink is not None:
+                failure_sink.update({'returncode': 1,
+                                     'lines': ['No space left on device'],
+                                     'explanation': '磁盘空间不足', 'produced': False})
+            return False
+
+        with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
+                patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
+            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 1, "磁盘/权限问题换 CPU 也不会成功，不该重试")
+
+    @patch('os.path.exists', return_value=True)
+    def test_no_retry_after_cancel(self, mock_exists):
+        calls = []
+
+        def fake_run(cmd, *args, **kwargs):
+            calls.append(list(cmd))
+            self.conv._cancel_event.set()
+            return False
+
+        with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
+                patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
+            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        self.assertFalse(result)
+        self.assertEqual(len(calls), 1)
+
+    def test_cpu_fallback_opts_drops_gpu_codec(self):
+        opts = ConvertOptions(use_gpu=True, codec='h264_nvenc', quality=23)
+        fallback = MediaConverter._cpu_fallback_opts(opts)
+        self.assertFalse(fallback.use_gpu)
+        self.assertIsNone(fallback.codec)
+        self.assertEqual(fallback.quality, 23)
+        keep = MediaConverter._cpu_fallback_opts(ConvertOptions(use_gpu=True, codec='libx265'))
+        self.assertEqual(keep.codec, 'libx265')
+
+
 if __name__ == '__main__':
     unittest.main()
