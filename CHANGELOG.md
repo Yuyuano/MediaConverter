@@ -4,6 +4,17 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.4.1
+
+### 变更
+
+- 发布包支持 **Slim / Full 两种变体**，GUI 与 TUI 各出两套（共 4 个包）：
+  - **Full**：内置 `ffmpeg.exe` + `ffprobe.exe`（来自 `ffmpeg/` 目录或 `FFMPEG_PATH`），完全离线可用；
+  - **Slim**：不内置 FFmpeg，启动时优先复用本机版本，缺失时只询问一次是否用 winget 自动安装。
+- `build.py` 新增 `--variant slim|full|both` 与环境变量 `MC_VARIANT`（默认 `full`，兼容旧行为）；产物命名：Full 沿用原名，Slim 加 `-slim` 后缀（`MediaConverter-slim/`、`MediaConverterTUI-slim/`）。
+- Full 版缺少 FFmpeg 时明确报错并提示获取方式（`FFMPEG_PATH` / `ffmpeg/` / `FFMPEG_AUTO_DOWNLOAD=true`），不再静默产出无 FFmpeg 的“Full”包。
+- `APP_VERSION` 升至 `5.4.1`。
+
 ## v5.4
 
 ### 新增

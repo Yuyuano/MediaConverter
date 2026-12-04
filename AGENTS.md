@@ -6,12 +6,14 @@
 # All commands use the venv python directly (no activate needed)
 .venv\Scripts\python.exe main.py              # Run GUI
 .venv\Scripts\python.exe tui.py               # Run TUI (Textual terminal UI)
-.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (422 tests across 19 files)
-.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 441)
-.venv\Scripts\python.exe build.py             # Package GUI to exe (needs FFmpeg binaries in ffmpeg/ dir)
-.venv\Scripts\python.exe build.py --ui tui    # Package TUI to MediaConverterTUI/ (console kept)
-.venv\Scripts\python.exe build.py --ui both   # Package both GUI + TUI
-.venv\Scripts\python.exe build.py --ui tui --dry-run  # Print PyInstaller args only
+.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (424 tests across 19 files)
+.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 443)
+.venv\Scripts\python.exe build.py --ui gui --variant full   # GUI Full -> MediaConverter/ (bundled FFmpeg)
+.venv\Scripts\python.exe build.py --ui gui --variant slim   # GUI Slim -> MediaConverter-slim/
+.venv\Scripts\python.exe build.py --ui tui --variant full   # TUI Full -> MediaConverterTUI/ (console kept)
+.venv\Scripts\python.exe build.py --ui tui --variant slim   # TUI Slim -> MediaConverterTUI-slim/
+.venv\Scripts\python.exe build.py --ui both --variant both  # All four packages (release)
+.venv\Scripts\python.exe build.py --ui tui --variant slim --dry-run  # Print PyInstaller args only
 ```
 
 Install deps: `.venv\Scripts\pip.exe install -r requirements.txt`
@@ -100,12 +102,13 @@ TUI 版本（`tui.py` + `tui/`）与 GUI 并列，复用同一套 `core/`，UI �
 - `core/converter.py` `concat_videos()` escapes backslashes in file list (`f.replace("\\", "\\\\").replace("'", "'\\''").replace("\n", "_").replace("\r", "_")`) to prevent FFmpeg concat demuxer escape injection. The concat filelist is written to **`tmp_dir()`** (project-local, never system %TEMP%).
 - `core/queue.py` uses `_tasks_lock` to protect `self.tasks` mutations (`add_task`/`reset`/`process`). `_do_convert` catches `TypeError` in addition to `OSError/ValueError/RuntimeError/SubprocessError`.
 - Worker lifecycle: **always** set `self._worker = None` in `_on_convert_done`, `_on_cancel`, and `cleanup`. Never rely solely on `deleteLater` — it defers C++ deletion, leaving a dangling Python reference. When disconnecting old worker signals, catch both `TypeError` and `RuntimeError` to handle already-deleted C++ objects. **Use `requestInterruption()` + `wait(10000)` instead of `terminate()`** — `QThread.terminate()` can permanently hold locks and leak subprocesses. ConvertPage has `_stop_worker(worker, wait_ms)` helper: on wait timeout it parks the worker in `_pending_workers` and connects `finished → deleteLater` (never delete a running QThread); it returns the still-running worker so callers can abort their flow.
-- Tests in `tests/` test `core/` modules (options, validators, ffmpeg, converter, history, queue, probe, command_builder, progress_parser), `gui/workers/` (convert_worker, crop_worker, detect_worker, batch_worker), plus `test_imports.py` smoke test, `test_param_panel.py` GUI widget test, the TUI suite (`test_tui_layers/i18n/worker/app.py`, `test_build_ui.py`), the FFmpeg setup suite (`test_ffmpeg_setup.py`) and the GUI install worker test — 422 tests, 19 files. The `_run_ffmpeg` timeout regression test (`test_run_ffmpeg_timeout_kills_hung_process`) simulates a hung pipe with `patch('queue.Queue.get', side_effect=Empty())` + faked `time.monotonic` — do NOT simulate hangs with an infinite stdout iterator, it feeds the reader forever and the loop never reaches the deadline branch (real hang deadlock, seen in v5.3 dev). `test_ffmpeg.py` calls `clear_gpu_cache()` in `setUp` — the module-level GPU cache would otherwise leak results between tests sharing the same fake ffmpeg path.
+- Tests in `tests/` test `core/` modules (options, validators, ffmpeg, converter, history, queue, probe, command_builder, progress_parser), `gui/workers/` (convert_worker, crop_worker, detect_worker, batch_worker), plus `test_imports.py` smoke test, `test_param_panel.py` GUI widget test, the TUI suite (`test_tui_layers/i18n/worker/app.py`, `test_build_ui.py`), the FFmpeg setup suite (`test_ffmpeg_setup.py`) and the GUI install worker test — 424 tests, 19 files. The `_run_ffmpeg` timeout regression test (`test_run_ffmpeg_timeout_kills_hung_process`) simulates a hung pipe with `patch('queue.Queue.get', side_effect=Empty())` + faked `time.monotonic` — do NOT simulate hangs with an infinite stdout iterator, it feeds the reader forever and the loop never reaches the deadline branch (real hang deadlock, seen in v5.3 dev). `test_ffmpeg.py` calls `clear_gpu_cache()` in `setUp` — the module-level GPU cache would otherwise leak results between tests sharing the same fake ffmpeg path.
 - `tests/test_imports.py` verifies ALL modules (core + gui, including all 7 workers and gui.theme) can be imported without error. Any structural change that breaks imports will fail this test immediately.
 - Tests in `backup/test_converter.py` test the legacy CLI module `backup/converter.py` — 19 tests. Both test suites should pass.
 - `backup/cli-v2/` was removed (isolated dead code). `backup/__init__.py` exists — required for `python -m unittest backup.test_converter` discovery.
 - `MediaConverter.spec` was deleted — build.py builds PyInstaller args inline and does NOT use a spec.
 - `build.py` uses `['--icon', str(icon_path)]` (list form) for space-safe icon paths; `SystemExit` from PyInstaller is caught alongside `RuntimeError`. `FFMPEG_SKIP_CONFIRM=true` bypasses the interactive prompt for CI builds.
+- `build.py` 变体：`--variant full`（默认，内置 FFmpeg，名字 `MediaConverter` / `MediaConverterTUI`）与 `--variant slim`（不内置，名字加 `-slim`）；Full 版需要 `ffmpeg/` 中有 ffmpeg.exe，可用 `FFMPEG_PATH` 或 `FFMPEG_AUTO_DOWNLOAD=true` 准备。**PyInstaller 6 onedir 会把 `--add-binary` 内的文件放进 `<app>/_internal/`**（不是 exe 同目录）；冻结运行时 `FFmpegManager.base_dir = sys._MEIPASS` 正指向该目录，所以内置 FFmpeg 能被 `core/ffmpeg_setup.bundled_candidates()` 识别，不要按“exe 同目录”去改探测逻辑。
 - Cancellation is **one-way** in `MediaConverter`: `cleanup()`/`cancel()` sets `_cancel_event` and increments `_cancel_gen`; `convert()`/`_run_ffmpeg()` refuse to start new processes once cancelled (checked under `_process_lock`), so a `convert()` call must snapshot `gen` at entry and pass it to `_run_ffmpeg()`. `reset_cancellation()` (also increments gen + clears event) authorizes new tasks — called by `ConvertWorker`/`BatchWorker`/`ConcatWorker` at `run()` start. `queue.process()` no longer clears its cancel event (each BatchWorker builds a fresh queue).
 - `core/ffmpeg.py` `detect_gpu()` checks for **all** GPU encoders: `h264_*`, `hevc_*`, `av1_*` per vendor (nvidia/amd/intel), then **verifies with a 1-frame lavfi encode** (`_verify_gpu_encoder`) so machines without the actual GPU fall back to CPU. `_find_ffprobe()` validates ffprobe with `-version` before accepting it, and falls back to PATH search if not co-located. `find_ffmpeg()` reads `FFMPEG_PATH` env var. `get_version()` uses compiled regex `_VERSION_RE` for reliable extraction. `_verify_ffmpeg_hash()` uses a `mtime_ns-size` fast fingerprint to skip full SHA256 on unchanged binaries. `detect_gpu()` results are cached in module-level `_GPU_DETECT_CACHE` keyed by (path, mtime_ns, size) — the three per-page converters share one detection.
 - `core/validators.py` `validate_output_dir()` normalizes `/` to `\` on Windows before checking `..` traversal, resolves symlinks via `os.path.realpath`. `parse_size()` supports height-only (`x720`) and width-only modes, rejects zero dimensions. `SIZE_PRESETS` includes 4K(3840x2160), 2K(2560x1440), 1080p, 720p, 480p. `SAFE_FFMPEG_FLAGS` (value-taking flags) and `SAFE_FFMPEG_BOOL_FLAGS` (`-an`/`-sn`/`-dn`) are separate whitelists — bool flags must not consume a value arg.
@@ -197,6 +200,8 @@ Core converter methods and their purposes:
 | `_run_ffmpeg()` | Executes ffmpeg subprocess, tracks in `_active_processes`, uses trimmed duration for progress when `opts.trim_duration` is set; emits `_on_eta` with `ETA H:MM:SS`; has **timeout protection**; calls `compute_eta()` on ProgressParser |
 | `cleanup()` | Terminates all active ffmpeg subprocesses; sets `_cancel_event` before killing processes |
 | `cleanup()` | Terminates all active ffmpeg subprocesses |
+
+
 
 
 

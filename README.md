@@ -59,9 +59,19 @@ Windows 环境的一体化媒体转换工具，基于 FFmpeg，支持视频/图�
 ## 下载使用
 
 ### 直接使用
-1. 下载 `MediaConverter/` 文件夹
-2. 双击 `MediaConverter.exe` 运行
-3. 本机已安装 FFmpeg 时直接复用；没有时可让程序用 winget 一键安装（只询问一次）
+
+发布包提供四种组合（GUI / TUI × Full / Slim）：
+
+| 下载包 | 说明 |
+|--------|------|
+| `MediaConverter-*-full.zip` | GUI 内置 FFmpeg，解压双击 `MediaConverter.exe` 即可离线使用 |
+| `MediaConverter-*-slim.zip` | GUI 精简包（约 37 MB），本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-*-full.zip` | TUI 内置 FFmpeg：终端运行 `MediaConverterTUI.exe` |
+| `MediaConverterTUI-*-slim.zip` | TUI 精简包（约 14 MB）：终端运行 `MediaConverterTUI-slim.exe` |
+
+1. 解压后运行对应 exe（TUI 需在终端窗口内运行，程序保留控制台）
+2. 本机已安装 FFmpeg 时优先复用；没有时可让程序用 winget 一键安装（只询问一次）
+3. 完全离线场景请选 `full` 版
 
 ### FFmpeg 检测与自动安装
 
@@ -102,36 +112,43 @@ python -m venv .venv
 
 ### 打包成 exe
 
-先准备 FFmpeg（两种方式任选）：
+每个 UI 都支持两种打包变体，可任意组合 `--ui` 与 `--variant`：
+
+| 变体 | 说明 | 产物目录 |
+|------|------|----------|
+| `full`（默认） | **内置 FFmpeg**（ffmpeg.exe + ffprobe.exe），离线可用 | `MediaConverter/`、`MediaConverterTUI/` |
+| `slim` | 不内置 FFmpeg：运行时本机检测，缺失时可 winget 自动安装 | `MediaConverter-slim/`、`MediaConverterTUI-slim/` |
+
+Full 版需要先在 `ffmpeg/` 目录准备 ffmpeg.exe / ffprobe.exe：
 
 ```bash
 # 方式 A：指定本地 FFmpeg 路径（推荐）
 set FFMPEG_PATH=C:\ffmpeg\bin
-.venv\Scripts\python build.py --ui gui
-
-# 方式 B：手动放置
-# 将 ffmpeg.exe、ffprobe.exe 及 DLL 放入 ffmpeg/ 目录
-.venv\Scripts\python build.py --ui gui
+# 方式 B：手动把 ffmpeg.exe / ffprobe.exe 放入 ffmpeg/ 目录
+# 方式 C：让脚本自动下载官方 essentials 构建
+set FFMPEG_AUTO_DOWNLOAD=true
 ```
 
-再按需选择界面版本打包：
+打包命令：
 
 ```bash
-# 默认打包 GUI 版（不带 --ui 时与旧用法等价）
+# 默认：GUI Full（内置 FFmpeg，兼容旧用法）
 .venv\Scripts\python build.py
-
-# 只打包 GUI：产物 MediaConverter/（--windowed，无控制台窗口）
-.venv\Scripts\python build.py --ui gui
-
-# 只打包 TUI：产物 MediaConverterTUI/（保留控制台，否则终端界面无法显示）
-.venv\Scripts\python build.py --ui tui
-
-# 依次打包两套
-.venv\Scripts\python build.py --ui both
-
-# 只打印 PyInstaller 参数、不实际打包（调试/校验用）
-.venv\Scripts\python build.py --ui tui --dry-run
+# 四种组合
+.venv\Scripts\python build.py --ui gui --variant full    # GUI Full
+.venv\Scripts\python build.py --ui gui --variant slim    # GUI Slim
+.venv\Scripts\python build.py --ui tui --variant full    # TUI Full
+.venv\Scripts\python build.py --ui tui --variant slim    # TUI Slim
+# 发布用：四种组合一次打包
+.venv\Scripts\python build.py --ui both --variant both
+# 只打印 PyInstaller 参数（调试/校验用）
+.venv\Scripts\python build.py --ui tui --variant slim --dry-run
 ```
+
+- 环境变量 `MC_UI=gui|tui|both`、`MC_VARIANT=slim|full|both` 与参数等价；
+- Full 版把 `ffmpeg/` 中的 exe/dll 放到 exe 同目录，但启动时仍**优先使用本机 FFmpeg**（版本通常更新），没有本机版本时才回退到内置版本；
+- Slim 版不内置 FFmpeg：启动时本机检测，缺失时只询问一次是否用 winget 安装；
+- 产物位于项目根目录：GUI 版双击 exe 运行；TUI 版需在终端窗口运行（保留控制台，否则界面无法显示）。
 
 - 环境变量 `MC_UI=gui|tui|both` 与 `--ui` 参数等价；
 - 生成的 `MediaConverter/`、`MediaConverterTUI/` 文件夹位于项目根目录，两者都内置 `ffmpeg/` 目录下的二进制；
@@ -261,7 +278,7 @@ MediaConverter/
 │   ├── worker.py            # 只做业务：探测 / 单文件与批量转换 / 命令预览（无 textual 依赖）
 │   ├── log_bridge.py        # 控制台日志闸门 + logging → 日志面板桥接
 │   └── i18n.py              # t('中文','English') 成对文案 + 语言解析
-├── tests/                   # 核心模块单元测试（422 tests，19 文件）
+├── tests/                   # 核心模块单元测试（424 tests，19 文件）
 ├── ico/                     # 应用图标
 ├── ffmpeg/                  # FFmpeg 二进制（gitignore）
 ├── build.py                 # PyInstaller 打包脚本
@@ -290,7 +307,7 @@ MediaConverter/
 ## 测试
 
 ```bash
-# 核心测试（422 tests，19 文件）
+# 核心测试（424 tests，19 文件）
 .venv\Scripts\python.exe -m unittest discover tests -v
 
 # 旧版 CLI 模块测试（19 tests，在 backup/ 目录）
@@ -314,5 +331,6 @@ MediaConverter/
 - [PyQt6](https://riverbankcomputing.com/software/pyqt/) - Qt Python 绑定
 - [PyInstaller](https://pyinstaller.org/) - Python 打包工具
 - [gyan.dev](https://www.gyan.dev/ffmpeg/builds/) - Windows FFmpeg 构建版本
+
 
 

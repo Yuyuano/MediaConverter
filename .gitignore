@@ -24,6 +24,8 @@ venv/
 # 打包输出
 MediaConverter/
 MediaConverterTUI/
+MediaConverter-slim/
+MediaConverterTUI-slim/
 dist-release/
 MediaConverter.zip
 
@@ -43,4 +45,5 @@ Thumbs.db
 
 # 日志
 *.log
+
 

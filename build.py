@@ -1,18 +1,24 @@
-# build.py - 打包脚本（GUI / TUI 可分别打包）
+# build.py - 打包脚本（GUI / TUI × Slim / Full 可分别打包）
 """把 MediaConverter 打包成独立 exe。
 
 用法::
 
-    python build.py                      # 默认打包 GUI 版（兼容旧用法）
-    python build.py --ui gui             # 只打包 GUI：dist/MediaConverter
-    python build.py --ui tui             # 只打包 TUI：dist/MediaConverterTUI
-    python build.py --ui both            # 依次打包两套
-    python build.py --ui tui --dry-run   # 只打印 PyInstaller 参数，不实际打包
-    MC_UI=tui python build.py            # 环境变量等价写法
+    python build.py                        # 默认 GUI + Full（内置 FFmpeg，兼容旧用法）
+    python build.py --ui gui --variant slim    # GUI 精简版（不内置 FFmpeg）
+    python build.py --ui tui --variant full    # TUI 内置 FFmpeg 版
+    python build.py --ui both --variant both   # 四种组合全部打包
+    python build.py --ui tui --dry-run         # 只打印 PyInstaller 参数，不实际打包
+    MC_UI=tui MC_VARIANT=slim python build.py  # 环境变量等价写法
+
+产物（项目根目录）：
+
+- ``MediaConverter/``           GUI Full（内置 FFmpeg）
+- ``MediaConverter-slim/``      GUI Slim（运行时本机检测 / winget 安装）
+- ``MediaConverterTUI/``        TUI Full（内置 FFmpeg）
+- ``MediaConverterTUI-slim/``   TUI Slim
 
 FFmpeg：优先用本地 ``ffmpeg/`` 目录，其次 ``FFMPEG_PATH`` 指向的目录，
-可用 ``FFMPEG_AUTO_DOWNLOAD=true`` 自动下载；``FFMPEG_SKIP_CONFIRM=true``
-在缺少 FFmpeg 时跳过交互确认（CI 用）。
+可用 ``FFMPEG_AUTO_DOWNLOAD=true`` 自动下载（Full 版必需）。
 """
 
 import argparse
@@ -50,6 +56,28 @@ UI_DESCRIPTION = {
     'tui': 'TUI 版（Textual 终端界面）',
 }
 UI_CHOICES = ('gui', 'tui', 'both')
+
+# 打包变体：slim 不内置 FFmpeg（本机检测 + winget 安装），full 内置 FFmpeg
+VARIANTS = ('slim', 'full')
+VARIANT_DESCRIPTION = {
+    'slim': 'Slim 版（不内置 FFmpeg：本机检测 / winget 自动安装）',
+    'full': 'Full 版（内置 FFmpeg，离线可用）',
+}
+VARIANT_CHOICES = ('slim', 'full', 'both')
+
+
+def output_name(ui: str, variant: str) -> str:
+    """产物（及 exe）名称：Full 版沿用原名，Slim 版加 ``-slim`` 后缀
+
+    Args:
+        ui: ``gui`` 或 ``tui``
+        variant: ``slim`` 或 ``full``
+
+    Returns:
+        str: 产物目录名 / PyInstaller ``--name``
+    """
+    base = UI_NAME[ui]
+    return f'{base}-slim' if variant == 'slim' else base
 
 
 def download_ffmpeg(target_dir: Path) -> bool:
@@ -191,30 +219,39 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
     return binaries
 
 
-def pyinstaller_args(ui: str, binaries: Optional[Sequence[Tuple[str, str]]] = None) -> List[str]:
-    """生成指定 UI 版本的 PyInstaller 参数
+def pyinstaller_args(
+    ui: str,
+    variant: str = 'full',
+    binaries: Optional[Sequence[Tuple[str, str]]] = None,
+) -> List[str]:
+    """生成指定 UI × 变体的 PyInstaller 参数
 
-    GUI 与 TUI 的差异：
-    - GUI 走 ``main.py`` + ``--windowed``，需要 QSS/图标资源；
-    - TUI 走 ``tui.py`` 且**保留控制台**（否则终端界面无法显示），
-      并用 ``--collect-all`` 收集 Textual/Rich 的 tcss 与数据文件。
+    两种变体的差异：
+
+    - ``slim``：**不**追加 ``--add-binary``，运行时由 ``core/ffmpeg_setup``
+      检测本机 FFmpeg（没有则询问 winget 安装）；
+    - ``full``：把 ``ffmpeg/`` 中的 exe/dll 内置到 exe 同目录，离线可用。
 
     Args:
         ui: ``gui`` 或 ``tui``
-        binaries: 要内置的二进制（None 时自动收集 ffmpeg/）
+        variant: ``slim`` 或 ``full``
+        binaries: 要内置的二进制（仅 full 使用；None 时自动收集 ffmpeg/）
 
     Returns:
         List[str]: PyInstaller 参数列表
 
     Raises:
-        ValueError: ui 非法
+        ValueError: ui / variant 非法
     """
     if ui not in UI_ENTRY:
         raise ValueError(f"不支持的 UI: {ui}")
+    if variant not in VARIANTS:
+        raise ValueError(f"不支持的变体: {variant}")
 
+    name = output_name(ui, variant)
     args: List[str] = [
         UI_ENTRY[ui],
-        f'--name={UI_NAME[ui]}',
+        f'--name={name}',
         '--clean',
         '--noconfirm',
     ]
@@ -236,22 +273,23 @@ def pyinstaller_args(ui: str, binaries: Optional[Sequence[Tuple[str, str]]] = No
             '--collect-all=rich',
         ])
 
-    for src, dst in (binaries if binaries is not None else collect_binaries(verbose=False)):
-        args.append(f'--add-binary={src};{dst}')
+    if variant == 'full':
+        bundled = list(binaries) if binaries is not None else collect_binaries(verbose=False)
+        for src, dst in bundled:
+            args.append(f'--add-binary={src};{dst}')
 
     return args
 
 
-def _copy_dist(ui: str) -> bool:
+def _copy_dist(name: str) -> bool:
     """把 dist/<名称>/ 复制到项目根下的同名目录
 
     Args:
-        ui: ``gui`` 或 ``tui``
+        name: 产物名（``--name`` 同值）
 
     Returns:
         bool: 是否成功
     """
-    name = UI_NAME[ui]
     dist_dir = ROOT / "dist" / name
     exe_path = dist_dir / f"{name}.exe"
     if not exe_path.exists():
@@ -269,7 +307,7 @@ def _copy_dist(ui: str) -> bool:
 
     dir_size = sum(f.stat().st_size for f in final_dir.rglob('*') if f.is_file()) / 1024 / 1024
     print("\n" + "=" * 60)
-    print(f"[+] {UI_DESCRIPTION[ui]} 打包成功!")
+    print(f"[+] {name} 打包成功!")
     print(f"[+] 输出目录: {final_dir.absolute()}")
     print(f"[+] 总大小: {dir_size:.1f} MB")
     print(f"[+] 运行方式: {name}/{name}.exe")
@@ -277,18 +315,20 @@ def _copy_dist(ui: str) -> bool:
     return True
 
 
-def build_ui(ui: str, binaries: Sequence[Tuple[str, str]]) -> bool:
-    """调用 PyInstaller 打包单个 UI 版本并复制产物
+def build_ui(ui: str, variant: str, binaries: Sequence[Tuple[str, str]]) -> bool:
+    """打包单个 UI × 变体并复制产物
 
     Args:
         ui: ``gui`` 或 ``tui``
-        binaries: 要内置的二进制
+        variant: ``slim`` 或 ``full``
+        binaries: 要内置的二进制（slim 忽略）
 
     Returns:
         bool: 是否成功
     """
-    args = pyinstaller_args(ui, binaries)
-    print(f"\n[*] 开始打包 {UI_DESCRIPTION[ui]} ...")
+    name = output_name(ui, variant)
+    args = pyinstaller_args(ui, variant, binaries if variant == 'full' else [])
+    print(f"\n[*] 开始打包 {UI_DESCRIPTION[ui]} / {VARIANT_DESCRIPTION[variant]} ...")
     print("[*] PyInstaller 参数:")
     for arg in args:
         print(f"    {arg}")
@@ -309,18 +349,18 @@ def build_ui(ui: str, binaries: Sequence[Tuple[str, str]]) -> bool:
         return False
     finally:
         # PyInstaller 会在项目根留下 .spec；本项目用内联参数构建，随用随删
-        _remove_spec(ui)
+        _remove_spec(name)
 
-    return _copy_dist(ui)
+    return _copy_dist(name)
 
 
-def _remove_spec(ui: str) -> None:
+def _remove_spec(name: str) -> None:
     """删除 PyInstaller 在项目根留下的 .spec（本项目始终用内联参数构建）
 
     Args:
-        ui: ``gui`` 或 ``tui``
+        name: 产物名（spec 文件同名）
     """
-    spec_path = ROOT / f"{UI_NAME[ui]}.spec"
+    spec_path = ROOT / f"{name}.spec"
     spec_path.unlink(missing_ok=True)
 
 
@@ -331,17 +371,23 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         argv: 参数列表（None 时取 sys.argv[1:]）
 
     Returns:
-        argparse.Namespace: 含 ui / dry_run
+        argparse.Namespace: 含 ui / variant / dry_run
     """
     parser = argparse.ArgumentParser(
         prog='build.py',
-        description=f'MediaConverter v{APP_VERSION} 打包脚本（GUI / TUI 分别打包）',
+        description=f'MediaConverter v{APP_VERSION} 打包脚本（GUI / TUI × Slim / Full）',
     )
     parser.add_argument(
         '--ui',
         choices=UI_CHOICES,
         default=os.environ.get('MC_UI', 'gui'),
-        help='要打包的界面版本：gui（默认）/ tui / both',
+        help='界面版本：gui（默认）/ tui / both',
+    )
+    parser.add_argument(
+        '--variant',
+        choices=VARIANT_CHOICES,
+        default=os.environ.get('MC_VARIANT', 'full'),
+        help='打包变体：full（默认，内置 FFmpeg）/ slim（不内置）/ both',
     )
     parser.add_argument(
         '--dry-run',
@@ -362,38 +408,58 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     """
     args = parse_args(argv)
     targets = list(UI_ENTRY) if args.ui == 'both' else [args.ui]
+    variants = list(VARIANTS) if args.variant == 'both' else [args.variant]
 
     print("=" * 60)
-    print(f"  MediaConverter v{APP_VERSION} 打包脚本 — {' + '.join(UI_DESCRIPTION[u] for u in targets)}")
+    print(f"  MediaConverter v{APP_VERSION} 打包脚本")
+    for ui in targets:
+        for variant in variants:
+            print(f"    - {UI_DESCRIPTION[ui]} / {VARIANT_DESCRIPTION[variant]}")
     print("=" * 60)
 
     if args.dry_run:
         for ui in targets:
-            print(f"\n[*] {UI_DESCRIPTION[ui]} 参数:")
-            for arg in pyinstaller_args(ui):
-                print(f"    {arg}")
+            for variant in variants:
+                print(f"\n[*] {UI_DESCRIPTION[ui]} / {variant} 参数:")
+                dry_binaries = collect_binaries(verbose=False) if variant == 'full' else []
+                for arg in pyinstaller_args(ui, variant, dry_binaries):
+                    print(f"    {arg}")
         return 0
 
-    if not prepare_ffmpeg():
-        if SKIP_CONFIRM:
-            print("[*] FFMPEG_SKIP_CONFIRM=true，继续打包")
-        else:
-            cont = input("\n是否继续打包? (可能没有 ffmpeg 功能) [Y/N]: ").strip().upper()
-            if cont != 'Y':
-                print("[*] 已取消")
-                return 1
-
-    binaries = collect_binaries()
+    binaries: List[Tuple[str, str]] = []
+    if 'full' in variants:
+        if not prepare_ffmpeg():
+            if SKIP_CONFIRM:
+                print("[*] FFMPEG_SKIP_CONFIRM=true，继续打包（Full 版可能没有 ffmpeg 功能）")
+            else:
+                cont = input("\n是否继续打包? (Full 版可能没有 ffmpeg 功能) [Y/N]: ").strip().upper()
+                if cont != 'Y':
+                    print("[*] 已取消")
+                    return 1
+        binaries = collect_binaries()
+        if not binaries:
+            print("\n[!] Full 版需要 ffmpeg.exe（ffmpeg/ 目录或 FFMPEG_PATH）。")
+            print("[!] 可设置 FFMPEG_AUTO_DOWNLOAD=true 自动下载，或改用 --variant slim。")
+            return 1
+    else:
+        print("\n[*] Slim 版：不内置 FFmpeg（运行时本机检测 / winget 自动安装）")
 
     failed: List[str] = []
+    built: List[str] = []
     for ui in targets:
-        if not build_ui(ui, binaries):
-            failed.append(ui)
+        for variant in variants:
+            if build_ui(ui, variant, binaries):
+                built.append(output_name(ui, variant))
+            else:
+                failed.append(output_name(ui, variant))
 
+    print()
+    if built:
+        print(f"[+] 已生成: {', '.join(built)}")
     if failed:
-        print(f"\n[!] 打包失败: {', '.join(failed)}")
+        print(f"[!] 打包失败: {', '.join(failed)}")
         return 1
-    print(f"\n[+] 全部完成: {', '.join(UI_NAME[u] for u in targets)}")
+    print("[+] 全部完成")
     return 0
 
 

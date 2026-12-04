@@ -67,10 +67,10 @@ def main() -> int:
         from tui.app import MediaConverterTUI
 
         async def _smoke() -> None:
-            """headless 启动一次并立即退出（会加载 Textual 默认 tcss 资源）"""
+            """headless 启动一次并立即退出（会加载 Textual 默认 tcss 资源并完成初始化）"""
             app = MediaConverterTUI()
             async with app.run_test(size=(100, 30)) as pilot:
-                await pilot.pause(0.2)
+                await pilot.pause(2.0)
 
         asyncio.run(_smoke())
         set_console_enabled(previous)
