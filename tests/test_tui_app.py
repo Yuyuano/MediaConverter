@@ -28,6 +28,7 @@ from textual.widgets import (  # noqa: E402
     Footer,
     Header,
     Input,
+    Label,
     ProgressBar,
     RichLog,
     Select,
@@ -197,6 +198,51 @@ class TestTuiLayout(unittest.IsolatedAsyncioTestCase):
             await pilot.pause(0.2)
             self.assertGreaterEqual(button_row.region.y, 0)
             self.assertLessEqual(button_row.region.bottom, app.size.height)
+
+    async def test_param_selects_have_labels(self):
+        """回归：音频格式/码率等下拉框只显示「自动」，用户分不清是哪一项"""
+        async with _app(size=(120, 40)) as (app, pilot, _converter):
+            for selector in (
+                '#lbl-codec', '#lbl-preset', '#lbl-v-audio-codec',
+                '#lbl-v-audio-bitrate', '#lbl-rotate',
+                '#lbl-a-audio-codec', '#lbl-a-audio-bitrate',
+            ):
+                label = app.query_one(selector, Label)
+                self.assertIsNotNone(label, selector)
+
+            # 标签必须紧邻对应下拉框（同一父容器且位于其上方）
+            def _check_pair(label_id: str, select_id: str) -> None:
+                label = app.query_one(label_id, Label)
+                select = app.query_one(select_id, Select)
+                self.assertIs(label.parent, select.parent, label_id)
+                self.assertGreater(select.region.height, 0, select_id)
+                self.assertLess(label.region.y, select.region.y, label_id)
+
+            _check_pair('#lbl-v-audio-codec', '#v-audio-codec')
+            _check_pair('#lbl-v-audio-bitrate', '#v-audio-bitrate')
+
+            # 音频页的标签：切到「音频」媒体类型后再检查（否则控件隐藏、区域为 0）
+            app.query_one('#media-type', Select).value = 'audio'
+            await pilot.pause(0.3)
+            _check_pair('#lbl-a-audio-codec', '#a-audio-codec')
+            _check_pair('#lbl-a-audio-bitrate', '#a-audio-bitrate')
+
+    async def test_action_buttons_not_clipped(self):
+        """回归：「批量」按钮曾被侧栏右边界截断（4 个按钮挤一行放不下）"""
+        async with _app(size=(120, 40)) as (app, pilot, _converter):
+            sidebar = app.query_one('#sidebar')
+            sidebar.scroll_end(animate=False)
+            await pilot.pause(0.3)
+            for button_id in ('#btn-convert', '#btn-cancel', '#btn-batch', '#btn-preview'):
+                button = app.query_one(button_id, Button)
+                self.assertTrue(button.display, button_id)
+                self.assertGreater(button.region.width, 0, button_id)
+                self.assertLessEqual(
+                    button.region.right, sidebar.region.right,
+                    f'{button_id} 超出侧栏右边界（按钮文字会被截断）',
+                )
+                self.assertGreaterEqual(button.region.y, 0)
+                self.assertLessEqual(button.region.bottom, app.size.height)
 
     async def test_console_gate_closed_while_running(self):
         """App 运行期间控制台日志闸门必须是关闭的（否则日志会覆盖界面）"""

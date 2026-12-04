@@ -3,9 +3,9 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
-![Version](https://img.shields.io/badge/version-5.5.0-green.svg)
+![Version](https://img.shields.io/badge/version-5.5.1-green.svg)
 
-**v5.5.0** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.5.1** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -74,10 +74,10 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 
 | 发布包 | 体积 | 说明 |
 |--------|------|------|
-| `MediaConverter-v5.5.0-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
-| `MediaConverter-v5.5.0-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
-| `MediaConverterTUI-v5.5.0-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
-| `MediaConverterTUI-v5.5.0-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
+| `MediaConverter-v5.5.1-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
+| `MediaConverter-v5.5.1-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-v5.5.1-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
+| `MediaConverterTUI-v5.5.1-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
 
 > Full 包内置的 FFmpeg 位于程序目录的 `_internal/` 下（PyInstaller 目录布局），程序自动识别；
 > 即使使用 Full 包，只要本机已安装 FFmpeg 仍会**优先使用本机版本**，没有时才回退到内置版本。

@@ -6,8 +6,8 @@
 # All commands use the venv python directly (no activate needed)
 .venv\Scripts\python.exe main.py              # Run GUI
 .venv\Scripts\python.exe tui.py               # Run TUI (Textual terminal UI)
-.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (457 tests across 19 files)
-.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 476)
+.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (459 tests across 19 files)
+.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 478)
 .venv\Scripts\python.exe build.py --ui gui --variant full   # GUI Full -> MediaConverter/ (bundled FFmpeg)
 .venv\Scripts\python.exe build.py --ui gui --variant slim   # GUI Slim -> MediaConverter-slim/
 .venv\Scripts\python.exe build.py --ui tui --variant full   # TUI Full -> MediaConverterTUI/ (console kept)
@@ -106,7 +106,7 @@ TUI 版本（`tui.py` + `tui/`）与 GUI 并列，复用同一套 `core/`，UI �
 - `core/converter.py` `concat_videos()` escapes backslashes in file list (`f.replace("\\", "\\\\").replace("'", "'\\''").replace("\n", "_").replace("\r", "_")`) to prevent FFmpeg concat demuxer escape injection. The concat filelist is written to **`tmp_dir()`** (project-local, never system %TEMP%).
 - `core/queue.py` uses `_tasks_lock` to protect `self.tasks` mutations (`add_task`/`reset`/`process`). `_do_convert` catches `TypeError` in addition to `OSError/ValueError/RuntimeError/SubprocessError`.
 - Worker lifecycle: **always** set `self._worker = None` in `_on_convert_done`, `_on_cancel`, and `cleanup`. Never rely solely on `deleteLater` — it defers C++ deletion, leaving a dangling Python reference. When disconnecting old worker signals, catch both `TypeError` and `RuntimeError` to handle already-deleted C++ objects. **Use `requestInterruption()` + `wait(10000)` instead of `terminate()`** — `QThread.terminate()` can permanently hold locks and leak subprocesses. ConvertPage has `_stop_worker(worker, wait_ms)` helper: on wait timeout it parks the worker in `_pending_workers` and connects `finished → deleteLater` (never delete a running QThread); it returns the still-running worker so callers can abort their flow.
-- Tests in `tests/` test `core/` modules (options, validators, ffmpeg, converter, history, queue, probe, command_builder, progress_parser), `gui/workers/` (convert_worker, crop_worker, detect_worker, batch_worker), plus `test_imports.py` smoke test, `test_param_panel.py` GUI widget test, the TUI suite (`test_tui_layers/i18n/worker/app.py`, `test_build_ui.py`), the FFmpeg setup suite (`test_ffmpeg_setup.py`) and the GUI install worker test — 457 tests, 19 files. The `_run_ffmpeg` timeout regression test (`test_run_ffmpeg_timeout_kills_hung_process`) simulates a hung pipe with `patch('queue.Queue.get', side_effect=Empty())` + faked `time.monotonic` — do NOT simulate hangs with an infinite stdout iterator, it feeds the reader forever and the loop never reaches the deadline branch (real hang deadlock, seen in v5.3 dev). `test_ffmpeg.py` calls `clear_gpu_cache()` in `setUp` — the module-level GPU cache would otherwise leak results between tests sharing the same fake ffmpeg path.
+- Tests in `tests/` test `core/` modules (options, validators, ffmpeg, converter, history, queue, probe, command_builder, progress_parser), `gui/workers/` (convert_worker, crop_worker, detect_worker, batch_worker), plus `test_imports.py` smoke test, `test_param_panel.py` GUI widget test, the TUI suite (`test_tui_layers/i18n/worker/app.py`, `test_build_ui.py`), the FFmpeg setup suite (`test_ffmpeg_setup.py`) and the GUI install worker test — 459 tests, 19 files. The `_run_ffmpeg` timeout regression test (`test_run_ffmpeg_timeout_kills_hung_process`) simulates a hung pipe with `patch('queue.Queue.get', side_effect=Empty())` + faked `time.monotonic` — do NOT simulate hangs with an infinite stdout iterator, it feeds the reader forever and the loop never reaches the deadline branch (real hang deadlock, seen in v5.3 dev). `test_ffmpeg.py` calls `clear_gpu_cache()` in `setUp` — the module-level GPU cache would otherwise leak results between tests sharing the same fake ffmpeg path.
 - `tests/test_imports.py` verifies ALL modules (core + gui, including all 7 workers and gui.theme) can be imported without error. Any structural change that breaks imports will fail this test immediately.
 - Tests in `backup/test_converter.py` test the legacy CLI module `backup/converter.py` — 19 tests. Both test suites should pass.
 - `backup/cli-v2/` was removed (isolated dead code). `backup/__init__.py` exists — required for `python -m unittest backup.test_converter` discovery.
@@ -153,6 +153,10 @@ TUI 版本（`tui.py` + `tui/`）与 GUI 并列，复用同一套 `core/`，UI �
 - **FFmpeg 获取顺序（硬约束）**：FFMPEG_PATH → 本机安装（PATH/WinGet/Scoop/Chocolatey）→ 打包内置；三者都无时才询问安装。检测/安装统一走 core/ffmpeg_setup.py，GUI（QMessageBox + InstallFFmpegWorker）与 TUI（InstallFFmpegModal）不得各自实现一套。
 - **安装询问只提醒一次**：`core.ffmpeg_setup.mark_prompted(choice)` 在弹窗/对话框**显示前**就写入 `history/ffmpeg_setup.json`（用户直接关窗也不会重复打扰）；`reset_prompt_state()` 供测试与「重新询问」使用。
 - **TUI 安装期间闸门**：`app._installing_ffmpeg=True` 时转换/批量/探测/退出都会被拦截提示；`install_ffmpeg()` 失败必须给出可复制的 `winget install --id Gyan.FFmpeg -e` 提示。
+- **TUI 左栏布局（容易回归，改前先看测试）**：侧栏固定 50 列（`#sidebar { width: 50 }`），因此
+  - 每个参数 `Select` 前面必须有 `Label(classes='info param-label')`（`#lbl-codec` / `#lbl-preset` / `#lbl-v-audio-codec` / `#lbl-v-audio-bitrate` / `#lbl-rotate` / `#lbl-a-audio-codec` / `#lbl-a-audio-bitrate`）—— 否则只显示「自动」/「默认」，用户分不清对应哪一项；
+  - 操作按钮分**两行**（`#btn-row` 是 `Vertical`，内部两个 `.button-row`：开始转换/取消、批量/预览）。4 个按钮挤一行会超出侧栏右边界，**「批量」文字被裁切**；
+  - 回归测试：`tests/test_tui_app.py::test_param_selects_have_labels`、`::test_action_buttons_not_clipped`（校验控件 `region.right <= sidebar.region.right`）。
 
 ## Batch conversion concurrency model
 

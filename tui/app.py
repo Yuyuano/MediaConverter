@@ -318,8 +318,10 @@ class MediaConverterTUI(App):
     .switch-row Label { margin-left: 1; padding-top: 1; }
     #crop-row { height: auto; }
     #crop-row Input { width: 1fr; }
-    #btn-row { height: auto; align-horizontal: center; margin-top: 1; }
-    #btn-row Button { margin: 0 1; }
+    #sidebar .param-label { margin-top: 0; margin-bottom: 0; }
+    #btn-row { height: auto; margin-top: 1; }
+    .button-row { height: auto; align-horizontal: center; }
+    .button-row Button { margin: 0 1; }
     #main { width: 1fr; padding: 0 1; }
     #phase { text-style: bold; color: $accent; }
     #progress { margin: 1 0 0 0; }
@@ -429,8 +431,12 @@ class MediaConverterTUI(App):
                                 id='quality')
                     yield Input(placeholder=t('码率，如 2M；留空=自动', 'Bitrate e.g. 2M; empty = auto'),
                                 id='bitrate')
+                    yield Label(t('视频编码器', 'Video codec'), classes='info param-label',
+                                id='lbl-codec')
                     yield Select(_select_options(CODEC_CHOICES), value='', allow_blank=False,
                                  id='codec')
+                    yield Label(t('编码预设', 'Preset'), classes='info param-label',
+                                id='lbl-preset')
                     yield Select(_select_options(PRESET_CHOICES), value='', allow_blank=False,
                                  id='preset')
                     with Horizontal(classes='switch-row'):
@@ -440,8 +446,12 @@ class MediaConverterTUI(App):
                                 id='start-time')
                     yield Input(placeholder=t('裁剪时长，如 30 或 00:00:30', 'Duration e.g. 30'),
                                 id='trim-duration')
+                    yield Label(t('音频格式', 'Audio format'), classes='info param-label',
+                                id='lbl-v-audio-codec')
                     yield Select(_select_options(AUDIO_CODEC_CHOICES), value='', allow_blank=False,
                                  id='v-audio-codec')
+                    yield Label(t('音频码率', 'Audio bitrate'), classes='info param-label',
+                                id='lbl-v-audio-bitrate')
                     yield Select(_audio_bitrate_options(), value='', allow_blank=False,
                                  id='v-audio-bitrate')
                     with Horizontal(classes='switch-row'):
@@ -450,6 +460,8 @@ class MediaConverterTUI(App):
                     with Horizontal(classes='switch-row'):
                         yield Switch(value=False, id='remove-audio')
                         yield Label(t('移除音频', 'Remove audio'))
+                    yield Label(t('旋转', 'Rotate'), classes='info param-label',
+                                id='lbl-rotate')
                     yield Select(_select_options(ROTATE_CHOICES), value='', allow_blank=False,
                                  id='rotate')
                     with Horizontal(classes='switch-row'):
@@ -476,8 +488,12 @@ class MediaConverterTUI(App):
 
                 with Vertical(id='audio-params'):
                     yield Static(t('音频参数', 'Audio options'), classes='section')
+                    yield Label(t('音频格式', 'Audio format'), classes='info param-label',
+                                id='lbl-a-audio-codec')
                     yield Select(_select_options(AUDIO_CODEC_CHOICES), value='', allow_blank=False,
                                  id='a-audio-codec')
+                    yield Label(t('音频码率', 'Audio bitrate'), classes='info param-label',
+                                id='lbl-a-audio-bitrate')
                     yield Select(_audio_bitrate_options(), value='', allow_blank=False,
                                  id='a-audio-bitrate')
 
@@ -487,12 +503,14 @@ class MediaConverterTUI(App):
                     id='output-dir',
                 )
 
-                with Horizontal(id='btn-row'):
-                    yield Button(t('开始转换 (c)', 'Convert (c)'), variant='primary',
-                                 id='btn-convert')
-                    yield Button(t('取消 (x)', 'Cancel (x)'), id='btn-cancel', disabled=True)
-                    yield Button(t('批量 (b)', 'Batch (b)'), id='btn-batch')
-                    yield Button(t('预览 (p)', 'Preview (p)'), id='btn-preview')
+                with Vertical(id='btn-row'):
+                    with Horizontal(classes='button-row'):
+                        yield Button(t('开始转换 (c)', 'Convert (c)'), variant='primary',
+                                     id='btn-convert')
+                        yield Button(t('取消 (x)', 'Cancel (x)'), id='btn-cancel', disabled=True)
+                    with Horizontal(classes='button-row'):
+                        yield Button(t('批量 (b)', 'Batch (b)'), id='btn-batch')
+                        yield Button(t('预览 (p)', 'Preview (p)'), id='btn-preview')
 
             with Vertical(id='main'):
                 yield Static(t('就绪 — 选择文件后按 c 开始转换', 'Ready — pick a file, then press c'),
