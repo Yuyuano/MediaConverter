@@ -127,6 +127,8 @@ class BatchDialog(QDialog):
 
         self.check_gpu = QCheckBox("GPU 加速")
         self.check_gpu.setEnabled(bool(self._converter.gpu_type))
+        # 硬件编码可用时默认开启（用户仍可手动取消）
+        self.check_gpu.setChecked(bool(self._converter.gpu_type))
         self._converter_gpu_type = self._converter.gpu_type
         row1.addWidget(self.check_gpu)
         row1.addStretch()

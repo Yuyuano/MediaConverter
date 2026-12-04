@@ -845,10 +845,13 @@ class ParamPanel(QWidget):
             display = hardware_name or gpu_name
             self.check_gpu.setText(f"启用 GPU 加速 ({display})" if display else "启用 GPU 硬件加速")
             self.check_gpu.setToolTip(f"GPU 加速: {display}" if display else '')
+            # 硬件编码可用时默认开启（用户仍可手动取消）
+            self.check_gpu.setChecked(True)
         else:
             self.check_gpu.setText("GPU 加速 (不可用)")
             self.check_gpu.setToolTip(
                 self._gpu_unavailable_tooltip(hardware_name, reason, required_version, advice))
+            self.check_gpu.setChecked(False)
 
         gpu_items = {'nvidia': ('h264_nvenc', 'H.264 NVENC (GPU)'),
                      'amd': ('h264_amf', 'H.264 AMF (GPU)'),
@@ -940,8 +943,8 @@ class ParamPanel(QWidget):
                     self.combo_preset.setCurrentText("默认")
                 self.combo_preset.blockSignals(False)
             gpu = options.get('use_gpu')
-            if gpu:
-                self.check_gpu.setChecked(True)
+            # 按历史记录还原：GPU 不可用时保持未勾选（避免"已勾选但实际不可用"）
+            self.check_gpu.setChecked(bool(gpu) and self._gpu_available)
             cw = options.get('crop_w')
             if cw:
                 self.spin_crop_w.setValue(cw)

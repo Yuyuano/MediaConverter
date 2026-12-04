@@ -114,6 +114,49 @@ class TestParamPanel(unittest.TestCase):
         panel.apply_options({})
         self.assertEqual(panel.input_resolution.text(), '')
 
+    def test_gpu_available_checked_by_default(self):
+        """硬件编码可用时必须默认勾选 GPU 加速（用户仍可手动取消）。"""
+        panel = self._panel('video')
+        self.assertFalse(panel.check_gpu.isChecked())
+        panel.set_gpu_available(True, 'NVIDIA (NVENC)', 'nvidia',
+                                hardware_name='NVIDIA GeForce RTX 4060')
+        self.assertTrue(panel.check_gpu.isEnabled())
+        self.assertTrue(panel.check_gpu.isChecked())
+        self.assertEqual(panel.get_options().use_gpu, True)
+
+    def test_gpu_unavailable_unchecks(self):
+        """硬件编码不可用（如驱动过旧）时必须禁用并取消勾选，避免误以为在用 GPU。"""
+        panel = self._panel('video')
+        panel.set_gpu_available(True, 'NVIDIA (NVENC)', 'nvidia',
+                                hardware_name='NVIDIA GeForce RTX 4060')
+        self.assertTrue(panel.check_gpu.isChecked())
+        panel.set_gpu_available(False, '', '', hardware_name='NVIDIA GeForce RTX 4060',
+                                reason='driver_too_old', required_version='610.00',
+                                advice='请更新显卡驱动')
+        self.assertFalse(panel.check_gpu.isEnabled())
+        self.assertFalse(panel.check_gpu.isChecked())
+        self.assertFalse(panel.get_options().use_gpu)
+        self.assertIn('610.00', panel.check_gpu.toolTip())
+
+    def test_apply_options_restores_gpu_state(self):
+        """历史回放：记录里 use_gpu=False 时不能被"默认开启"覆盖。"""
+        panel = self._panel('video')
+        panel.set_gpu_available(True, 'NVIDIA (NVENC)', 'nvidia',
+                                hardware_name='NVIDIA GeForce RTX 4060')
+        self.assertTrue(panel.check_gpu.isChecked())
+        panel.apply_options({'use_gpu': False, 'quality': 20})
+        self.assertFalse(panel.check_gpu.isChecked())
+        panel.apply_options({'use_gpu': True})
+        self.assertTrue(panel.check_gpu.isChecked())
+
+    def test_apply_options_gpu_unavailable_stays_unchecked(self):
+        """GPU 不可用时，历史里 use_gpu=True 也只能保持未勾选。"""
+        panel = self._panel('video')
+        panel.set_gpu_available(False, '', '', reason='driver_too_old')
+        panel.apply_options({'use_gpu': True})
+        self.assertFalse(panel.check_gpu.isChecked())
+        self.assertFalse(panel.get_options().use_gpu)
+
 
 if __name__ == '__main__':
     unittest.main()

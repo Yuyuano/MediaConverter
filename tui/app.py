@@ -734,6 +734,8 @@ class MediaConverterTUI(App):
             source = result.get('source')
             source_text = ffmpeg_source_label(source) if source else ''
             gpu_name, gpu_usable = self._gpu_summary(result)
+            # 硬件编码可用时默认开启 GPU 加速（用户仍可在界面手动关闭）
+            self._set_switch('#use-gpu', gpu_usable)
             if gpu_usable:
                 self._set_text('#phase', t(
                     '就绪 · {src} · GPU: {name}', 'Ready · {src} · GPU: {name}',
@@ -1426,6 +1428,19 @@ class MediaConverterTUI(App):
             return bool(self.query_one(selector, Switch).value)
         except NoMatches:
             return False
+
+    def _set_switch(self, selector: str, value: bool) -> None:
+        """
+        设置 Switch 状态（UI 线程；控件不存在时静默忽略）
+
+        Args:
+            selector: CSS 选择器
+            value: 目标状态
+        """
+        try:
+            self.query_one(selector, Switch).value = bool(value)
+        except NoMatches:
+            logger.debug('控件不存在: %s', selector)
 
     def _set_text(self, selector: str, text: str) -> None:
         """
