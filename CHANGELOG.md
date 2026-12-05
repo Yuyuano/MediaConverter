@@ -14,6 +14,10 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 - **GitHub Actions 升级到 v7（node24）**：`actions/checkout`、`actions/setup-python`、`actions/upload-artifact` 由 v4 / v5 升到 v7，消除 runner 上 Node.js 20 弃用警告。
 - **修复 8.3 短路径导致的 CI 误判**：Windows runner 的 `%TEMP%` 是短路径（`C:\Users\RUNNER~1\...`），而 `validate_output_dir()` 会 `realpath` 展开成长名；`tests/test_tui_worker.py` 的临时目录路径断言改为用 `_real()`（`normcase(realpath(...))`）归一化后再比较。
 
+### 依赖
+
+- **PyQt6 6.11.0 → 6.12.1**（含 Qt 6.11 → 6.12）：Dependabot 升级，已核验主题与控件无视觉回归（暗 / 亮两套主题 × 视频 / 图片 / 音频 / 历史 4 页截图逐像素一致，差异像素 0），465 用例 + 19 legacy 用例在 6.12.1 下全绿，CI（干净 Windows runner）同样通过。
+
 ## v5.5.1（2026-12-04）
 
 ### 修复
