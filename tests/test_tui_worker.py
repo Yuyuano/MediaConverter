@@ -32,6 +32,11 @@ def _converter() -> MagicMock:
     return converter
 
 
+def _real(path) -> str:
+    """比较路径前先归一化（CI runner 的 %TEMP% 是 8.3 短路径 RUNNER~1，realpath 展开成长名）"""
+    return os.path.normcase(os.path.realpath(str(path)))
+
+
 class TestMediaType(unittest.TestCase):
     """扩展名 → 媒体类型"""
 
@@ -62,7 +67,7 @@ class TestOutputPath(unittest.TestCase):
             source.write_bytes(b'')
             request = worker.ConvertRequest(
                 input_file=str(source), media_type='video', output_format='mkv')
-            self.assertEqual(worker.output_path(request), str(Path(tmp) / 'movie_converted.mkv'))
+            self.assertEqual(_real(worker.output_path(request)), _real(Path(tmp) / 'movie_converted.mkv'))
 
     def test_custom_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -73,7 +78,7 @@ class TestOutputPath(unittest.TestCase):
             request = worker.ConvertRequest(
                 input_file=str(source), media_type='video', output_format='mp4',
                 output_dir=str(out_dir))
-            self.assertEqual(worker.output_path(request), str(out_dir / 'movie_converted.mp4'))
+            self.assertEqual(_real(worker.output_path(request)), _real(out_dir / 'movie_converted.mp4'))
             self.assertTrue(worker.is_output_dir_valid(request))
 
     def test_invalid_dir_falls_back_to_source(self):
@@ -83,7 +88,7 @@ class TestOutputPath(unittest.TestCase):
             request = worker.ConvertRequest(
                 input_file=str(source), media_type='video', output_format='mp4',
                 output_dir='..\\escape')
-            self.assertEqual(worker.output_path(request), str(Path(tmp) / 'movie_converted.mp4'))
+            self.assertEqual(_real(worker.output_path(request)), _real(Path(tmp) / 'movie_converted.mp4'))
             self.assertFalse(worker.is_output_dir_valid(request))
 
     def test_explicit_output_file_wins(self):

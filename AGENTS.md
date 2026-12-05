@@ -42,6 +42,7 @@ The venv python path must be the full `.venv\Scripts\python.exe` — do not rely
 - `.github/workflows/release.yml` —— 推 `v*` 标签或手动触发。测试闸门 → `FFMPEG_AUTO_DOWNLOAD=true FFMPEG_SKIP_CONFIRM=true python build.py --ui both --variant both` → `python pack_release.py` 压成 `MediaConverter-v<ver>-full.zip` / `-slim.zip` / `MediaConverterTUI-v<ver>-full.zip` / `-slim.zip`（脚本同时供本地手工发版使用）→ 上传 14 天有效产物；tag 触发（或手动勾选 `make_release`）时用 `gh release create/upload` 建 Release（已存在则 `--clobber` 补传）。
 - `.github/dependabot.yml` —— pip（周更）+ GitHub Actions（月更）自动升级 PR。
 - **CI 环境硬约束**：Windows runner 控制台默认 cp1252，中文日志会编码报错，因此工作流全局设置 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`；GUI 测试需要 `QT_QPA_PLATFORM=offscreen`。
+- **路径断言必须归一化**：Windows runner 的 `%TEMP%` 是 8.3 短路径（`C:\Users\RUNNER~1\...`），而 `validate_output_dir()` 会 `realpath` 展开成长名，直接比字符串会误判（`tests/test_tui_worker.py::test_custom_dir` 曾在 CI 挂过一次）。涉及临时目录的路径断言统一用 `_real()`：`os.path.normcase(os.path.realpath(...))`。
 - **测试不需要本机 FFmpeg**：测试全部 mock（已验证删除 `ffmpeg/` 后 465 + 19 用例仍全绿）；只有 Full 版打包才需要 FFmpeg，由 `FFMPEG_AUTO_DOWNLOAD=true` 下载。
 - 发版只需改 `core/constants.py` 的 `APP_VERSION` + 打 `v<版本>` 标签；tag 与 `APP_VERSION` 不一致时 release 流程只告警不失败。
 
