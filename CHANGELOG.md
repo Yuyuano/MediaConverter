@@ -11,6 +11,8 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 - **新增 GitHub Actions 持续集成**：`ci.yml` 在推送 `main` 与 PR 时执行 `ruff` 静态检查、465 用例单元测试、legacy CLI 测试与打包参数自检（`main` 上额外打包 GUI/TUI Slim 版验证 PyInstaller 链路）；`release.yml` 在推送 `v*` 标签时自动下载 FFmpeg、打包 GUI/TUI × Full/Slim 四件套并创建 GitHub Release（已存在则补传）；`dependabot.yml` 每周自动升级 pip 依赖、每月升级 Actions。
 - **新增 `ruff.toml`**：静态检查规则集只启用 E9/F63/F7/F82（语法错误 + 未定义名称），本地与 CI 完全一致，不引入风格类大范围改动。
 - **新增 `pack_release.py`**：把 `build.py` 的四个产物目录压成与 Release 页面一致的发布 zip（`zip` 内保留产物目录）；CI 发版与本地手工发版共用同一逻辑，并补 `tests/test_pack_release.py`（6 用例）。
+- **GitHub Actions 升级到 v7（node24）**：`actions/checkout`、`actions/setup-python`、`actions/upload-artifact` 由 v4 / v5 升到 v7，消除 runner 上 Node.js 20 弃用警告。
+- **修复 8.3 短路径导致的 CI 误判**：Windows runner 的 `%TEMP%` 是短路径（`C:\Users\RUNNER~1\...`），而 `validate_output_dir()` 会 `realpath` 展开成长名；`tests/test_tui_worker.py` 的临时目录路径断言改为用 `_real()`（`normcase(realpath(...))`）归一化后再比较。
 
 ## v5.5.1（2026-12-04）
 
