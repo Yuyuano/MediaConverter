@@ -1,0 +1,29 @@
+# Dependabot：自动升级 Python 依赖与 GitHub Actions
+# 注：requirements.txt 中 PyQt6 / textual / colorama 均为精确版本，
+#     升级 PR 会改动这里，合并前请本地跑一遍测试套件。
+version: 2
+updates:
+  - package-ecosystem: pip
+    directory: '/'
+    schedule:
+      interval: weekly
+      day: monday
+      time: '08:00'
+      timezone: Asia/Shanghai
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'deps'
+    groups:
+      python-dependencies:
+        patterns: ['*']
+
+  - package-ecosystem: github-actions
+    directory: '/'
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 5
+    commit-message:
+      prefix: 'ci'
+    groups:
+      github-actions:
+        patterns: ['*']

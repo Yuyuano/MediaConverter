@@ -1,0 +1,31 @@
+# ruff 静态检查配置（本地与 CI 完全一致）
+#
+# 只启用"一定会出错"的规则，避免一次性大改历史代码的风格问题：
+#   E9  —— 语法错误（E999 等）
+#   F63 —— pyflakes 错误类规则
+#   F7  —— 循环 / 返回 / yield 等作用域误用
+#   F82 —— 未定义名称、未定义导出（F821 / F822）
+#
+# 风格类规则（行长 E501、未使用导入 F401、lambda 赋值 E731 等）有意不启用，
+# 如需逐步收紧，改这里的 select 并在本地 `ruff check .` 验证后再提交。
+
+target-version = "py312"
+line-length = 120
+
+# 打包产物 / 运行时数据目录（已被 .gitignore 忽略，这里再显式排除一次）
+extend-exclude = [
+    ".venv",
+    "build",
+    "dist",
+    "dist-release",
+    "MediaConverter",
+    "MediaConverter-slim",
+    "MediaConverterTUI",
+    "MediaConverterTUI-slim",
+    "ffmpeg",
+    "history",
+    "tmp",
+]
+
+[lint]
+select = ["E9", "F63", "F7", "F82"]

@@ -5,6 +5,9 @@
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![Version](https://img.shields.io/badge/version-5.5.1-green.svg)
 
+[![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
+[![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
+
 **v5.5.1** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
@@ -162,6 +165,7 @@ MediaConverter/
 ├── main.py                       # GUI 入口（PyQt6）
 ├── tui.py                        # TUI 入口（先关日志闸门、定语言，再 import App）
 ├── build.py                      # 打包脚本（--ui gui|tui|both × --variant slim|full）
+├── pack_release.py               # 发布包打包（四个产物目录 → dist-release/*.zip，CI 发版同款）
 ├── core/                         # 业务逻辑层（无 Qt / Textual 依赖）
 │   ├── converter.py              # 转换引擎（组合 Probe/CommandBuilder/ProgressParser）
 │   ├── ffmpeg.py                 # FFmpeg 路径查找 + GPU 检测 + SHA256 指纹校验
@@ -187,20 +191,26 @@ MediaConverter/
 │   ├── worker.py                 # 只做业务：探测 / 转换 / 批量 / 命令预览
 │   ├── log_bridge.py             # 控制台日志闸门 + logging → 日志面板桥接
 │   └── i18n.py                   # t('中文','English') 成对文案
-├── tests/                        # unittest（424 用例 / 19 文件）
+├── tests/                        # unittest（465 用例 / 20 文件）
+├── .github/workflows/            # CI（ci.yml）+ 发布（release.yml）
 ├── docs/screenshots/             # README 截图
 ├── ffmpeg/                       # 打包用 FFmpeg 二进制（gitignore）
+├── ruff.toml                     # 静态检查配置（本地与 CI 一致）
 └── requirements.txt
 ```
 
 ### 🧪 测试
 
 ```bash
-# 核心 + GUI + TUI 测试（424 用例）
+# 核心 + GUI + TUI 测试（465 用例）
 .venv\Scripts\python -m unittest discover tests -v
 
 # 旧版 CLI 模块测试（19 用例）
 .venv\Scripts\python -m unittest backup.test_converter -v
+
+# 静态检查（与 CI 相同；规则集见 ruff.toml）
+.venv\Scripts\pip install ruff
+.venv\Scripts\ruff check .
 ```
 
 测试覆盖 `core/` 逻辑、GUI worker、TUI 分层/线程约束/布局回归（headless `App.run_test()`）、
@@ -241,6 +251,36 @@ set FFMPEG_AUTO_DOWNLOAD=true
 > 环境变量 `MC_UI`、`MC_VARIANT` 与对应参数等价。TUI 产物保留控制台窗口（否则界面无法显示），
 > 并用 `--collect-all=textual --collect-all=rich` 收集 Textual 的样式与数据文件；
 > PyInstaller 生成的 `.spec` 会在打包结束后自动清理。打包前请关闭正在运行的 MediaConverter.exe。
+
+打完包可以再压成与 Release 页面一致的发布 zip（CI 发版用的就是同一个脚本）：
+
+```bash
+# 版本号默认取 core/constants.py 的 APP_VERSION，输出到 dist-release/
+.venv\Scripts\python pack_release.py
+.venv\Scripts\python pack_release.py --dist dist-release --version 5.5.1
+```
+
+### 🤖 持续集成（GitHub Actions）
+
+仓库自带两条流水线，全部运行在 `windows-latest`（本项目仅支持 Windows）：
+
+| 工作流 | 触发 | 内容 |
+|--------|------|------|
+| [`ci.yml`](.github/workflows/ci.yml) | 推送到 `main`、任意 PR、手动 | `ruff check .` 静态检查 → 465 用例单元测试 + 19 用例 legacy 测试 → `build.py --dry-run` 参数自检；`main` 上有新提交时额外打包 GUI/TUI **Slim** 版验证打包链路 |
+| [`release.yml`](.github/workflows/release.yml) | 推送 `v*` 标签、手动 | 测试闸门 → 自动下载 FFmpeg 并打包 **GUI/TUI × Full/Slim** 四件套 → `pack_release.py` 压成 `MediaConverter-v<版本>-full.zip` 等 4 个包 → 创建 GitHub Release（已存在则补传更新） |
+
+**发版流程**（版本号只改 `core/constants.py` 的 `APP_VERSION`）：
+
+```bash
+# 1) 提交改动并更新版本号 / CHANGELOG
+# 2) 打标签推送，CI 自动打包并发布
+git tag v5.5.1
+git push origin v5.5.1
+```
+
+- 也可以在 Actions 页面手动运行 `Release`（勾选 `make_release` 才会创建 Release，否则只产出 14 天有效的 Actions 产物）；
+- CI 不依赖本机 FFmpeg：测试全部 mock，打包时由 `FFMPEG_AUTO_DOWNLOAD=true` 自动下载；
+- 想验证打包但不想发版：手动运行 `Release`，到该次运行页面下载 `MediaConverter-v<版本>` 产物即可。
 
 ### 🛡️ TUI 日志隔离
 
@@ -297,9 +337,11 @@ Textual 使用终端交替屏幕缓冲区，任何直接写 `sys.stdout` 的日�
 ```bash
 .venv\Scripts\python -m unittest discover tests -v
 .venv\Scripts\python -m unittest backup.test_converter -v
+.venv\Scripts\ruff check .          # 与 CI 相同的静态检查
 ```
 
 并保持 TUI 布局回归（`test_sidebar_content_scrollable_and_not_clipped`）与分层约束测试为绿。
+提交 PR 后 GitHub Actions 会自动跑同一套检查；`main` 上的检查与打包自检通过后再合并更稳妥。
 
 ### 📧 联系
 

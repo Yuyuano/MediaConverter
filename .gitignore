@@ -6,6 +6,9 @@ dist/
 build/
 *.spec
 
+# 静态检查缓存（ruff）
+.ruff_cache/
+
 # 运行时数据（用户路径/隐私）
 history/
 tmp/
