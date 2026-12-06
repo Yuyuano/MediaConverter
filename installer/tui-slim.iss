@@ -1,0 +1,10 @@
+﻿; TUI Slim（不内置 FFmpeg）安装包
+#define APP_ID "DAD38127-A5D5-4C8A-9228-E8AB7BC5C7F2"
+#define APP_NAME "MediaConverter TUI Slim"
+#define APP_SHORTCUT "MediaConverter TUI Slim"
+#define APP_EXE "MediaConverterTUI-slim.exe"
+#define APP_SRC "MediaConverterTUI-slim"
+#define APP_DIR "MediaConverterTUI-slim"
+#define APP_PREFIX "MediaConverterTUI"
+#define VARIANT_KEY "slim"
+#include "common.iss"

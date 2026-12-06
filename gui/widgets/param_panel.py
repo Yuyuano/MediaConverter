@@ -23,6 +23,7 @@ from core.options import ConvertOptions
 from core.validators import parse_size
 from gui import design as D
 from gui.theme import get_theme
+from gui.widgets.responsive import ResponsiveRow
 
 
 # GPUStatus.reason → GPU 控件 tooltip 用的中文说明
@@ -94,6 +95,7 @@ class CollapsibleSection(QWidget):
         self._expanded = expanded
         self._animating = False
         self._current_anim = None
+        self._pending = None
         self._init_ui(title)
 
     def _init_ui(self, title: str):
@@ -105,7 +107,7 @@ class CollapsibleSection(QWidget):
         self.toggle_btn.setObjectName("sectionToggle")
         self.toggle_btn.setFixedHeight(36)
         self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.toggle_btn.clicked.connect(self._toggle)
+        self.toggle_btn.clicked.connect(lambda: self._toggle())
         layout.addWidget(self.toggle_btn)
 
         self.content = QWidget()
@@ -114,12 +116,13 @@ class CollapsibleSection(QWidget):
         self._content_layout.setSpacing(D.SECTION_SPACING)
 
         self._target_height = 0
+        # 先挂进布局（获得父控件）再 show/hide：无父控件的 QWidget 是顶层窗口，
+        # 提前 show() 会闪出一个独立小窗口（启动时多个展开分区会连续闪窗）。
+        layout.addWidget(self.content)
         if self._expanded:
             self.content.show()
         else:
             self.content.hide()
-
-        layout.addWidget(self.content)
         self._update_arrow()
 
     @property
@@ -140,9 +143,16 @@ class CollapsibleSection(QWidget):
     def refresh_icons(self):
         self._update_arrow()
 
-    def _toggle(self):
-        if self._animating:
+    def _toggle(self, target=None):
+        desired = (not self._expanded) if target is None else bool(target)
+        if desired == self._expanded and not self._animating:
             return
+        if self._animating:
+            # 动画进行中再次触发：记下目标状态，等本轮结束再接着做，
+            # 而不是把这次操作直接丢掉（否则快速连点会「卡住」不响应）
+            self._pending = desired
+            return
+        self._pending = None
         self._animating = True
         if self._current_anim:
             try:
@@ -184,6 +194,7 @@ class CollapsibleSection(QWidget):
             except RuntimeError:
                 pass
             self._current_anim = None
+        self._flush_pending()
 
     def _on_expand_end(self):
         self._expanded = True
@@ -196,10 +207,16 @@ class CollapsibleSection(QWidget):
             except RuntimeError:
                 pass
             self._current_anim = None
+        self._flush_pending()
+
+    def _flush_pending(self):
+        """动画期间排队的状态变更：结束后立即补做。"""
+        pending, self._pending = self._pending, None
+        if pending is not None and pending != self._expanded:
+            self._toggle(pending)
 
     def set_expanded(self, expanded: bool):
-        if expanded != self._expanded and not self._animating:
-            self._toggle()
+        self._toggle(expanded)
 
 
 class ParamPanel(QWidget):
@@ -298,11 +315,8 @@ class ParamPanel(QWidget):
         fps_vl.addLayout(fps_grid)
         fps_vl.addLayout(fps_custom)
 
-        row1 = QHBoxLayout()
-        row1.setSpacing(D.SPACE_MD)
-        row1.addWidget(res_group, 3)
-        row1.addWidget(fps_group, 2)
-        bl.addLayout(row1)
+        bl.addWidget(ResponsiveRow([res_group, fps_group], stretches=[3, 2],
+                                   spacing=D.SPACE_MD))
 
         self._quality_group = QGroupBox("质量（CRF：0 无损 · 23 默认 · 51 最差）")
         quality_vl = QVBoxLayout(self._quality_group)
@@ -356,11 +370,8 @@ class ParamPanel(QWidget):
         bitrate_vl.addLayout(bitrate_grid)
         bitrate_vl.addLayout(br_custom)
 
-        row2 = QHBoxLayout()
-        row2.setSpacing(D.SPACE_MD)
-        row2.addWidget(self._quality_group, 3)
-        row2.addWidget(bitrate_group, 2)
-        bl.addLayout(row2)
+        bl.addWidget(ResponsiveRow([self._quality_group, bitrate_group],
+                                   stretches=[3, 2], spacing=D.SPACE_MD))
         video_layout.addWidget(self._sec_basic)
 
         # ── Section 2: 编码设置 ──
@@ -422,11 +433,8 @@ class ParamPanel(QWidget):
         gpu_vl.addWidget(self._gpu_hint)
         gpu_vl.addStretch()
 
-        row3 = QHBoxLayout()
-        row3.setSpacing(D.SPACE_MD)
-        row3.addWidget(preset_group, 3)
-        row3.addWidget(gpu_group, 2)
-        el.addLayout(row3)
+        el.addWidget(ResponsiveRow([preset_group, gpu_group], stretches=[3, 2],
+                                   spacing=D.SPACE_MD))
 
         copy_group = QGroupBox("快速封装")
         copy_vl = QVBoxLayout(copy_group)

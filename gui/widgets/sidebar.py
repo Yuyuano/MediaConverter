@@ -11,6 +11,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QIcon
 
 from core.constants import APP_VERSION
+from gui import anim
 from gui import design as D
 from gui.theme import get_theme
 
@@ -185,7 +186,8 @@ class Sidebar(QWidget):
         if collapsed == self._collapsed:
             return
         self._collapsed = collapsed
-        self.setFixedWidth(D.SIDEBAR_RAIL if collapsed else D.SIDEBAR_WIDE)
+        anim.animate_fixed_width(
+            self, D.SIDEBAR_RAIL if collapsed else D.SIDEBAR_WIDE)
         self._title.setVisible(not collapsed)
         self._logo.setVisible(not collapsed)
         self._ver.setVisible(not collapsed)

@@ -7,7 +7,7 @@
 
     python pack_release.py                      # 版本取 core.constants.APP_VERSION
     python pack_release.py --dist dist-release   # 指定输出目录（默认 dist-release/）
-    python pack_release.py --version v5.5.1      # 覆盖包名中的版本（默认自动加 v 前缀）
+    python pack_release.py --version v5.6.0      # 覆盖包名中的版本（默认自动加 v 前缀）
 
 四个输入目录来自 ``build.py --ui both --variant both``：
 ``MediaConverter/``、``MediaConverter-slim/``、``MediaConverterTUI/``、``MediaConverterTUI-slim/``。
@@ -41,7 +41,7 @@ def normalize_version(version: Optional[str] = None) -> str:
         version: 用户传入的版本（可带或不带 ``v``）；None 时取 ``APP_VERSION``
 
     Returns:
-        str: 形如 ``v5.5.1`` 的版本号
+        str: 形如 ``v5.6.0`` 的版本号
     """
     v = (version or APP_VERSION).strip()
     return v if v.startswith('v') else f'v{v}'
@@ -52,7 +52,7 @@ def package_name(folder: str, version: str) -> str:
 
     Args:
         folder: 产物目录名（如 ``MediaConverter-slim``）
-        version: 版本号，已带 ``v`` 前缀（如 ``v5.5.1``）
+        version: 版本号，已带 ``v`` 前缀（如 ``v5.6.0``）
 
     Returns:
         str: 发布包文件名

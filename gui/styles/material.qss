@@ -591,14 +591,17 @@ QSlider::handle:horizontal {{
 QSlider::handle:horizontal:hover {{
     border-color: {input_active};
 }}
-QSlider:disabled::groove:horizontal {{
+/* 禁用态：伪状态必须写在子控件之后（QSlider::handle:horizontal:disabled）。
+   写成 QSlider:disabled::handle 会被 Qt 当成控件级选择器，把整个滑块背景
+   涂成禁用色（浅色主题下就是一整条灰黑底），这是质量滑块黑底的成因。 */
+QSlider::groove:horizontal:disabled {{
     background-color: {control_disabled};
 }}
-QSlider:disabled::handle:horizontal {{
+QSlider::handle:horizontal:disabled {{
     background-color: {text_disabled};
     border-color: {card};
 }}
-QSlider:disabled::sub-page:horizontal {{
+QSlider::sub-page:horizontal:disabled {{
     background-color: {text_disabled};
 }}
 

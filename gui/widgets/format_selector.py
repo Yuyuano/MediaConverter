@@ -3,12 +3,11 @@
 选中后给出该格式的用途提示（原来完全没有说明，用户只能靠猜），
 帮助第一次使用的人快速做出选择。
 """
-from PyQt6.QtWidgets import (
-    QWidget, QPushButton, QLabel, QVBoxLayout, QGridLayout,
-)
+from PyQt6.QtWidgets import QWidget, QPushButton, QLabel, QVBoxLayout
 from PyQt6.QtCore import pyqtSignal, Qt
 
 from gui import design as D
+from gui.widgets.responsive import ResponsiveGrid
 
 # 格式 → 一句话用途说明
 FORMAT_HINTS = {
@@ -47,27 +46,23 @@ class FormatSelector(QWidget):
         self._buttons = {}
         self._init_ui()
 
-    _COLUMNS = 4   # 芯片按 4 列栅格排布，最后一列留白，避免窄窗口被撑宽
-
     def _build_section(self, label: str, formats: list, prefix: str):
         section_label = QLabel(label)
         section_label.setObjectName("sectionLabel")
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(D.SPACE_SM)
-        grid.setVerticalSpacing(D.SPACE_SM)
-        for i, fmt in enumerate(formats):
+        chips = []
+        for fmt in formats:
             btn = QPushButton(fmt)
             btn.setCheckable(True)
             btn.setFixedHeight(D.H_CHIP)
-            btn.setMinimumWidth(60)
+            btn.setMinimumWidth(56)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setObjectName("formatChip")
             btn.setToolTip(FORMAT_HINTS.get(fmt, fmt))
             btn.clicked.connect(lambda checked, b=btn: self._on_click(b))
             self._buttons[f'{prefix}_{fmt}'] = btn
-            row, col = divmod(i, self._COLUMNS)
-            grid.addWidget(btn, row, col)
-        grid.setColumnStretch(self._COLUMNS, 1)
+            chips.append(btn)
+        # 芯片按容器宽度自动折行，窄窗口不会被裁断
+        grid = ResponsiveGrid(chips, spacing=D.SPACE_SM)
         return section_label, grid
 
     def _init_ui(self):
@@ -77,20 +72,21 @@ class FormatSelector(QWidget):
 
         mt = self._media_type
         if mt is None or mt == 'video':
-            label, row = self._build_section("视频格式", self.VIDEO_FORMATS, 'video')
+            label, grid = self._build_section("视频格式", self.VIDEO_FORMATS, 'video')
             main_layout.addWidget(label)
-            main_layout.addLayout(row)
+            main_layout.addWidget(grid)
         if mt is None or mt == 'image':
-            label, row = self._build_section("图片格式", self.IMAGE_FORMATS, 'image')
+            label, grid = self._build_section("图片格式", self.IMAGE_FORMATS, 'image')
             main_layout.addWidget(label)
-            main_layout.addLayout(row)
+            main_layout.addWidget(grid)
         if mt is None or mt == 'audio':
-            label, row = self._build_section("音频格式", self.AUDIO_FORMATS, 'audio')
+            label, grid = self._build_section("音频格式", self.AUDIO_FORMATS, 'audio')
             main_layout.addWidget(label)
-            main_layout.addLayout(row)
+            main_layout.addWidget(grid)
 
         self.hint_label = QLabel("请选择输出格式")
         self.hint_label.setObjectName("cardHint")
+        self.hint_label.setWordWrap(True)      # 窄窗口换行，不裁断
         main_layout.addWidget(self.hint_label)
 
     def _on_click(self, btn):

@@ -17,7 +17,9 @@ from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap
 
 from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from gui import design as D
+from gui import anim
 from gui.theme import get_theme
+from gui.widgets.responsive import ElidedLabel
 
 _HINT_IDLE = "拖入媒体文件，或点击此处选择"
 _HINT_SUB = "支持视频 / 图片 / 音频常见格式"
@@ -60,11 +62,13 @@ class FileDropWidget(QWidget):
         self._zone_title = QLabel(_HINT_IDLE)
         self._zone_title.setObjectName("dropTitle")
         self._zone_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._zone_title.setWordWrap(True)     # 窄窗口换行，不裁断
         zone.addWidget(self._zone_title)
 
         self._zone_sub = QLabel(_HINT_SUB)
         self._zone_sub.setObjectName("dropSub")
         self._zone_sub.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._zone_sub.setWordWrap(True)
         zone.addWidget(self._zone_sub)
         zone.addStretch()
 
@@ -86,10 +90,8 @@ class FileDropWidget(QWidget):
         text_col = QVBoxLayout()
         text_col.setContentsMargins(0, 0, 0, 0)
         text_col.setSpacing(2)
-        self._name_label = QLabel("")
+        self._name_label = ElidedLabel("")
         self._name_label.setObjectName("fileName")
-        self._name_label.setTextInteractionFlags(
-            Qt.TextInteractionFlag.TextSelectableByMouse)
         text_col.addWidget(self._name_label)
         self.file_info_label = QLabel("")
         self.file_info_label.setObjectName("fileInfo")
@@ -217,8 +219,8 @@ class FileDropWidget(QWidget):
         ext = Path(path).suffix.lower()
         if ext not in ALL_MEDIA_EXTS:
             self._name_label.setText(f"不支持的格式：{ext}")
-            self._info_row.setVisible(True)
             self._type_icon.setText("!")
+            self._show_info_row()
             return
         self._filepath = path
         name = Path(path).name
@@ -230,7 +232,7 @@ class FileDropWidget(QWidget):
         self._name_label.setText(name)
         self._name_label.setToolTip(path)
         self.file_info_label.setText(f"大小 {size_mb:.1f} MB")
-        self._info_row.setVisible(True)
+        self._show_info_row()
         self._set_drop_state("selected")
         self.file_selected.emit(path)
 
@@ -242,11 +244,24 @@ class FileDropWidget(QWidget):
         if not self._filepath:
             return
         self._filepath = None
-        self._info_row.setVisible(False)
         self._name_label.setText("")
         self.file_info_label.setText("")
         self._set_drop_state("")
+        self._hide_info_row()
         self.file_selected.emit('')
+
+    # ── 信息条进出场（淡入淡出，避免生硬闪现）──
+    def _show_info_row(self):
+        if self._info_row.isVisible():
+            return
+        self._info_row.setVisible(True)
+        anim.fade_in(self._info_row, duration=anim.DURATION_BASE)
+
+    def _hide_info_row(self):
+        if not self._info_row.isVisible():
+            return
+        anim.fade_out(self._info_row, duration=anim.DURATION_FAST,
+                      on_finished=lambda: self._info_row.setVisible(False))
 
     def set_file_info(self, info: dict):
         if not info.get('valid'):

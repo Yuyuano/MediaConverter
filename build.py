@@ -304,6 +304,10 @@ def _copy_dist(name: str) -> bool:
     if final_dir.exists():
         shutil.rmtree(final_dir)
     shutil.copytree(dist_dir, final_dir)
+    # 便携包附带 GPLv3 许可（与安装包安装目录保持一致）
+    license_file = ROOT / "LICENSE"
+    if license_file.exists():
+        shutil.copy2(license_file, final_dir / "LICENSE")
 
     dir_size = sum(f.stat().st_size for f in final_dir.rglob('*') if f.is_file()) / 1024 / 1024
     print("\n" + "=" * 60)

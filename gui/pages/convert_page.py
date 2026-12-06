@@ -32,6 +32,7 @@ from core.options import ConvertOptions
 from gui import design as D
 from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader
+from gui.widgets.responsive import ResponsiveRow
 from gui.widgets.file_drop import FileDropWidget
 from gui.widgets.format_selector import FormatSelector
 from gui.widgets.param_panel import ParamPanel
@@ -146,10 +147,13 @@ class ConvertPage(QWidget):
         self.combo_output.addItem("与源文件同目录")
         self.combo_output.setEditable(True)
         self.combo_output.setFixedHeight(D.H_INPUT)
+        self.combo_output.setMinimumWidth(120)
+        self.combo_output.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                        QSizePolicy.Policy.Fixed)
         self.combo_output.setToolTip("可直接输入路径，或点击右侧浏览")
         self.combo_output.currentTextChanged.connect(lambda _: self._update_output_preview())
         dir_row.addWidget(self.combo_output, 1)
-        self.btn_browse = QPushButton("浏览…")
+        self.btn_browse = QPushButton("浏览")
         self.btn_browse.setFixedHeight(D.H_BUTTON)
         self.btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_browse.clicked.connect(self._browse_dir)
@@ -168,7 +172,7 @@ class ConvertPage(QWidget):
         left_scroll = QScrollArea()
         left_scroll.setWidgetResizable(True)
         left_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         left_scroll.setViewportMargins(0, 0, 4, 0)
         left_scroll.setWidget(left)
 
@@ -198,8 +202,8 @@ class ConvertPage(QWidget):
         self.splitter.setSizes([400, 620])
         self._left_col = left_scroll
         self._right_col = right
-        left_scroll.setMinimumWidth(280)
-        right.setMinimumWidth(460)
+        left_scroll.setMinimumWidth(240)
+        right.setMinimumWidth(360)
         body_layout.addWidget(self.splitter, 1)
 
         outer.addWidget(body, 1)
@@ -208,12 +212,18 @@ class ConvertPage(QWidget):
         self.action_bar = QWidget()
         self.action_bar.setObjectName("actionBar")
         self.action_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        bar = QHBoxLayout(self.action_bar)
+        bar = QVBoxLayout(self.action_bar)
         bar.setContentsMargins(D.PAGE_MARGIN, D.SPACE_MD, D.PAGE_MARGIN, D.SPACE_MD)
-        bar.setSpacing(D.SPACE_LG)
+        bar.setSpacing(D.SPACE_SM)
 
         self.progress_panel = ProgressPanel()
-        bar.addWidget(self.progress_panel, 1)
+
+        # 按钮组：窄窗口时整组换到进度条下方，不会被挤出容器
+        btn_group = QWidget()
+        btn_layout = QHBoxLayout(btn_group)
+        btn_layout.setContentsMargins(0, 0, 0, 0)
+        btn_layout.setSpacing(D.SPACE_SM)
+        btn_layout.addStretch()
 
         self.btn_open_out = QPushButton("打开输出目录")
         self.btn_open_out.setObjectName("ghostBtn")
@@ -221,14 +231,14 @@ class ConvertPage(QWidget):
         self.btn_open_out.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_out.setVisible(False)
         self.btn_open_out.clicked.connect(self._open_output_dir)
-        bar.addWidget(self.btn_open_out, 0, Qt.AlignmentFlag.AlignTop)
+        btn_layout.addWidget(self.btn_open_out)
 
         self.btn_preview = QPushButton("预览命令")
         self.btn_preview.setFixedHeight(D.H_BUTTON)
         self.btn_preview.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_preview.setToolTip("查看将要执行的 FFmpeg 命令（Ctrl+P）")
         self.btn_preview.clicked.connect(self._on_preview)
-        bar.addWidget(self.btn_preview, 0, Qt.AlignmentFlag.AlignTop)
+        btn_layout.addWidget(self.btn_preview)
 
         self.btn_convert = QPushButton("开始转换")
         self.btn_convert.setObjectName("primaryBtn")
@@ -236,7 +246,11 @@ class ConvertPage(QWidget):
         self.btn_convert.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_convert.setToolTip("开始转换当前文件（Ctrl+Enter）")
         self.btn_convert.clicked.connect(self._on_convert)
-        bar.addWidget(self.btn_convert, 0, Qt.AlignmentFlag.AlignTop)
+        btn_layout.addWidget(self.btn_convert)
+
+        self._bar_row = ResponsiveRow([self.progress_panel, btn_group],
+                                      stretches=[1, 0], spacing=D.SPACE_LG)
+        bar.addWidget(self._bar_row)
 
         outer.addWidget(self.action_bar)
 
@@ -267,7 +281,7 @@ class ConvertPage(QWidget):
             Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
         # 堆叠时不再需要列最小宽度（否则会把窗口撑宽）
         self._left_col.setMinimumWidth(0)
-        self._right_col.setMinimumWidth(0 if stacked else 460)
+        self._right_col.setMinimumWidth(0 if stacked else 360)
         if stacked:
             self.splitter.setSizes([320, 460])
         else:

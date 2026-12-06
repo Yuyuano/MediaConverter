@@ -2,6 +2,11 @@
 
 所有页面共用，保证「卡片内边距 / 标题层级 / 间距」全局一致，
 避免每个页面各写一份 QFrame + 手工 setContentsMargins。
+
+窄宽度处理
+----------
+* 卡片副标题用 `ElidedLabel`：空间不够时省略号，而不是被裁掉半个字。
+* 页头用 `ResponsiveRow`：放不下时工具按钮自动换到标题下方一行。
 """
 from PyQt6.QtWidgets import (
     QFrame, QWidget, QVBoxLayout, QHBoxLayout, QLabel, QSizePolicy,
@@ -9,6 +14,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt
 
 from gui import design as D
+from gui.widgets.responsive import ElidedLabel, ResponsiveRow
 
 
 class Card(QFrame):
@@ -39,11 +45,14 @@ class Card(QFrame):
         self.title_label.setObjectName("cardTitle")
         header_layout.addWidget(self.title_label)
         header_layout.addStretch()
-        self.hint_label = QLabel(hint)
+        self.hint_label = ElidedLabel(hint)
         self.hint_label.setObjectName("cardHint")
-        header_layout.addWidget(self.hint_label)
-        self._header.setVisible(bool(title))
+        self.hint_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        header_layout.addWidget(self.hint_label, 1)
+        # 先挂到布局（获得父控件）再设置可见性：无父控件的 QWidget 本身就是
+        # 顶层窗口，提前 setVisible(True) 会让 Windows 闪出一个独立小窗口。
         root.addWidget(self._header)
+        self._header.setVisible(bool(title))
 
         self.body = QVBoxLayout()
         self.body.setContentsMargins(0, 0, 0, 0)
@@ -71,32 +80,38 @@ class Card(QFrame):
 
 
 class PageHeader(QWidget):
-    """页面标题栏：标题 + 一句话说明 + 右侧工具区。"""
+    """页面标题栏：标题 + 一句话说明 + 右侧工具区（窄宽度自动换行）。"""
 
     def __init__(self, title: str, subtitle: str = "", parent=None):
         super().__init__(parent)
         self.setObjectName("pageHeader")
-        layout = QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(D.SPACE_MD)
 
-        text_col = QVBoxLayout()
-        text_col.setContentsMargins(0, 0, 0, 0)
-        text_col.setSpacing(2)
+        text_col = QWidget()
+        text_layout = QVBoxLayout(text_col)
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(2)
         self.title_label = QLabel(title)
         self.title_label.setObjectName("pageTitle")
-        text_col.addWidget(self.title_label)
+        text_layout.addWidget(self.title_label)
         self.subtitle_label = QLabel(subtitle)
         self.subtitle_label.setObjectName("pageSubtitle")
+        self.subtitle_label.setWordWrap(True)      # 窄窗口换行，不裁断
+        text_layout.addWidget(self.subtitle_label)
+        # 必须等挂进布局（有父控件）后再控制可见性，否则会闪出独立小窗口
         self.subtitle_label.setVisible(bool(subtitle))
-        text_col.addWidget(self.subtitle_label)
-        layout.addLayout(text_col)
-        layout.addStretch()
 
-        self.actions = QHBoxLayout()
+        actions = QWidget()
+        self.actions = QHBoxLayout(actions)
         self.actions.setContentsMargins(0, 0, 0, 0)
         self.actions.setSpacing(D.SPACE_SM)
-        layout.addLayout(self.actions)
+        self.actions.addStretch()
+
+        self._row = ResponsiveRow([text_col, actions], stretches=[1, 0],
+                                  spacing=D.SPACE_MD, parent=self)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self._row)
 
     def set_title(self, title: str, subtitle: str = ""):
         self.title_label.setText(title)

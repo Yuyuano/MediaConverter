@@ -55,8 +55,8 @@ SIDEBAR_RAIL = 64
 # ── 响应式断点（窗口宽度，px）───────────────────────────
 BP_RAIL = 1040     # 窄于此：侧边栏折叠为图标 rail
 BP_STACK = 940     # 窄于此：转换页左右分栏改为上下堆叠
-MIN_WIDTH = 880
-MIN_HEIGHT = 620
+MIN_WIDTH = 560        # 窄窗口（类移动端宽度）也能完整显示
+MIN_HEIGHT = 520
 DEFAULT_WIDTH = 1280
 DEFAULT_HEIGHT = 820
 

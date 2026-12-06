@@ -1,0 +1,10 @@
+﻿; TUI Full（内置 FFmpeg）安装包
+#define APP_ID "EE6FA12F-803C-43BD-830C-03EA51CDB5F8"
+#define APP_NAME "MediaConverter TUI"
+#define APP_SHORTCUT "MediaConverter TUI"
+#define APP_EXE "MediaConverterTUI.exe"
+#define APP_SRC "MediaConverterTUI"
+#define APP_DIR "MediaConverterTUI"
+#define APP_PREFIX "MediaConverterTUI"
+#define VARIANT_KEY "full"
+#include "common.iss"

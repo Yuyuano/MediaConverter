@@ -7,7 +7,7 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QPushButton, QLabel,
     QTableWidget, QTableWidgetItem, QHeaderView, QFileDialog,
     QComboBox, QSpinBox, QGroupBox, QMessageBox, QProgressBar,
-    QAbstractItemView, QCheckBox, QTextEdit, QLineEdit
+    QAbstractItemView, QCheckBox, QTextEdit, QLineEdit, QSizePolicy
 )
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent
@@ -210,6 +210,7 @@ class BatchDialog(QDialog):
 
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
+        self.log_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
         self.log_view.setMinimumHeight(110)
         self.log_view.setPlaceholderText("转换日志将显示在这里…")
         layout.addWidget(self.log_view, 1)

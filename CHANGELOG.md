@@ -4,11 +4,24 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
-## 未发布
+## v5.6.0（2026-12-06）
+
+### 新增 / 变更
+
+- **GUI 界面全面改造为 WinUI 3 / Fluent 风格（蓝白主色调）**：主题系统改为 `gui/theme.py` 的 WinUI 官方资源分层预混合（深 / 浅双主题，默认浅色），QSS 单模板 `material.qss` 注入实色 token；侧边栏改为 NavigationView 抽屉（窄窗口自动折叠为 64px 图标 rail），转换页改为页头 + 左右分栏 + 底部固定动作条，卡片 / 按钮 / 输入框 / 徽标统一到 WinUI 字阶与圆角规范；新增响应式容器与统一的 120/180/260ms 动效。
+- **新增安装版（Inno Setup）**：GUI/TUI × Full/Slim 四个变体各产出一个独立 `setup.exe`（`dist-release/installer/`），与原有便携版并存；安装向导支持简体中文 / English、GPLv3 许可页、开始菜单 + 可选桌面快捷方式，默认仅当前用户安装（`%LOCALAPPDATA%\Programs`，免管理员），也可在向导中切换为所有用户（`Program Files`）；四个变体使用独立 `AppId`，可并存安装 / 单独卸载。
+- **新增 `build_installer.py` 与 `installer/`**：`common.iss` 集中维护发布者（Yuyuano）、项目网址、版权（`Copyright © 2026 Yuyuano · GPLv3`）、图标、安装范围与快捷方式；版本号自动取自 `core/constants.py`，四个变体脚本只声明 `AppId` 与产物目录。附 `tests/test_build_installer.py`（6 用例）。
+- **新增 GPLv3 `LICENSE`**：仓库根目录加入完整协议文本；`build.py` 会把 LICENSE 复制进四个便携产物目录，`pack_release.py` 打出的 zip 自动包含。
+- **文档截图更新**：替换 README 的 GUI / TUI / FFmpeg 安装询问旧截图（v5.4.1 版），改为当前 v5.6.0 界面（GUI 浅色 + 深色、TUI 中文），并修正文档中残留的 MD3 / 旧版本描述。
+
+### 修复
+
+- **质量滑块（CRF）黑底**：`material.qss` 里滑块的禁用态选择器写成了 `QSlider:disabled::handle:horizontal` 这种非法顺序，Qt 会把规则当成控件级样式，把整条滑块背景涂成禁用色（浅色主题就是一条灰黑底）。改为 `QSlider::handle:horizontal:disabled` 等正确顺序后，正常状态只剩 4epx 轨道 + 蓝色圆点，禁用态样式仍保留。
+- **启动时反复闪出小窗口**：`Card` 的标题行、`PageHeader` 的副标题、`CollapsibleSection` 的内容区都在「还没有父控件」时调用了 `setVisible(True)` / `show()`；Qt 会把无父控件的 QWidget 当成独立顶层窗口，Windows 立即映射出原生小窗口，随后 reparent 又销毁，因此主窗口出现前会连续闪窗。现在统一改为**先挂进布局（获得父控件）再设置可见性**；实测启动期间的瞬时顶层窗口由 22 个降为 0，主窗口直接出现。新增回归测试 `tests/test_gui_no_flash_windows.py`。
 
 ### 工程 / CI
 
-- **新增 GitHub Actions 持续集成**：`ci.yml` 在推送 `main` 与 PR 时执行 `ruff` 静态检查、465 用例单元测试、legacy CLI 测试与打包参数自检（`main` 上额外打包 GUI/TUI Slim 版验证 PyInstaller 链路）；`release.yml` 在推送 `v*` 标签时自动下载 FFmpeg、打包 GUI/TUI × Full/Slim 四件套并创建 GitHub Release（已存在则补传）；`dependabot.yml` 每周自动升级 pip 依赖、每月升级 Actions。
+- **新增 GitHub Actions 持续集成**：`ci.yml` 在推送 `main` 与 PR 时执行 `ruff` 静态检查、473 用例单元测试、legacy CLI 测试与打包参数自检（`main` 上额外打包 GUI/TUI Slim 版验证 PyInstaller 链路）；`release.yml` 在推送 `v*` 标签时自动下载 FFmpeg、打包 GUI/TUI × Full/Slim 四件套并创建 GitHub Release（已存在则补传）；`dependabot.yml` 每周自动升级 pip 依赖、每月升级 Actions。
 - **新增 `ruff.toml`**：静态检查规则集只启用 E9/F63/F7/F82（语法错误 + 未定义名称），本地与 CI 完全一致，不引入风格类大范围改动。
 - **新增 `pack_release.py`**：把 `build.py` 的四个产物目录压成与 Release 页面一致的发布 zip（`zip` 内保留产物目录）；CI 发版与本地手工发版共用同一逻辑，并补 `tests/test_pack_release.py`（6 用例）。
 - **GitHub Actions 升级到 v7（node24）**：`actions/checkout`、`actions/setup-python`、`actions/upload-artifact` 由 v4 / v5 升到 v7，消除 runner 上 Node.js 20 弃用警告。
@@ -16,7 +29,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 ### 依赖
 
-- **PyQt6 6.11.0 → 6.12.1**（含 Qt 6.11 → 6.12）：Dependabot 升级，已核验主题与控件无视觉回归（暗 / 亮两套主题 × 视频 / 图片 / 音频 / 历史 4 页截图逐像素一致，差异像素 0），465 用例 + 19 legacy 用例在 6.12.1 下全绿，CI（干净 Windows runner）同样通过。
+- **PyQt6 6.11.0 → 6.12.1**（含 Qt 6.11 → 6.12）：Dependabot 升级，已核验主题与控件无视觉回归（暗 / 亮两套主题 × 视频 / 图片 / 音频 / 历史 4 页截图逐像素一致，差异像素 0），473 用例 + 19 legacy 用例在 6.12.1 下全绿，CI（干净 Windows runner）同样通过。
 
 ## v5.5.1（2026-12-04）
 

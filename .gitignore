@@ -49,6 +49,9 @@ Thumbs.db
 # 日志
 *.log
 
+# DSH 沙箱诊断输出（本机工具生成，不属于项目）
+.dsh-acl-report/
+
 
 
 # WorkBuddy 项目数据（记忆/日志，非源码）

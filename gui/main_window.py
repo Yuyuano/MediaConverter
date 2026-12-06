@@ -21,6 +21,7 @@ from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 from core.converter import MediaConverter
 from core.constants import APP_VERSION, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core import ffmpeg_setup
+from gui import anim
 from gui import design as D
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
@@ -336,6 +337,9 @@ class MainWindow(QMainWindow):
     # ══════════════════════════════════════════════════════
     def _on_page_changed(self, idx: int):
         self.stack.setCurrentIndex(idx)
+        page = self.stack.currentWidget()
+        if page is not None and self.isVisible():
+            anim.fade_in(page, duration=anim.DURATION_SLOW)   # 切页淡入
         if idx < 3:
             names = ['视频转换', '图片转换', '音频转换']
             self._set_status(f"当前：{names[idx]}")

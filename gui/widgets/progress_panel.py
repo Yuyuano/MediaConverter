@@ -8,11 +8,12 @@ import html
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QProgressBar, QTextEdit,
-    QPushButton, QLabel,
+    QPushButton, QLabel, QSizePolicy,
 )
 from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve
 from PyQt6.QtGui import QIcon
 
+from gui import anim
 from gui import design as D
 from gui.theme import format_log_html, get_theme
 
@@ -38,7 +39,7 @@ class ProgressPanel(QWidget):
         self.status_label.setObjectName("badge")
         self.status_label.setFixedHeight(22)
         self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.status_label.setMinimumWidth(64)
+        self.status_label.setMinimumWidth(56)
         row.addWidget(self.status_label)
 
         self.progress_bar = QProgressBar()
@@ -50,13 +51,13 @@ class ProgressPanel(QWidget):
 
         self.label_pct = QLabel("0%")
         self.label_pct.setObjectName("etaLabel")
-        self.label_pct.setMinimumWidth(44)
+        self.label_pct.setMinimumWidth(40)
         self.label_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.label_pct)
 
         self.label_eta = QLabel("")
         self.label_eta.setObjectName("etaLabel")
-        self.label_eta.setMinimumWidth(96)
+        self.label_eta.setMinimumWidth(72)
         self.label_eta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         row.addWidget(self.label_eta)
 
@@ -80,7 +81,9 @@ class ProgressPanel(QWidget):
 
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setFixedHeight(D.LOG_HEIGHT)
+        self.log_view.setMaximumHeight(D.LOG_HEIGHT)
+        # 横向策略用 Ignored：日志内容再长也不参与宽度计算，避免把动作条撑成两行
+        self.log_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.log_view.setPlaceholderText("选择文件并开始转换，日志将显示在这里…")
         self.log_view.setVisible(False)
         layout.addWidget(self.log_view)
@@ -112,10 +115,24 @@ class ProgressPanel(QWidget):
         self.status_label.style().unpolish(self.status_label)
         self.status_label.style().polish(self.status_label)
 
-    def set_log_visible(self, visible: bool):
+    def set_log_visible(self, visible: bool, animated: bool = True):
+        """展开 / 折叠日志抽屉（带高度过渡）。"""
         self._log_visible = visible
-        self.log_view.setVisible(visible)
         self._apply_icons()
+        if not animated:
+            self.log_view.setVisible(visible)
+            self.log_view.setMaximumHeight(D.LOG_HEIGHT)
+            return
+        if visible:
+            self.log_view.setMaximumHeight(0)
+            self.log_view.setVisible(True)
+            anim.animate_height(
+                self.log_view, 0, D.LOG_HEIGHT,
+                on_finished=lambda: self.log_view.setMaximumHeight(D.LOG_HEIGHT))
+        else:
+            anim.animate_height(
+                self.log_view, self.log_view.height(), 0,
+                on_finished=lambda: self.log_view.setVisible(False))
 
     def toggle_log(self):
         self.set_log_visible(not self._log_visible)
