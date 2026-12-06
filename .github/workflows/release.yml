@@ -59,10 +59,11 @@ jobs:
           "version=$v" >> $env:GITHUB_OUTPUT
           Write-Host "APP_VERSION = $v"
 
-      - name: 测试闸门（测试不过不打包）
-        run: |
-          python -m unittest discover tests
-          python -m unittest backup.test_converter
+      - name: 测试闸门 · 单元测试（不过不打包）
+        run: python -m unittest discover tests
+
+      - name: 测试闸门 · legacy CLI（不过不打包）
+        run: python -m unittest backup.test_converter
 
       - name: 打包（自动下载 FFmpeg 并内置到 Full 版）
         run: python build.py --ui both --variant both
