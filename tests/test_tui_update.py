@@ -135,13 +135,36 @@ async def _app(settings: updater.UpdateSettings):
             yield app, pilot
 
 
-async def _wait_until(pilot, predicate, attempts=100, delay=0.05):
-    """轮询等待条件成立（跨线程投递需要事件循环转几圈）"""
+async def _wait_until(pilot, predicate, attempts=400, delay=0.05):
+    """轮询等待条件成立（跨线程投递需要事件循环转几圈）
+
+    CI runner 上线程调度可能偶发延迟数秒，默认最多等 20 秒；调用方应检查
+    返回值，超时失败时给出可读断言，而不是继续读取过期界面状态。
+    """
     for _ in range(attempts):
         if predicate():
             return True
         await pilot.pause(delay)
     return predicate()
+
+
+def _about_status(modal) -> str:
+    """读取关于窗的更新状态文本"""
+    return str(modal.query_one('#about-update', Static).content)
+
+
+async def _click_check(pilot, modal) -> bool:
+    """点击「检查更新」（等按钮从 Textual 点击动画中恢复后再点）
+
+    Textual Button 在 ``active_effect_duration`` 期间带 ``-active`` class 并忽略
+    新点击；连续快速点击会在测试里表现为“第二次点击没反应”，必须等动画结束。
+    """
+    button = modal.query_one('#about-check', Button)
+    ready = await _wait_until(
+        pilot, lambda: (not button.disabled) and not button.has_class('-active'))
+    if ready:
+        await pilot.click('#about-check')
+    return ready
 
 
 class _UpdateCase(unittest.IsolatedAsyncioTestCase):
@@ -227,12 +250,13 @@ class TestAboutModal(_UpdateCase):
 
             result_update = _update_result()
             with patch('core.updater.check_for_update', return_value=result_update) as check:
-                await pilot.click('#about-check')
-                await _wait_until(pilot, lambda: modal._result is result_update
-                                  and not modal._checking)
+                clicked = await _click_check(pilot, modal)
+                ready = await _wait_until(
+                    pilot, lambda: '新版本' in _about_status(modal))
+            self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
+            self.assertTrue(ready, f'检查更新后状态未刷新：{_about_status(modal)!r}')
             self.assertTrue(check.called)
-            await pilot.pause()
-            status = str(modal.query_one('#about-update', Static).content)
+            status = _about_status(modal)
             self.assertIn('5.7.0', status)
             self.assertIn('新版本', status)
             self.assertTrue(modal.query_one('#about-view', Button).display)
@@ -242,21 +266,23 @@ class TestAboutModal(_UpdateCase):
 
             result_latest = _latest_result()
             with patch('core.updater.check_for_update', return_value=result_latest):
-                await pilot.click('#about-check')
-                await _wait_until(pilot, lambda: modal._result is result_latest
-                                  and not modal._checking)
-            await pilot.pause()
-            status = str(modal.query_one('#about-update', Static).content)
+                clicked = await _click_check(pilot, modal)
+                ready = await _wait_until(
+                    pilot, lambda: '最新版本' in _about_status(modal))
+            self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
+            self.assertTrue(ready, f'再次检查后状态未刷新：{_about_status(modal)!r}')
+            status = _about_status(modal)
             self.assertIn('最新版本', status)
             self.assertFalse(modal.query_one('#about-view', Button).display)
 
             result_failure = _failure_result()
             with patch('core.updater.check_for_update', return_value=result_failure):
-                await pilot.click('#about-check')
-                await _wait_until(pilot, lambda: modal._result is result_failure
-                                  and not modal._checking)
-            await pilot.pause()
-            status = str(modal.query_one('#about-update', Static).content)
+                clicked = await _click_check(pilot, modal)
+                ready = await _wait_until(
+                    pilot, lambda: '检查失败' in _about_status(modal))
+            self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
+            self.assertTrue(ready, f'失败检查后状态未刷新：{_about_status(modal)!r}')
+            status = _about_status(modal)
             self.assertIn('检查失败', status)
             self.assertIn('测试断网', status)
             self.assertFalse(modal.query_one('#about-view', Button).display)
@@ -268,9 +294,11 @@ class TestAboutModal(_UpdateCase):
             await pilot.pause()
             modal = app.screen
             with patch('core.updater.check_for_update', return_value=_update_result()):
-                await pilot.click('#about-check')
-                await _wait_until(pilot, lambda: modal._result is not None
-                                  and not modal._checking)
+                clicked = await _click_check(pilot, modal)
+                ready = await _wait_until(
+                    pilot, lambda: '新版本' in _about_status(modal))
+            self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
+            self.assertTrue(ready, f'检查更新后状态未刷新：{_about_status(modal)!r}')
             await pilot.click('#about-view')
             await pilot.pause()
             self.assertIsInstance(app.screen, UpdateModal)
