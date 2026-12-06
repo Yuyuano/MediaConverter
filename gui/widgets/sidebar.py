@@ -1,63 +1,158 @@
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QPushButton, QLabel
+"""侧边导航（MD3 Navigation Drawer / Rail）。
+
+* 宽模式（208px）：图标 + 文案 + 分组标签，底部主题切换与版本号。
+* 窄模式（64px rail）：仅图标，靠 tooltip 说明；窗口变窄时自动折叠。
+* 选中态用主题图标色区分，主题切换后调用 `refresh_icons()` 重绘。
+"""
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QSizePolicy,
+)
 from PyQt6.QtCore import pyqtSignal, Qt
+from PyQt6.QtGui import QIcon
+
 from core.constants import APP_VERSION
+from gui import design as D
+from gui.theme import get_theme
+
+# (索引, key, 图标名, 文案)
+NAV_ITEMS = [
+    (0, "video",   "video",   "视频转换"),
+    (1, "image",   "image",   "图片转换"),
+    (2, "audio",   "audio",   "音频转换"),
+    (3, "history", "history", "历史记录"),
+]
+
+# 分组标题：出现在该索引之前
+_GROUPS = {0: "转换", 3: "记录"}
 
 
 class Sidebar(QWidget):
     page_changed = pyqtSignal(int)
-
-    NAV_ITEMS = [
-        (0, "video",   "▶  视频转换"),
-        (1, "image",   "◆  图片转换"),
-        (2, "audio",   "♪  音频转换"),
-        (3, "history", "☰  历史记录"),
-    ]
+    collapse_toggled = pyqtSignal(bool)
+    theme_toggle_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
         self._buttons = {}
+        self._group_labels = []
         self._current = 0
+        self._collapsed = False
         self.setObjectName("sidebar")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
-        self.setFixedWidth(180)
+        self.setFixedWidth(D.SIDEBAR_WIDE)
         self._init_ui()
+        self._update_highlight(0)
 
+    # ── 构建 ────────────────────────────────────────────
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setContentsMargins(0, D.SPACE_MD, 0, D.SPACE_SM)
+        layout.setSpacing(2)
 
-        title = QLabel("MediaConverter")
-        title.setObjectName("sidebarTitle")
-        title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        title.setFixedHeight(50)
-        layout.addWidget(title)
+        # 品牌区
+        self._brand = QHBoxLayout()
+        self._brand.setContentsMargins(D.SPACE_MD, 0, D.SPACE_XS, 0)
+        self._brand.setSpacing(6)
+        self._logo = QLabel()
+        self._logo.setObjectName("typeIcon")
+        self._logo.setFixedSize(28, 28)
+        self._logo.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._logo.setText("M")
+        self._brand.addWidget(self._logo)
+
+        self._title = QLabel("MediaConverter")
+        self._title.setObjectName("sidebarTitle")
+        self._brand.addWidget(self._title, 1)
+
+        self.btn_collapse = QPushButton()
+        self.btn_collapse.setObjectName("iconBtn")
+        self.btn_collapse.setFixedSize(28, 28)
+        self.btn_collapse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_collapse.setToolTip("折叠导航栏")
+        self.btn_collapse.clicked.connect(self.toggle_collapsed)
+        self._brand.addWidget(self.btn_collapse)
+        layout.addLayout(self._brand)
 
         sep = QWidget()
         sep.setObjectName("sidebarSep")
         sep.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         sep.setFixedHeight(1)
         layout.addWidget(sep)
+        layout.addSpacing(D.SPACE_SM)
 
-        for idx, key, text in self.NAV_ITEMS:
+        # 导航项
+        for idx, key, icon, text in NAV_ITEMS:
+            group = _GROUPS.get(idx)
+            if group:
+                gl = QLabel(group)
+                gl.setObjectName("sidebarGroup")
+                gl.setFixedHeight(24)
+                self._group_labels.append(gl)
+                layout.addSpacing(D.SPACE_SM)
+                layout.addWidget(gl)
             btn = QPushButton(text)
             btn.setObjectName("sidebarBtn")
             btn.setCheckable(True)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setFixedHeight(D.H_NAV_ITEM)
+            btn.setToolTip(text)
+            btn.setProperty("nav_icon", icon)
+            btn.setProperty("nav_text", text)
+            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
             btn.clicked.connect(lambda checked, i=idx: self._on_click(i))
             self._buttons[key] = btn
             layout.addWidget(btn)
 
         layout.addStretch()
 
-        ver = QLabel(f"v{APP_VERSION}")
-        ver.setObjectName("sidebarVersion")
-        ver.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        ver.setFixedHeight(40)
-        layout.addWidget(ver)
+        # 底部：主题切换 + 版本
+        sep2 = QWidget()
+        sep2.setObjectName("sidebarSep")
+        sep2.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        sep2.setFixedHeight(1)
+        layout.addWidget(sep2)
+        layout.addSpacing(D.SPACE_XS)
 
-        self._update_highlight(0)
+        footer = QHBoxLayout()
+        footer.setContentsMargins(D.SPACE_SM, 0, D.SPACE_SM, 0)
+        footer.setSpacing(D.SPACE_SM)
+        self.btn_theme = QPushButton()
+        self.btn_theme.setObjectName("iconBtn")
+        self.btn_theme.setFixedSize(30, 30)
+        self.btn_theme.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_theme.setToolTip("切换明暗主题")
+        self.btn_theme.clicked.connect(self.theme_toggle_requested.emit)
+        footer.addWidget(self.btn_theme)
 
+        self._ver = QLabel(f"v{APP_VERSION}")
+        self._ver.setObjectName("sidebarVersion")
+        footer.addWidget(self._ver, 1)
+        layout.addLayout(footer)
+
+        self.refresh_icons()
+
+    # ── 图标 ────────────────────────────────────────────
+    def _icon(self, name: str, variant: str) -> QIcon:
+        tm = get_theme()
+        if tm is None:
+            return QIcon()
+        path = tm.icon_path(name, variant)
+        return QIcon(path) if path else QIcon()
+
+    def refresh_icons(self):
+        """主题切换后重取图标颜色。"""
+        tm = get_theme()
+        dark = tm is None or tm.current == 'dark'
+        self.btn_collapse.setIcon(self._icon('sidebar', 'muted'))
+        self.btn_theme.setIcon(self._icon('moon' if dark else 'sun', 'muted'))
+        self.btn_theme.setToolTip("切换到浅色主题" if dark else "切换到深色主题")
+        for key, btn in self._buttons.items():
+            active = btn.isChecked()
+            btn.setIcon(self._icon(btn.property("nav_icon"),
+                                   'onsc' if active else 'muted'))
+        self._update_highlight(self._current)
+
+    # ── 交互 ────────────────────────────────────────────
     def _on_click(self, idx: int):
         if idx == self._current:
             return
@@ -68,11 +163,44 @@ class Sidebar(QWidget):
     def _update_highlight(self, idx: int):
         for key, btn in self._buttons.items():
             btn.setChecked(False)
-        target_key = self.NAV_ITEMS[idx][1]
-        self._buttons[target_key].setChecked(True)
+        target_key = NAV_ITEMS[idx][1]
+        target = self._buttons[target_key]
+        target.setChecked(True)
+        for key, btn in self._buttons.items():
+            btn.setIcon(self._icon(btn.property("nav_icon"),
+                                   'onsc' if btn is target else 'muted'))
 
     def set_active(self, idx: int):
         if idx != self._current:
             self._current = idx
             self._update_highlight(idx)
             self.page_changed.emit(idx)
+
+    # ── 折叠 ────────────────────────────────────────────
+    @property
+    def collapsed(self) -> bool:
+        return self._collapsed
+
+    def set_collapsed(self, collapsed: bool):
+        if collapsed == self._collapsed:
+            return
+        self._collapsed = collapsed
+        self.setFixedWidth(D.SIDEBAR_RAIL if collapsed else D.SIDEBAR_WIDE)
+        self._title.setVisible(not collapsed)
+        self._logo.setVisible(not collapsed)
+        self._ver.setVisible(not collapsed)
+        self._brand.setContentsMargins(
+            D.SPACE_SM if collapsed else D.SPACE_MD, 0, D.SPACE_XS, 0)
+        self.btn_collapse.setToolTip("展开导航栏" if collapsed else "折叠导航栏")
+        for gl in self._group_labels:
+            gl.setVisible(not collapsed)
+        for btn in self._buttons.values():
+            btn.setText("" if collapsed else btn.property("nav_text"))
+            btn.setToolTip(btn.property("nav_text"))
+            btn.setProperty("collapsed", collapsed)
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+        self.collapse_toggled.emit(collapsed)
+
+    def toggle_collapsed(self):
+        self.set_collapsed(not self._collapsed)

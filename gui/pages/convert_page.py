@@ -1,21 +1,51 @@
+"""单文件转换页。
+
+布局（v2）
+---------
+::
+
+    ┌ 页头：标题 + 一句话流程说明 ────────────── [批量转换] [视频拼接] ┐
+    ├──────────────────── QSplitter（可拖拽，窄窗口自动上下堆叠）──────┤
+    │ 左列（选什么）                          │ 右列（怎么转）          │
+    │  ① 源文件  drop zone + 媒体信息          │  ③ 转换参数（内部滚动）  │
+    │  ② 输出格式 格式芯片 + 用途说明           │                        │
+    │  ③ 输出位置 目录 + 输出文件名预览         │                        │
+    ├──────────────────────────────────────────────────────────────────┤
+    │ 动作条：状态徽标 · 进度条 · 剩余时间 · 日志开关 · 取消 │ 预览命令 · 开始转换 │
+    └──────────────────────────────────────────────────────────────────┘
+
+关键改进：主操作与进度永远固定在底部可见（原来夹在参数卡片中间、进度在页面最底部）；
+左右分栏把「输入/输出」与「参数」分开，层级清晰；日志默认折叠、出错自动展开。
+"""
 import os
 import logging
 from pathlib import Path
+
 from PyQt6.QtWidgets import (
-    QWidget, QVBoxLayout, QHBoxLayout, QPushButton,
-    QLabel, QMessageBox, QFileDialog, QComboBox, QFrame, QApplication,
+    QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QMessageBox,
+    QFileDialog, QComboBox, QSplitter, QScrollArea, QSizePolicy,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
+from PyQt6.QtGui import QKeySequence, QShortcut
 
 from core.options import ConvertOptions
+from gui import design as D
+from gui.theme import get_theme
+from gui.widgets.card import Card, PageHeader
 from gui.widgets.file_drop import FileDropWidget
 from gui.widgets.format_selector import FormatSelector
 from gui.widgets.param_panel import ParamPanel
 from gui.widgets.progress_panel import ProgressPanel
-from gui.workers.convert_worker import ConvertWorker, BatchWorker
+from gui.workers.convert_worker import ConvertWorker
 from gui.workers.info_worker import InfoWorker
 
 logger = logging.getLogger('MediaConverter')
+
+_PAGE_META = {
+    'video': ("视频转换", "选择文件 → 选择输出格式 → 按需调整参数 → 开始转换"),
+    'image': ("图片转换", "选择图片 → 选择输出格式 → 调整质量与尺寸 → 开始转换"),
+    'audio': ("音频转换", "选择音频 → 选择输出格式 → 调整编码与码率 → 开始转换"),
+}
 
 
 def _unique_path(path: str) -> str:
@@ -45,86 +75,213 @@ class ConvertPage(QWidget):
         self._crop_worker = None
         self._info_worker = None
         self._pending_workers = []
+        self._last_output = ''
+        self._stacked = False
+        self.setObjectName("pageRoot")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._init_ui()
         self._connect_signals()
 
+    # ══════════════════════════════════════════════════════
+    #  UI 构建
+    # ══════════════════════════════════════════════════════
     def _init_ui(self):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        layout.setSpacing(8)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
 
-        self.file_drop = FileDropWidget()
-        card1 = QFrame(objectName="card")
-        card1.setLayout(QVBoxLayout())
-        card1.layout().setContentsMargins(12, 12, 12, 12)
-        card1.layout().addWidget(self.file_drop)
-        layout.addWidget(card1)
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(D.PAGE_MARGIN, D.PAGE_MARGIN,
+                                       D.PAGE_MARGIN, D.SPACE_LG)
+        body_layout.setSpacing(D.SPACE_LG)
 
-        self.format_selector = FormatSelector(self._media_type)
-        card2 = QFrame(objectName="card")
-        card2.setLayout(QVBoxLayout())
-        card2.layout().setContentsMargins(12, 12, 12, 12)
-        card2.layout().addWidget(self.format_selector)
-        layout.addWidget(card2)
-
-        self.param_panel = ParamPanel()
-        self.param_panel.set_media_type(self._media_type)
-
-        dir_row = QHBoxLayout()
-        dir_row.addWidget(QLabel("输出目录:"))
-        self.combo_output = QComboBox()
-        self.combo_output.addItem("与源文件同目录")
-        self.combo_output.setEditable(True)
-        self.combo_output.setMinimumHeight(30)
-        self.btn_browse = QPushButton("📁 浏览...")
-        self.btn_browse.setFixedHeight(30)
-        self.btn_browse.clicked.connect(self._browse_dir)
-        dir_row.addWidget(self.combo_output, 1)
-        dir_row.addWidget(self.btn_browse)
-
-        btn_row = QHBoxLayout()
-        btn_row.setSpacing(8)
+        # ── 页头 ──
+        title, subtitle = _PAGE_META.get(self._media_type, _PAGE_META['video'])
+        self.header = PageHeader(title, subtitle)
         self.btn_batch = QPushButton("批量转换")
-        self.btn_batch.setFixedHeight(32)
-        self.btn_batch.setMinimumWidth(90)
+        self.btn_batch.setObjectName("ghostBtn")
+        self.btn_batch.setFixedHeight(D.H_BUTTON)
+        self.btn_batch.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_batch.setToolTip("一次转换多个文件（Ctrl+B）")
         self.btn_batch.clicked.connect(self._open_batch)
+        self.header.add_action(self.btn_batch)
+
         self.btn_concat = QPushButton("视频拼接")
-        self.btn_concat.setFixedHeight(32)
-        self.btn_concat.setMinimumWidth(90)
+        self.btn_concat.setObjectName("ghostBtn")
+        self.btn_concat.setFixedHeight(D.H_BUTTON)
+        self.btn_concat.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_concat.setToolTip("把多段视频按顺序合并成一个文件")
         self.btn_concat.clicked.connect(self._open_concat)
         if self._media_type != 'video':
             self.btn_concat.setVisible(False)
-        self.btn_convert = QPushButton("开始转换")
-        self.btn_convert.setObjectName("convertBtn")
-        self.btn_convert.setFixedHeight(40)
-        self.btn_convert.clicked.connect(self._on_convert)
-        self.btn_preview = QPushButton("预览命令")
-        self.btn_preview.setFixedHeight(32)
-        self.btn_preview.setMinimumWidth(90)
-        self.btn_preview.clicked.connect(self._on_preview)
-        btn_row.addStretch()
-        btn_row.addWidget(self.btn_batch)
-        btn_row.addWidget(self.btn_concat)
-        btn_row.addWidget(self.btn_convert)
-        btn_row.addWidget(self.btn_preview)
-        btn_row.addStretch()
+        body_layout.addWidget(self.header)
 
-        card3 = QFrame(objectName="card")
-        card3.setLayout(QVBoxLayout())
-        card3.layout().setContentsMargins(12, 12, 12, 12)
-        card3.layout().setSpacing(8)
-        card3.layout().addWidget(self.param_panel)
-        card3.layout().addLayout(dir_row)
-        card3.layout().addLayout(btn_row)
-        layout.addWidget(card3)
+        # ── 左右分栏 ──
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(8)
+
+        left = QWidget()
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        left_layout.setSpacing(D.CARD_SPACING)
+        src_card = Card("源文件", "支持拖放")
+        self.file_drop = FileDropWidget()
+        src_card.add(self.file_drop)
+        left_layout.addWidget(src_card)
+
+        fmt_card = Card("输出格式")
+        self.format_selector = FormatSelector(self._media_type)
+        fmt_card.add(self.format_selector)
+        left_layout.addWidget(fmt_card)
+
+        out_card = Card("输出位置")
+        dir_row = QHBoxLayout()
+        dir_row.setSpacing(D.SPACE_SM)
+        dir_label = QLabel("目录")
+        dir_label.setObjectName("fieldLabel")
+        dir_row.addWidget(dir_label)
+        self.combo_output = QComboBox()
+        self.combo_output.addItem("与源文件同目录")
+        self.combo_output.setEditable(True)
+        self.combo_output.setFixedHeight(D.H_INPUT)
+        self.combo_output.setToolTip("可直接输入路径，或点击右侧浏览")
+        self.combo_output.currentTextChanged.connect(lambda _: self._update_output_preview())
+        dir_row.addWidget(self.combo_output, 1)
+        self.btn_browse = QPushButton("浏览…")
+        self.btn_browse.setFixedHeight(D.H_BUTTON)
+        self.btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_browse.clicked.connect(self._browse_dir)
+        dir_row.addWidget(self.btn_browse)
+        out_card.add_layout(dir_row)
+
+        self.label_output_preview = QLabel("输出文件名将在选择文件与格式后显示")
+        self.label_output_preview.setObjectName("cardHint")
+        self.label_output_preview.setWordWrap(True)
+        out_card.add(self.label_output_preview)
+        left_layout.addWidget(out_card)
+        left_layout.addStretch()
+
+        # 左列内容不长，但日志抽屉展开后纵向空间会变紧 —— 用滚动区兜底，
+        # 避免卡片被压缩导致内部控件重叠。
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        left_scroll.setViewportMargins(0, 0, 4, 0)
+        left_scroll.setWidget(left)
+
+        right = QWidget()
+        right_layout = QVBoxLayout(right)
+        right_layout.setContentsMargins(0, 0, 0, 0)
+        right_layout.setSpacing(0)
+        param_card = Card("转换参数", "高级项默认收起" if self._media_type == 'video' else "")
+        self.param_panel = ParamPanel()
+        self.param_panel.set_media_type(self._media_type)
+        param_card.body.addWidget(self.param_panel, 1)
+        if self._media_type == 'video':
+            # 视频参数多、需要内部滚动：卡片撑满右列
+            right_layout.addWidget(param_card, 1)
+        else:
+            # 图片 / 音频参数很少：卡片贴合内容，避免大片空白
+            param_card.setSizePolicy(QSizePolicy.Policy.Preferred,
+                                     QSizePolicy.Policy.Maximum)
+            right_layout.addWidget(param_card, 0)
+            right_layout.addStretch(1)
+        self.param_card = param_card
+
+        self.splitter.addWidget(left_scroll)
+        self.splitter.addWidget(right)
+        self.splitter.setStretchFactor(0, 2)
+        self.splitter.setStretchFactor(1, 3)
+        self.splitter.setSizes([400, 620])
+        self._left_col = left_scroll
+        self._right_col = right
+        left_scroll.setMinimumWidth(280)
+        right.setMinimumWidth(460)
+        body_layout.addWidget(self.splitter, 1)
+
+        outer.addWidget(body, 1)
+
+        # ── 底部动作条（主操作 + 进度始终可见）──
+        self.action_bar = QWidget()
+        self.action_bar.setObjectName("actionBar")
+        self.action_bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bar = QHBoxLayout(self.action_bar)
+        bar.setContentsMargins(D.PAGE_MARGIN, D.SPACE_MD, D.PAGE_MARGIN, D.SPACE_MD)
+        bar.setSpacing(D.SPACE_LG)
 
         self.progress_panel = ProgressPanel()
-        card4 = QFrame(objectName="card")
-        card4.setLayout(QVBoxLayout())
-        card4.layout().setContentsMargins(12, 12, 12, 12)
-        card4.layout().addWidget(self.progress_panel)
-        layout.addWidget(card4)
+        bar.addWidget(self.progress_panel, 1)
 
+        self.btn_open_out = QPushButton("打开输出目录")
+        self.btn_open_out.setObjectName("ghostBtn")
+        self.btn_open_out.setFixedHeight(D.H_BUTTON)
+        self.btn_open_out.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_out.setVisible(False)
+        self.btn_open_out.clicked.connect(self._open_output_dir)
+        bar.addWidget(self.btn_open_out, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.btn_preview = QPushButton("预览命令")
+        self.btn_preview.setFixedHeight(D.H_BUTTON)
+        self.btn_preview.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_preview.setToolTip("查看将要执行的 FFmpeg 命令（Ctrl+P）")
+        self.btn_preview.clicked.connect(self._on_preview)
+        bar.addWidget(self.btn_preview, 0, Qt.AlignmentFlag.AlignTop)
+
+        self.btn_convert = QPushButton("开始转换")
+        self.btn_convert.setObjectName("primaryBtn")
+        self.btn_convert.setFixedHeight(D.H_BUTTON_PRIMARY)
+        self.btn_convert.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_convert.setToolTip("开始转换当前文件（Ctrl+Enter）")
+        self.btn_convert.clicked.connect(self._on_convert)
+        bar.addWidget(self.btn_convert, 0, Qt.AlignmentFlag.AlignTop)
+
+        outer.addWidget(self.action_bar)
+
+        self._install_shortcuts()
+
+    def _install_shortcuts(self):
+        def bind(seq: str, slot):
+            sc = QShortcut(QKeySequence(seq), self)
+            sc.setContext(Qt.ShortcutContext.WindowShortcut)
+            sc.activated.connect(slot)
+
+        bind("Ctrl+O", self.file_drop.select_file)
+        bind("Ctrl+Return", self._on_convert)
+        bind("Ctrl+Enter", self._on_convert)
+        bind("Ctrl+P", self._on_preview)
+        bind("Ctrl+B", self._open_batch)
+        bind("Ctrl+L", self.progress_panel.toggle_log)
+
+    # ══════════════════════════════════════════════════════
+    #  响应式 / 主题
+    # ══════════════════════════════════════════════════════
+    def set_stacked(self, stacked: bool):
+        """窄窗口下把左右分栏改为上下堆叠。"""
+        if stacked == self._stacked:
+            return
+        self._stacked = stacked
+        self.splitter.setOrientation(
+            Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
+        # 堆叠时不再需要列最小宽度（否则会把窗口撑宽）
+        self._left_col.setMinimumWidth(0)
+        self._right_col.setMinimumWidth(0 if stacked else 460)
+        if stacked:
+            self.splitter.setSizes([320, 460])
+        else:
+            self.splitter.setSizes([400, 620])
+
+    def refresh_theme(self):
+        """主题切换后刷新图标。"""
+        self.file_drop.refresh_icons()
+        self.param_panel.refresh_icons()
+        self.progress_panel.refresh_icons()
+
+    # ══════════════════════════════════════════════════════
+    #  信号
+    # ══════════════════════════════════════════════════════
     def _connect_signals(self):
         self.file_drop.file_selected.connect(self._on_file_selected)
         self.file_drop.info_requested.connect(self._on_info_requested)
@@ -136,6 +293,22 @@ class ConvertPage(QWidget):
         d = QFileDialog.getExistingDirectory(self, "选择输出目录")
         if d:
             self.combo_output.setCurrentText(d)
+
+    def _update_output_preview(self):
+        """输出路径预览：让用户在点「开始转换」前就知道文件会落到哪里。"""
+        if not self._current_file:
+            self.label_output_preview.setText("输出文件名将在选择文件与格式后显示")
+            return
+        sel = self.format_selector.selected_format
+        ext = sel[0] if sel else None
+        suffix = "compressed" if self.param_panel.is_compress_enabled() else "converted"
+        if not ext:
+            self.label_output_preview.setText("尚未选择输出格式")
+            return
+        stem = Path(self._current_file).stem
+        out_text = self.combo_output.currentText().strip()
+        where = out_text if out_text and out_text != "与源文件同目录" else "源文件所在目录"
+        self.label_output_preview.setText(f"将保存为：{where} / {stem}_{suffix}.{ext}")
 
     def _get_output_path(self, input_file: str, suffix: str, ext: str) -> str:
         from core.validators import validate_output_dir
@@ -163,6 +336,7 @@ class ConvertPage(QWidget):
             self._file_info = {}
             self.status_message.emit("已清除选择")
             self.file_drop.set_file_info({})
+            self._update_output_preview()
             return
         if self._info_worker and self._info_worker.isRunning():
             try:
@@ -178,6 +352,7 @@ class ConvertPage(QWidget):
         self._info_worker.finished.connect(self._info_worker.deleteLater)
         self._info_worker.start()
         self.status_message.emit("加载文件信息...")
+        self._update_output_preview()
 
     def _on_info_ready(self, filepath: str, info: dict):
         if filepath != self._current_file:
@@ -201,6 +376,7 @@ class ConvertPage(QWidget):
             self.status_message.emit(f"输出格式: {fmt.upper()} ({media_type})")
         else:
             self.status_message.emit("未选择输出格式")
+        self._update_output_preview()
 
     def _on_crop_detect(self, _media_type: str):
         if not self._current_file:
@@ -325,6 +501,7 @@ class ConvertPage(QWidget):
         self.progress_panel.clear()
         self.progress_panel.set_converting(True)
         self.btn_convert.setEnabled(False)
+        self.btn_open_out.setVisible(False)
 
         self._worker = ConvertWorker(self._converter, input_file, output_file, opts)
         self._worker.log.connect(self.progress_panel.append_log)
@@ -374,13 +551,29 @@ class ConvertPage(QWidget):
         self.btn_convert.setEnabled(True)
         if success:
             self.progress_panel.set_progress(100)
+            self.progress_panel.set_status("完成", "success")
             self.progress_panel.append_log('info', f'完成! 输出: {output_path}')
             self.status_message.emit("转换完成")
             self.conversion_done.emit()
-            QMessageBox.information(self.window(), "转换完成", f"转换完成: {Path(output_path).name}")
+            self._last_output = output_path or ''
+            self.btn_open_out.setVisible(bool(self._last_output))
         else:
+            self.progress_panel.set_status("失败", "error")
             self.progress_panel.append_log('error', '转换失败')
             self.status_message.emit("转换失败")
+
+    def _open_output_dir(self):
+        if not self._last_output:
+            return
+        folder = str(Path(self._last_output).parent)
+        if not os.path.isdir(folder):
+            QMessageBox.warning(self, "提示", f"目录不存在:\n{folder}")
+            return
+        if os.name == 'nt':
+            os.startfile(folder)
+        else:
+            import subprocess
+            subprocess.run(['xdg-open', folder])
 
     def _on_cancel(self):
         if self._worker and self._worker.isRunning():
@@ -397,8 +590,8 @@ class ConvertPage(QWidget):
             self._worker = None
             self.progress_panel.append_log('warning', '已取消')
             self.progress_panel.set_converting(False)
+            self.progress_panel.set_status("已取消", "warning")
             self.btn_convert.setEnabled(True)
-
 
     def _open_batch(self):
         if self.is_converting():
@@ -436,6 +629,7 @@ class ConvertPage(QWidget):
         self.file_drop.clear()
         self.format_selector.clear_selection()
         self.progress_panel.clear()
+        self._update_output_preview()
 
     def is_converting(self) -> bool:
         if self._worker and self._worker.isRunning():

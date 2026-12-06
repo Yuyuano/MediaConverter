@@ -1,16 +1,27 @@
+"""主窗口：导航 + 页面栈 + 状态栏。
+
+v2 变化
+-------
+* 主题切换移到侧边栏底部，状态栏只留「状态文本 + 硬件徽标 + 版本」，不再挤三样东西。
+* 状态栏文字改用 QSS 动态属性（level）着色，不再写内联 stylesheet。
+* 新增窗口宽度断点：窄窗口自动折叠导航为图标 rail，并把转换页左右分栏改为上下堆叠。
+* 新增页面切换快捷键 Ctrl+1~4。
+"""
 import os
 import logging
 from pathlib import Path
+
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QStackedWidget, QMessageBox, QLabel, QPushButton,
+    QStackedWidget, QMessageBox, QLabel,
 )
 from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QIcon
+from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 
 from core.converter import MediaConverter
 from core.constants import APP_VERSION, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core import ffmpeg_setup
+from gui import design as D
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
 from gui.pages.convert_page import ConvertPage
@@ -55,9 +66,9 @@ class MainWindow(QMainWindow):
     def __init__(self, theme_mgr=None):
         super().__init__()
         self._theme_mgr = theme_mgr
-        self.setWindowTitle(f"MediaConverter v{APP_VERSION} - 媒体格式转换工具")
-        self.setMinimumSize(800, 600)
-        self.resize(1000, 800)
+        self.setWindowTitle(f"MediaConverter v{APP_VERSION} — 媒体格式转换工具")
+        self.setMinimumSize(D.MIN_WIDTH, D.MIN_HEIGHT)
+        self.resize(D.DEFAULT_WIDTH, D.DEFAULT_HEIGHT)
 
         icon_path = Path(__file__).parent.parent / "ico" / "Miku.ico"
         if icon_path.exists():
@@ -69,10 +80,15 @@ class MainWindow(QMainWindow):
         self._gpu_status = None
         self._gpu_warning_logged = False   # 「硬件存在但不可用」警告只写一次
         self._gpu_advice_shown = False     # 建议逐行写入日志面板只写一次
+        self._user_collapsed = False       # 用户手动折叠过导航就不自动展开
         self._init_ui()
         self._connect_signals()
+        self._install_shortcuts()
         self._start_gpu_detect()
 
+    # ══════════════════════════════════════════════════════
+    #  UI
+    # ══════════════════════════════════════════════════════
     def _init_ui(self):
         central = QWidget()
         central.setObjectName("centralWidget")
@@ -99,72 +115,84 @@ class MainWindow(QMainWindow):
         main_layout.addWidget(self.sidebar, 0)
         main_layout.addWidget(self.stack, 1)
 
+        # ── 状态栏：状态文本 | 硬件徽标 | 版本 ──
         self._status_label = QLabel("就绪")
-        if self._theme_mgr:
-            t = self._theme_mgr.tokens
-            self._status_label.setStyleSheet(f"color: {t.get('on_surface_variant')}; font-size: 12px;")
-        else:
-            self._status_label.setStyleSheet("color: #a6adc8; font-size: 12px;")
+        self._status_label.setObjectName("statusText")
         self.statusBar().addWidget(self._status_label, 1)
 
-        self._theme_btn = QPushButton("☾" if self._theme_mgr and self._theme_mgr.current == 'dark' else "☀")
-        self._theme_btn.setObjectName("themeBtn")
-        self._theme_btn.setFixedSize(28, 28)
-        self._theme_btn.setFlat(True)
-        self._theme_btn.setToolTip("切换主题")
-        self._theme_btn.clicked.connect(self._toggle_theme)
-        self.statusBar().addPermanentWidget(self._theme_btn)
+        self._gpu_badge = QLabel("硬件检测中…")
+        self._gpu_badge.setObjectName("badge")
+        self._gpu_badge.setToolTip("显卡硬件编码状态")
+        self.statusBar().addPermanentWidget(self._gpu_badge)
 
         self._ver_label = QLabel(f"v{APP_VERSION}")
-        if self._theme_mgr:
-            t = self._theme_mgr.tokens
-            self._ver_label.setStyleSheet(f"color: {t.get('on_surface_dim')}; font-size: 11px; padding: 0 8px;")
-        else:
-            self._ver_label.setStyleSheet("color: #585b70; font-size: 11px; padding: 0 8px;")
+        self._ver_label.setObjectName("sidebarVersion")
         self.statusBar().addPermanentWidget(self._ver_label)
 
     def _connect_signals(self):
         self.sidebar.page_changed.connect(self._on_page_changed)
+        self.sidebar.theme_toggle_requested.connect(self._toggle_theme)
+        self.sidebar.collapse_toggled.connect(self._on_collapse_toggled)
         for mt, page in self.pages.items():
             page.status_message.connect(self._set_status)
             page.conversion_done.connect(self.history_table.refresh)
         self.history_table.replay_requested.connect(self._on_replay)
 
+    def _install_shortcuts(self):
+        for i in range(4):
+            sc = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self)
+            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+            sc.activated.connect(lambda idx=i: self.sidebar.set_active(idx))
+
+    # ── 状态栏 ──
     def _set_status(self, msg: str):
-        if self._theme_mgr:
-            t = self._theme_mgr.tokens
-            colors = {
-                '完成': t.get('success', '#a6e3a1'),
-                '失败': t.get('error', '#f38ba8'),
-                '错误': t.get('error', '#f38ba8'),
-                '取消': t.get('warning', '#f9e2af'),
-                '未启用': t.get('warning', '#f9e2af'),
-            }
-            default = t.get('on_surface_variant', '#a6adc8')
-        else:
-            colors = {}
-            default = '#a6adc8'
-        color = default
-        for key, c in colors.items():
+        level = ''
+        for key, lvl in (('完成', 'success'), ('失败', 'error'), ('错误', 'error'),
+                         ('取消', 'warning'), ('未启用', 'warning'), ('未找到', 'warning')):
             if key in msg:
-                color = c
+                level = lvl
                 break
-        self._status_label.setStyleSheet(f"color: {color}; font-size: 12px;")
+        self._status_label.setProperty("level", level)
+        self._status_label.style().unpolish(self._status_label)
+        self._status_label.style().polish(self._status_label)
         self._status_label.setText(msg)
 
-    def _toggle_theme(self):
-        if self._theme_mgr:
-            self._theme_mgr.toggle()
-            self._theme_btn.setText("☾" if self._theme_mgr.current == 'dark' else "☀")
-            # Refresh status bar inline styles with new tokens
-            t = self._theme_mgr.tokens
-            self._status_label.setStyleSheet(
-                f"color: {t.get('on_surface_variant', '#a6adc8')}; font-size: 12px;"
-            )
-            self._ver_label.setStyleSheet(
-                f"color: {t.get('on_surface_dim', '#585b70')}; font-size: 11px; padding: 0 8px;"
-            )
+    def _set_gpu_badge(self, text: str, level: str = ''):
+        obj = {'success': 'badgeSuccess', 'warning': 'badgeWarning',
+               'error': 'badgeError'}.get(level, 'badge')
+        self._gpu_badge.setObjectName(obj)
+        self._gpu_badge.setText(text)
+        self._gpu_badge.style().unpolish(self._gpu_badge)
+        self._gpu_badge.style().polish(self._gpu_badge)
 
+    def _toggle_theme(self):
+        if not self._theme_mgr:
+            return
+        self._theme_mgr.toggle()
+        self.sidebar.refresh_icons()
+        for page in self.pages.values():
+            page.refresh_theme()
+        self.history_table.refresh_theme()
+
+    # ── 响应式 ──
+    def _on_collapse_toggled(self, collapsed: bool):
+        self._user_collapsed = collapsed
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._apply_responsive()
+
+    def _apply_responsive(self):
+        w = self.width()
+        if not self._user_collapsed:
+            self.sidebar.set_collapsed(w < D.BP_RAIL)
+        stacked = w < D.BP_STACK
+        for page in self.pages.values():
+            page.set_stacked(stacked)
+
+    # ══════════════════════════════════════════════════════
+    #  硬件检测 / FFmpeg 安装
+    # ══════════════════════════════════════════════════════
     def _start_gpu_detect(self):
         self._detect_worker = DetectWorker(self._converters['video'])
         self._detect_worker.detected.connect(self._on_gpu_detected)
@@ -178,7 +206,8 @@ class MainWindow(QMainWindow):
         if gpu_type:
             self._set_status(f"GPU: {gpu_name}")
         else:
-            self._set_status("就绪 (CPU 模式)")
+            self._set_status("就绪（CPU 模式）")
+            self._set_gpu_badge("CPU 模式", '')
         # 初始化同时会定位 FFmpeg：没有可用版本时按需询问一次 winget 安装
         self._maybe_prompt_install_ffmpeg()
 
@@ -204,23 +233,24 @@ class MainWindow(QMainWindow):
         for page in self.pages.values():
             page.set_gpu_status(status)
 
-        # 状态栏 label tooltip：一行结论 + 多行建议
-        if hardware_type:
-            tip_parts = [part for part in (message, advice) if part]
-            self._status_label.setToolTip('\n'.join(tip_parts))
-        else:
-            self._status_label.setToolTip('')
-
-        # 状态栏正文：无硬件时保留 _on_gpu_detected 的「就绪 (CPU 模式)」
+        # 状态栏徽标：一行结论 + 多行建议
         vendor = _GPU_VENDOR_LABELS.get(hardware_type, hardware_type.upper())
         if usable:
             conv = self._converters.get('video')
             fallback = _as_text(getattr(conv, 'gpu_name', '')) if conv is not None else ''
-            self._set_status(f"GPU: {hardware_name or fallback or vendor}")
+            display = hardware_name or fallback or vendor
+            self._set_gpu_badge(f"GPU · {display}", 'success')
+            self._gpu_badge.setToolTip('\n'.join(p for p in (message, advice) if p))
+            self._set_status(f"GPU 加速可用：{display}")
         elif hardware_type:
             display = hardware_name or vendor
             short = _GPU_REASON_SHORT.get(reason, '不可用')
+            self._set_gpu_badge(f"GPU 未启用 · {short}", 'warning')
+            self._gpu_badge.setToolTip('\n'.join(p for p in (message, advice) if p))
             self._set_status(f"GPU: {display}（未启用：{short}）")
+        else:
+            self._set_gpu_badge("CPU 模式", '')
+            self._gpu_badge.setToolTip('')
 
         # 硬件存在但不可用：把原因与逐行建议写进视频页日志，避免用户误以为没识别到显卡
         if hardware_type and not usable:
@@ -301,11 +331,14 @@ class MainWindow(QMainWindow):
             self._set_status("FFmpeg 安装后仍无法初始化")
             QMessageBox.warning(self, "提示", "FFmpeg 已安装但初始化失败，请重启程序。")
 
+    # ══════════════════════════════════════════════════════
+    #  导航
+    # ══════════════════════════════════════════════════════
     def _on_page_changed(self, idx: int):
         self.stack.setCurrentIndex(idx)
         if idx < 3:
             names = ['视频转换', '图片转换', '音频转换']
-            self._set_status(f"当前: {names[idx]}")
+            self._set_status(f"当前：{names[idx]}")
         else:
             self.history_table.refresh()
             self._set_status("历史记录")

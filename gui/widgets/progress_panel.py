@@ -1,8 +1,20 @@
-from PyQt6.QtWidgets import QWidget, QVBoxLayout, QHBoxLayout, QProgressBar, QTextEdit, QPushButton, QLabel
-from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve
+"""转换进度与日志面板。
+
+结构：状态徽标 + 进度条 + 剩余时间 + 「日志」折叠开关 + 取消按钮。
+日志默认折叠（保持页面整洁），出现 warning / error 时自动展开，
+避免用户「转换失败却看不到原因」。
+"""
 import html
 
-from gui.theme import format_log_html
+from PyQt6.QtWidgets import (
+    QWidget, QVBoxLayout, QHBoxLayout, QProgressBar, QTextEdit,
+    QPushButton, QLabel,
+)
+from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve
+from PyQt6.QtGui import QIcon
+
+from gui import design as D
+from gui.theme import format_log_html, get_theme
 
 
 class ProgressPanel(QWidget):
@@ -10,45 +22,112 @@ class ProgressPanel(QWidget):
 
     def __init__(self):
         super().__init__()
+        self._log_visible = False
         self._init_ui()
 
+    # ── 构建 ────────────────────────────────────────────
     def _init_ui(self):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(8)
+        layout.setSpacing(D.SPACE_SM)
 
-        progress_row = QHBoxLayout()
+        row = QHBoxLayout()
+        row.setSpacing(D.SPACE_SM)
+
+        self.status_label = QLabel("就绪")
+        self.status_label.setObjectName("badge")
+        self.status_label.setFixedHeight(22)
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.status_label.setMinimumWidth(64)
+        row.addWidget(self.status_label)
+
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
-        self.progress_bar.setTextVisible(True)
+        self.progress_bar.setTextVisible(False)          # WinUI 细条不显示文字
+        self.progress_bar.setFixedHeight(D.PROGRESS_HEIGHT)
+        row.addWidget(self.progress_bar, 1)
+
+        self.label_pct = QLabel("0%")
+        self.label_pct.setObjectName("etaLabel")
+        self.label_pct.setMinimumWidth(44)
+        self.label_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        row.addWidget(self.label_pct)
+
         self.label_eta = QLabel("")
         self.label_eta.setObjectName("etaLabel")
-        self.label_eta.setMinimumWidth(120)
+        self.label_eta.setMinimumWidth(96)
         self.label_eta.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self.btn_cancel = QPushButton("✕ 取消")
+        row.addWidget(self.label_eta)
+
+        self.btn_log = QPushButton("日志")
+        self.btn_log.setObjectName("ghostBtn")
+        self.btn_log.setFixedHeight(D.H_BUTTON)
+        self.btn_log.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_log.setToolTip("展开 / 折叠转换日志")
+        self.btn_log.clicked.connect(lambda: self.set_log_visible(not self._log_visible))
+        row.addWidget(self.btn_log)
+
+        self.btn_cancel = QPushButton("取消")
+        self.btn_cancel.setObjectName("dangerBtn")
         self.btn_cancel.setEnabled(False)
-        self.btn_cancel.setFixedSize(70, 28)
+        self.btn_cancel.setFixedHeight(D.H_BUTTON)
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
-        progress_row.addWidget(self.progress_bar, 1)
-        progress_row.addWidget(self.label_eta)
-        progress_row.addSpacing(4)
-        progress_row.addWidget(self.btn_cancel)
-        layout.addLayout(progress_row)
+        row.addWidget(self.btn_cancel)
+
+        layout.addLayout(row)
 
         self.log_view = QTextEdit()
         self.log_view.setReadOnly(True)
-        self.log_view.setMaximumHeight(200)
-        self.log_view.setPlaceholderText("选择文件并开始转换，日志将显示在这里...")
+        self.log_view.setFixedHeight(D.LOG_HEIGHT)
+        self.log_view.setPlaceholderText("选择文件并开始转换，日志将显示在这里…")
+        self.log_view.setVisible(False)
         layout.addWidget(self.log_view)
 
         self._anim = None
+        self._apply_icons()
 
+    # ── 图标 / 状态 ─────────────────────────────────────
+    def _apply_icons(self):
+        tm = get_theme()
+        if tm is None:
+            return
+        name = 'chevron-down' if self._log_visible else 'chevron-right'
+        path = tm.icon_path(name, 'muted')
+        if path:
+            self.btn_log.setIcon(QIcon(path))
+
+    def refresh_icons(self):
+        """主题切换后调用。"""
+        self._apply_icons()
+
+    def set_status(self, text: str, level: str = ""):
+        """更新状态徽标。level: '' | success | warning | error。"""
+        self.status_label.setText(text)
+        self.status_label.setProperty("level", level)
+        obj = {'success': 'badgeSuccess', 'warning': 'badgeWarning',
+               'error': 'badgeError'}.get(level, 'badge')
+        self.status_label.setObjectName(obj)
+        self.status_label.style().unpolish(self.status_label)
+        self.status_label.style().polish(self.status_label)
+
+    def set_log_visible(self, visible: bool):
+        self._log_visible = visible
+        self.log_view.setVisible(visible)
+        self._apply_icons()
+
+    def toggle_log(self):
+        self.set_log_visible(not self._log_visible)
+
+    # ── 进度 ────────────────────────────────────────────
     def set_converting(self, converting: bool):
         self.btn_cancel.setEnabled(converting)
         if converting:
             self.progress_bar.setValue(0)
             self.progress_bar.setRange(0, 0)
+            self.label_pct.setText("…")
+            self.set_status("转换中", "")
         else:
             self.progress_bar.setRange(0, 100)
 
@@ -59,6 +138,7 @@ class ProgressPanel(QWidget):
         self._animate_progress(pct)
 
     def _animate_progress(self, target: int):
+        self.label_pct.setText(f"{max(0, min(100, int(target)))}%")
         if self._anim:
             try:
                 if self._anim.state() == QPropertyAnimation.State.Running:
@@ -88,19 +168,29 @@ class ProgressPanel(QWidget):
         if self._anim is anim:
             self._anim = None
 
-    def _append_html(self, html: str):
+    # ── 日志 ────────────────────────────────────────────
+    def _append_html(self, html_text: str):
         cursor = self.log_view.textCursor()
         cursor.movePosition(cursor.MoveOperation.End)
-        cursor.insertHtml(html)
+        cursor.insertHtml(html_text)
         cursor.insertBlock()
         sb = self.log_view.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def _muted_color(self) -> str:
+        tm = get_theme()
+        if tm is not None:
+            return tm.tokens.get('text_tertiary', '#a6adc8')
+        return '#a6adc8'
+
     def append_log(self, level: str, message: str):
+        if level in ('warning', 'error') and not self._log_visible:
+            self.set_log_visible(True)   # 出问题时自动展开，别让用户找不到原因
         self._append_html(format_log_html(level, message))
 
     def append_progress(self, message: str):
         escaped = html.escape(message)
+        color = self._muted_color()
         doc = self.log_view.document()
         block = doc.lastBlock()
         text = block.text()
@@ -109,9 +199,9 @@ class ProgressPanel(QWidget):
             cursor.movePosition(cursor.MoveOperation.End)
             cursor.select(cursor.SelectionType.BlockUnderCursor)
             cursor.removeSelectedText()
-            cursor.insertHtml(f'  <span style="color:#a6adc8">{escaped}</span>')
+            cursor.insertHtml(f'  <span style="color:{color}">{escaped}</span>')
         else:
-            self._append_html(f'  <span style="color:#a6adc8">{escaped}</span>')
+            self._append_html(f'  <span style="color:{color}">{escaped}</span>')
 
     def set_eta(self, eta_text: str):
         self.label_eta.setText(eta_text)
@@ -131,3 +221,5 @@ class ProgressPanel(QWidget):
         self.progress_bar.setValue(0)
         self.log_view.clear()
         self.label_eta.setText('')
+        self.label_pct.setText('0%')
+        self.set_status("就绪", "")

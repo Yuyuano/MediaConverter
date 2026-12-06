@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QPixmap
 from pathlib import Path
 
+from gui import design as D
 from gui.workers.thumbnail_worker import ThumbnailWorker
 from gui.workers.info_worker import InfoWorker
 
@@ -26,11 +27,12 @@ class InfoDialog(QDialog):
 
     def _init_ui(self):
         self.setWindowTitle("媒体信息")
-        self.setMinimumSize(520, 340)
-        self.resize(560, 380)
+        self.setMinimumSize(560, 380)
+        self.resize(620, 420)
 
         layout = QVBoxLayout(self)
-        layout.setSpacing(16)
+        layout.setContentsMargins(D.PAGE_MARGIN, D.PAGE_MARGIN, D.PAGE_MARGIN, D.PAGE_MARGIN)
+        layout.setSpacing(D.SPACE_LG)
 
         top = QHBoxLayout()
         top.setSpacing(16)
@@ -57,15 +59,20 @@ class InfoDialog(QDialog):
         layout.addLayout(top)
 
         btn_row = QHBoxLayout()
+        btn_row.setSpacing(D.SPACE_SM)
         btn_row.addStretch()
         self.btn_txt = QPushButton("导出 TXT")
-        self.btn_txt.setFixedHeight(30)
+        self.btn_txt.setFixedHeight(D.H_BUTTON)
+        self.btn_txt.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_txt.clicked.connect(lambda: self._export('txt'))
         self.btn_json = QPushButton("导出 JSON")
-        self.btn_json.setFixedHeight(30)
+        self.btn_json.setFixedHeight(D.H_BUTTON)
+        self.btn_json.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_json.clicked.connect(lambda: self._export('json'))
         btn_close = QPushButton("关闭")
-        btn_close.setFixedHeight(30)
+        btn_close.setObjectName("ghostBtn")
+        btn_close.setFixedHeight(D.H_BUTTON)
+        btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_close.clicked.connect(self.accept)
         btn_row.addWidget(self.btn_txt)
         btn_row.addWidget(self.btn_json)

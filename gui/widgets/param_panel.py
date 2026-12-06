@@ -1,13 +1,28 @@
+"""参数面板：按媒体类型切换的三套参数表单。
+
+视觉组织
+--------
+* 视频参数拆成三个可折叠分区：基础参数 / 编码设置 / 音频·画面·压缩，
+  常用项默认展开，高级项默认收起，减少首屏认知负担。
+* 每个分区内部用「两列栅格」排布，每组一个 QGroupBox，标题统一用中性色。
+* 所有间距 / 高度取自 `gui.design`，不再散落魔法数字。
+
+注意：`apply_options` / `get_options` 依赖的控件属性名属于对外契约
+（历史回放与 tests/test_param_panel.py 直接访问），重构只调整布局，不得改名。
+"""
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSlider,
     QSpinBox, QLineEdit, QPushButton, QFileDialog, QGroupBox, QCheckBox,
-    QGridLayout, QSizePolicy, QScrollArea, QFrame
+    QGridLayout, QSizePolicy, QScrollArea,
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve, QRect
+from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve
+from PyQt6.QtGui import QIcon
 from pathlib import Path
 
 from core.options import ConvertOptions
 from core.validators import parse_size
+from gui import design as D
+from gui.theme import get_theme
 
 
 # GPUStatus.reason → GPU 控件 tooltip 用的中文说明
@@ -35,18 +50,47 @@ def _first_line(text: str) -> str:
     return ''
 
 
-def _make_btn_grid(buttons: list[tuple[str, QPushButton]], columns: int = 5) -> QGridLayout:
+def _make_btn_grid(buttons: list, columns: int = 3) -> QGridLayout:
     grid = QGridLayout()
-    grid.setSpacing(6)
-    for i, (label, btn) in enumerate(buttons):
+    grid.setSpacing(D.SPACE_SM)
+    for i, (_label, btn) in enumerate(buttons):
         row, col = divmod(i, columns)
         grid.addWidget(btn, row, col)
     return grid
 
 
+def _preset_btn(text: str, tooltip: str = "") -> QPushButton:
+    btn = QPushButton(text)
+    btn.setCheckable(True)
+    btn.setFixedHeight(D.H_CHIP)
+    btn.setMinimumWidth(48)
+    btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+    btn.setObjectName("presetBtn")
+    btn.setCursor(Qt.CursorShape.PointingHandCursor)
+    if tooltip:
+        btn.setToolTip(tooltip)
+    return btn
+
+
+def _hint(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setObjectName("dialogHint")
+    lbl.setWordWrap(True)
+    return lbl
+
+
+def _field_label(text: str) -> QLabel:
+    lbl = QLabel(text)
+    lbl.setObjectName("fieldLabel")
+    return lbl
+
+
 class CollapsibleSection(QWidget):
+    """可折叠分区：标题按钮 + 内容区（带高度动画）。"""
+
     def __init__(self, title: str, expanded: bool = True):
         super().__init__()
+        self._title = title
         self._expanded = expanded
         self._animating = False
         self._current_anim = None
@@ -57,32 +101,44 @@ class CollapsibleSection(QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
-        arrow = "▾" if self._expanded else "▸"
-        self.toggle_btn = QPushButton(f"{arrow} {title}")
+        self.toggle_btn = QPushButton(title)
         self.toggle_btn.setObjectName("sectionToggle")
-        self.toggle_btn.setFixedHeight(34)
+        self.toggle_btn.setFixedHeight(36)
         self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle_btn.clicked.connect(self._toggle)
         layout.addWidget(self.toggle_btn)
 
         self.content = QWidget()
         self._content_layout = QVBoxLayout(self.content)
-        self._content_layout.setContentsMargins(0, 8, 0, 0)
-        self._content_layout.setSpacing(8)
+        self._content_layout.setContentsMargins(0, D.SPACE_SM, 0, D.SPACE_SM)
+        self._content_layout.setSpacing(D.SECTION_SPACING)
 
         self._target_height = 0
         if self._expanded:
             self.content.show()
-            self._target_height = 0
         else:
             self.content.hide()
-            self._target_height = 0
 
         layout.addWidget(self.content)
+        self._update_arrow()
 
     @property
     def content_layout(self) -> QVBoxLayout:
         return self._content_layout
+
+    def _icon(self) -> QIcon:
+        tm = get_theme()
+        if tm is None:
+            return QIcon()
+        name = 'chevron-down' if self._expanded else 'chevron-right'
+        path = tm.icon_path(name, 'muted')
+        return QIcon(path) if path else QIcon()
+
+    def _update_arrow(self):
+        self.toggle_btn.setIcon(self._icon())
+
+    def refresh_icons(self):
+        self._update_arrow()
 
     def _toggle(self):
         if self._animating:
@@ -96,7 +152,7 @@ class CollapsibleSection(QWidget):
                 pass
             self._current_anim = None
         anim = QPropertyAnimation(self.content, b"maximumHeight")
-        anim.setDuration(180)
+        anim.setDuration(160)
         anim.setEasingCurve(QEasingCurve.Type.OutCubic)
 
         if self._expanded:
@@ -141,12 +197,6 @@ class CollapsibleSection(QWidget):
                 pass
             self._current_anim = None
 
-    def _update_arrow(self):
-        arrow = "▾" if self._expanded else "▸"
-        text = self.toggle_btn.text()
-        idx = text.index(" ") if " " in text else 1
-        self.toggle_btn.setText(f"{arrow}{text[idx:]}")
-
     def set_expanded(self, expanded: bool):
         if expanded != self._expanded and not self._animating:
             self._toggle()
@@ -177,17 +227,19 @@ class ParamPanel(QWidget):
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroll.setViewportMargins(0, 0, 4, 0)
+        self._scroll = scroll
 
         content = QWidget()
         layout = QVBoxLayout(content)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(6)
+        layout.setSpacing(D.SPACE_SM)
 
         # ═══════════ 视频参数 ═══════════
         self._video_panel = QWidget()
         video_layout = QVBoxLayout(self._video_panel)
         video_layout.setContentsMargins(0, 0, 0, 0)
-        video_layout.setSpacing(6)
+        video_layout.setSpacing(D.SPACE_SM)
 
         # ── Section 1: 基础参数 ──
         self._sec_basic = CollapsibleSection("基础参数", expanded=True)
@@ -195,31 +247,28 @@ class ParamPanel(QWidget):
 
         res_group = QGroupBox("分辨率")
         res_vl = QVBoxLayout(res_group)
-        res_btns = []
+        res_vl.setSpacing(D.SPACE_SM)
         res_labels = [
             ("原图", "原图"), ("4K", "4K"), ("1080p", "1080p"),
             ("720p", "720p"), ("480p", "480p")
         ]
+        res_btns = []
         for key, display in res_labels:
-            btn = QPushButton(display)
-            btn.setCheckable(True)
-            btn.setMinimumHeight(30)
-            btn.setMinimumWidth(60)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setObjectName("presetBtn")
-            btn.setToolTip({"原图": "保持原始分辨率", "4K": "3840×2160",
-                           "1080p": "1920×1080", "720p": "1280×720",
-                           "480p": "854×480"}.get(key, ""))
+            btn = _preset_btn(display, {
+                "原图": "保持原始分辨率", "4K": "3840×2160",
+                "1080p": "1920×1080", "720p": "1280×720",
+                "480p": "854×480"}.get(key, ""))
             res_btns.append(btn)
         self._res_btns = dict(zip([k for k, _ in res_labels], res_btns))
         for btn in self._res_btns.values():
             btn.clicked.connect(lambda checked, b=btn: self._on_res_btn(b))
         res_grid = _make_btn_grid(list(zip(self._res_btns.keys(), res_btns)), columns=3)
         res_custom = QHBoxLayout()
-        res_custom.addWidget(QLabel("自定义:"))
+        res_custom.setSpacing(D.SPACE_SM)
+        res_custom.addWidget(_field_label("自定义"))
         self.input_resolution = QLineEdit()
         self.input_resolution.setPlaceholderText("如 1600x900")
-        self.input_resolution.setMinimumHeight(30)
+        self.input_resolution.setFixedHeight(D.H_INPUT)
         self.input_resolution.textChanged.connect(lambda _: self._clear_res_btns())
         res_custom.addWidget(self.input_resolution, 1)
         res_vl.addLayout(res_grid)
@@ -227,96 +276,88 @@ class ParamPanel(QWidget):
 
         fps_group = QGroupBox("帧率")
         fps_vl = QVBoxLayout(fps_group)
-        fps_btns = []
+        fps_vl.setSpacing(D.SPACE_SM)
         fps_labels = [
             ("原帧", "原帧"), ("24", "24"), ("30", "30"), ("60", "60"), ("120", "120")
         ]
+        fps_btns = []
         for key, display in fps_labels:
-            btn = QPushButton(display)
-            btn.setCheckable(True)
-            btn.setMinimumHeight(30)
-            btn.setMinimumWidth(50)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setObjectName("presetBtn")
-            fps_btns.append(btn)
+            fps_btns.append(_preset_btn(display))
         self._fps_btns = dict(zip([k for k, _ in fps_labels], fps_btns))
         for btn in self._fps_btns.values():
             btn.clicked.connect(lambda checked, b=btn: self._on_fps_btn(b))
         fps_grid = _make_btn_grid(list(zip(self._fps_btns.keys(), fps_btns)), columns=3)
         fps_custom = QHBoxLayout()
-        fps_custom.addWidget(QLabel("自定义:"))
+        fps_custom.setSpacing(D.SPACE_SM)
+        fps_custom.addWidget(_field_label("自定义"))
         self.input_fps = QLineEdit()
         self.input_fps.setPlaceholderText("如 48")
-        self.input_fps.setMinimumHeight(30)
+        self.input_fps.setFixedHeight(D.H_INPUT)
         self.input_fps.textChanged.connect(lambda _: self._clear_fps_btns())
         fps_custom.addWidget(self.input_fps, 1)
         fps_vl.addLayout(fps_grid)
         fps_vl.addLayout(fps_custom)
 
         row1 = QHBoxLayout()
+        row1.setSpacing(D.SPACE_MD)
         row1.addWidget(res_group, 3)
         row1.addWidget(fps_group, 2)
         bl.addLayout(row1)
 
-        self._quality_group = QGroupBox("质量 (CRF: 0=无损 23=默认 51=最差)")
+        self._quality_group = QGroupBox("质量（CRF：0 无损 · 23 默认 · 51 最差）")
         quality_vl = QVBoxLayout(self._quality_group)
+        quality_vl.setSpacing(D.SPACE_SM)
         self._quality_presets = {"无损": 0, "高质量": 15, "默认": 23, "低质量": 35, "极小": 51}
         self._quality_btns = {}
         q_btn_list = []
         for label, crf in self._quality_presets.items():
-            btn = QPushButton(f"{label} ({crf})")
-            btn.setCheckable(True)
-            btn.setMinimumHeight(30)
-            btn.setMinimumWidth(70)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setObjectName("presetBtn")
+            btn = _preset_btn(f"{label} ({crf})")
             btn.clicked.connect(lambda checked, b=btn, c=crf: self._on_quality_btn(b, c))
             self._quality_btns[label] = btn
             q_btn_list.append((label, btn))
         quality_grid = _make_btn_grid(q_btn_list, columns=3)
         quality_slider_row = QHBoxLayout()
-        quality_slider_row.addWidget(QLabel("精确:"))
+        quality_slider_row.setSpacing(D.SPACE_SM)
+        quality_slider_row.addWidget(_field_label("精确"))
         self.slider_quality = QSlider(Qt.Orientation.Horizontal)
         self.slider_quality.setRange(0, 51)
         self.slider_quality.setValue(23)
         self.spin_quality = QSpinBox()
         self.spin_quality.setRange(0, 51)
         self.spin_quality.setValue(23)
-        self.spin_quality.setMinimumWidth(55)
+        self.spin_quality.setFixedHeight(D.H_INPUT)
+        self.spin_quality.setMinimumWidth(64)
         self.slider_quality.valueChanged.connect(self._on_quality_slider)
         self.spin_quality.valueChanged.connect(self._on_quality_spin)
         quality_slider_row.addWidget(self.slider_quality, 1)
         quality_slider_row.addWidget(self.spin_quality)
         quality_vl.addLayout(quality_grid)
         quality_vl.addLayout(quality_slider_row)
-        bl.addWidget(self._quality_group)
 
-        bitrate_group = QGroupBox("码率 (留空=自动)")
+        bitrate_group = QGroupBox("码率（留空 = 自动）")
         bitrate_vl = QVBoxLayout(bitrate_group)
+        bitrate_vl.setSpacing(D.SPACE_SM)
         self._bitrate_btns = {}
         br_btn_list = []
         for label in ["1M", "2M", "5M", "10M", "20M"]:
-            btn = QPushButton(label)
-            btn.setCheckable(True)
-            btn.setMinimumHeight(30)
-            btn.setMinimumWidth(50)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setObjectName("presetBtn")
+            btn = _preset_btn(label)
             btn.clicked.connect(lambda checked, b=btn: self._on_bitrate_btn(b))
             self._bitrate_btns[label] = btn
             br_btn_list.append((label, btn))
         bitrate_grid = _make_btn_grid(br_btn_list, columns=3)
         br_custom = QHBoxLayout()
-        br_custom.addWidget(QLabel("自定义:"))
+        br_custom.setSpacing(D.SPACE_SM)
+        br_custom.addWidget(_field_label("自定义"))
         self.input_bitrate = QLineEdit()
-        self.input_bitrate.setPlaceholderText("如 5000k, 2M")
-        self.input_bitrate.setMinimumHeight(30)
+        self.input_bitrate.setPlaceholderText("如 5000k、2M")
+        self.input_bitrate.setFixedHeight(D.H_INPUT)
         self.input_bitrate.textChanged.connect(lambda _: self._clear_bitrate_btns())
         br_custom.addWidget(self.input_bitrate, 1)
         bitrate_vl.addLayout(bitrate_grid)
         bitrate_vl.addLayout(br_custom)
 
         row2 = QHBoxLayout()
+        row2.setSpacing(D.SPACE_MD)
         row2.addWidget(self._quality_group, 3)
         row2.addWidget(bitrate_group, 2)
         bl.addLayout(row2)
@@ -328,10 +369,11 @@ class ParamPanel(QWidget):
 
         codec_group = QGroupBox("视频编码器")
         codec_layout = QHBoxLayout(codec_group)
-        codec_layout.addWidget(QLabel("编码器:"))
+        codec_layout.setSpacing(D.SPACE_SM)
+        codec_layout.addWidget(_field_label("编码器"))
         self.combo_codec = QComboBox()
-        self.combo_codec.setMinimumHeight(30)
-        self.combo_codec.addItem("自动 (推荐)", "")
+        self.combo_codec.setFixedHeight(D.H_INPUT)
+        self.combo_codec.addItem("自动（推荐）", "")
         self.combo_codec.addItem("H.264 (libx264)", "libx264")
         self.combo_codec.addItem("H.265 (libx265)", "libx265")
         self.combo_codec.addItem("VP9 (libvpx-vp9)", "libvpx-vp9")
@@ -340,8 +382,9 @@ class ParamPanel(QWidget):
         codec_layout.addWidget(self.combo_codec, 1)
         el.addWidget(codec_group)
 
-        preset_group = QGroupBox("编码速度预设")
+        preset_group = QGroupBox("编码速度预设（越慢压缩率越高）")
         preset_vl = QVBoxLayout(preset_group)
+        preset_vl.setSpacing(D.SPACE_SM)
         preset_map = [
             ("最快", "ultrafast"), ("较快", "faster"), ("中等", "medium"),
             ("较慢", "slower"), ("最慢", "veryslow")
@@ -349,69 +392,84 @@ class ParamPanel(QWidget):
         self._preset_btns = {}
         pr_btn_list = []
         for display, value in preset_map:
-            btn = QPushButton(display)
-            btn.setCheckable(True)
-            btn.setMinimumHeight(30)
-            btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-            btn.setObjectName("presetBtn")
+            btn = _preset_btn(display)
             btn.setProperty("preset_value", value)
             btn.clicked.connect(lambda checked, b=btn: self._on_preset_btn(b))
             self._preset_btns[value] = btn
             pr_btn_list.append((value, btn))
         preset_grid = _make_btn_grid(pr_btn_list, columns=3)
         pr_custom = QHBoxLayout()
-        pr_custom.addWidget(QLabel("精确选择:"))
+        pr_custom.setSpacing(D.SPACE_SM)
+        pr_custom.addWidget(_field_label("精确选择"))
         self.combo_preset = QComboBox()
         self.combo_preset.addItems([
             "默认", "ultrafast", "superfast", "veryfast", "faster",
             "fast", "medium", "slow", "slower", "veryslow"
         ])
-        self.combo_preset.setMinimumHeight(30)
+        self.combo_preset.setFixedHeight(D.H_INPUT)
         self.combo_preset.currentTextChanged.connect(self._on_preset_combo)
         pr_custom.addWidget(self.combo_preset, 1)
         preset_vl.addLayout(preset_grid)
         preset_vl.addLayout(pr_custom)
 
+        gpu_group = QGroupBox("硬件加速")
+        gpu_vl = QVBoxLayout(gpu_group)
+        gpu_vl.setSpacing(D.SPACE_XS)
         self.check_gpu = QCheckBox("启用 GPU 硬件加速")
         self.check_gpu.setEnabled(False)
-        self.check_gpu.setMinimumHeight(30)
+        gpu_vl.addWidget(self.check_gpu)
+        self._gpu_hint = _hint("检测中…")
+        gpu_vl.addWidget(self._gpu_hint)
+        gpu_vl.addStretch()
 
         row3 = QHBoxLayout()
+        row3.setSpacing(D.SPACE_MD)
         row3.addWidget(preset_group, 3)
-        row3.addWidget(self.check_gpu, 2)
+        row3.addWidget(gpu_group, 2)
         el.addLayout(row3)
+
+        copy_group = QGroupBox("快速封装")
+        copy_vl = QVBoxLayout(copy_group)
+        copy_vl.setSpacing(D.SPACE_XS)
+        self.check_stream_copy = QCheckBox("流复制（不重编码，只换容器）")
+        self.check_stream_copy.toggled.connect(self._toggle_stream_copy)
+        copy_vl.addWidget(self.check_stream_copy)
+        copy_vl.addWidget(_hint("速度最快、无画质损失，但分辨率 / 帧率 / 码率等参数将全部失效。"))
+        el.addWidget(copy_group)
         video_layout.addWidget(self._sec_encode)
 
-        # ── Section 3: 音频/裁剪 ──
-        self._sec_audio = CollapsibleSection("音频与裁剪", expanded=False)
+        # ── Section 3: 音频 / 画面 / 压缩 ──
+        self._sec_audio = CollapsibleSection("音频 · 画面 · 压缩", expanded=False)
         al = self._sec_audio.content_layout
 
         video_inner_audio = QGroupBox("视频内音频编码")
         via_layout = QHBoxLayout(video_inner_audio)
-        via_layout.addWidget(QLabel("音频编码器:"))
+        via_layout.setSpacing(D.SPACE_SM)
+        via_layout.addWidget(_field_label("音频编码器"))
         self.combo_audio_codec = QComboBox()
-        self.combo_audio_codec.setMinimumHeight(30)
-        self.combo_audio_codec.addItem("自动 (根据容器选择)", "")
+        self.combo_audio_codec.setFixedHeight(D.H_INPUT)
+        self.combo_audio_codec.addItem("自动（根据容器选择）", "")
         self.combo_audio_codec.addItem("AAC", "aac")
         self.combo_audio_codec.addItem("MP3 (libmp3lame)", "libmp3lame")
         self.combo_audio_codec.addItem("FLAC", "flac")
         self.combo_audio_codec.addItem("Opus (libopus)", "libopus")
         self.combo_audio_codec.addItem("PCM (pcm_s16le)", "pcm_s16le")
         via_layout.addWidget(self.combo_audio_codec, 1)
-        via_layout.addWidget(QLabel("码率:"))
+        via_layout.addWidget(_field_label("码率"))
         self.combo_audio_bitrate = QComboBox()
-        self.combo_audio_bitrate.setMinimumHeight(30)
+        self.combo_audio_bitrate.setFixedHeight(D.H_INPUT)
         self.combo_audio_bitrate.addItems(["自动", "128k", "192k", "256k", "320k", "64k", "96k"])
         self.combo_audio_bitrate.setCurrentText("192k")
+        self.combo_audio_bitrate.setMinimumWidth(96)
         via_layout.addWidget(self.combo_audio_bitrate)
         al.addWidget(video_inner_audio)
 
         audio_action_group = QGroupBox("音频处理")
         audio_action_layout = QHBoxLayout(audio_action_group)
+        audio_action_layout.setSpacing(D.SPACE_SM)
         self.check_remove_audio = QCheckBox("移除音频")
-        self.check_remove_audio.setMinimumHeight(30)
-        self.btn_replace_audio = QPushButton("替换音频...")
-        self.btn_replace_audio.setMinimumHeight(30)
+        self.btn_replace_audio = QPushButton("替换音频…")
+        self.btn_replace_audio.setFixedHeight(D.H_BUTTON)
         self.btn_replace_audio.clicked.connect(self._select_replace_audio)
         self.label_replace_audio = QLabel("")
         self.label_replace_audio.setObjectName("dialogHint")
@@ -420,108 +478,116 @@ class ParamPanel(QWidget):
         audio_action_layout.addWidget(self.label_replace_audio, 1)
         al.addWidget(audio_action_group)
 
-        self.check_stream_copy = QCheckBox("流复制（不重编码，仅改变容器格式）")
-        self.check_stream_copy.setMinimumHeight(30)
-        self.check_stream_copy.toggled.connect(self._toggle_stream_copy)
-        al.addWidget(self.check_stream_copy)
-
         crop_group = QGroupBox("画面裁剪")
         crop_layout = QHBoxLayout(crop_group)
-        crop_layout.addWidget(QLabel("宽:"))
+        crop_layout.setSpacing(D.SPACE_SM)
+        crop_layout.addWidget(_field_label("宽"))
         self.spin_crop_w = QSpinBox()
         self.spin_crop_w.setRange(0, 10000)
         self.spin_crop_w.setValue(0)
-        self.spin_crop_w.setSuffix(" px (0=不裁剪)")
-        self.spin_crop_w.setMinimumWidth(100)
+        self.spin_crop_w.setSuffix(" px")
+        self.spin_crop_w.setFixedHeight(D.H_INPUT)
+        self.spin_crop_w.setMinimumWidth(96)
+        self.spin_crop_w.setToolTip("0 = 不裁剪")
         crop_layout.addWidget(self.spin_crop_w)
-        crop_layout.addWidget(QLabel("高:"))
+        crop_layout.addWidget(_field_label("高"))
         self.spin_crop_h = QSpinBox()
         self.spin_crop_h.setRange(0, 10000)
         self.spin_crop_h.setValue(0)
         self.spin_crop_h.setSuffix(" px")
-        self.spin_crop_h.setMinimumWidth(100)
+        self.spin_crop_h.setFixedHeight(D.H_INPUT)
+        self.spin_crop_h.setMinimumWidth(96)
         crop_layout.addWidget(self.spin_crop_h)
-        crop_layout.addWidget(QLabel("X:"))
+        crop_layout.addWidget(_field_label("X"))
         self.spin_crop_x = QSpinBox()
         self.spin_crop_x.setRange(0, 10000)
         self.spin_crop_x.setValue(0)
-        self.spin_crop_x.setMinimumWidth(65)
+        self.spin_crop_x.setFixedHeight(D.H_INPUT)
+        self.spin_crop_x.setMinimumWidth(72)
         crop_layout.addWidget(self.spin_crop_x)
-        crop_layout.addWidget(QLabel("Y:"))
+        crop_layout.addWidget(_field_label("Y"))
         self.spin_crop_y = QSpinBox()
         self.spin_crop_y.setRange(0, 10000)
         self.spin_crop_y.setValue(0)
-        self.spin_crop_y.setMinimumWidth(65)
+        self.spin_crop_y.setFixedHeight(D.H_INPUT)
+        self.spin_crop_y.setMinimumWidth(72)
         crop_layout.addWidget(self.spin_crop_y)
+        crop_layout.addStretch()
         self.btn_auto_crop = QPushButton("自动检测黑边")
-        self.btn_auto_crop.setMinimumHeight(30)
+        self.btn_auto_crop.setFixedHeight(D.H_BUTTON)
         self.btn_auto_crop.clicked.connect(self._on_auto_crop)
         crop_layout.addWidget(self.btn_auto_crop)
         al.addWidget(crop_group)
 
         rotate_group = QGroupBox("旋转 / 翻转")
         rotate_layout = QHBoxLayout(rotate_group)
-        self.btn_rot90 = QPushButton("↻ 90°")
+        rotate_layout.setSpacing(D.SPACE_SM)
+        self.btn_rot90 = QPushButton("↻ 旋转 90°")
         self.btn_rot90.setCheckable(True)
-        self.btn_rot90.setMinimumHeight(30)
-        rotate_layout.addWidget(self.btn_rot90)
-        self.btn_rot270 = QPushButton("↺ 270°")
+        self.btn_rot90.setFixedHeight(D.H_CHIP)
+        self.btn_rot270 = QPushButton("↺ 旋转 270°")
         self.btn_rot270.setCheckable(True)
-        self.btn_rot270.setMinimumHeight(30)
-        rotate_layout.addWidget(self.btn_rot270)
+        self.btn_rot270.setFixedHeight(D.H_CHIP)
         self.btn_flip_h = QPushButton("⇄ 水平翻转")
         self.btn_flip_h.setCheckable(True)
-        self.btn_flip_h.setMinimumHeight(30)
-        rotate_layout.addWidget(self.btn_flip_h)
+        self.btn_flip_h.setFixedHeight(D.H_CHIP)
         self.btn_flip_v = QPushButton("⇅ 垂直翻转")
         self.btn_flip_v.setCheckable(True)
-        self.btn_flip_v.setMinimumHeight(30)
+        self.btn_flip_v.setFixedHeight(D.H_CHIP)
+        rotate_layout.addWidget(self.btn_rot90)
+        rotate_layout.addWidget(self.btn_rot270)
+        rotate_layout.addWidget(self.btn_flip_h)
         rotate_layout.addWidget(self.btn_flip_v)
+        rotate_layout.addStretch()
         self.btn_rot90.toggled.connect(lambda c: c and self.btn_rot270.setChecked(False))
         self.btn_rot270.toggled.connect(lambda c: c and self.btn_rot90.setChecked(False))
         al.addWidget(rotate_group)
 
-        self.check_trim = QCheckBox("视频裁剪 (起始/时长)")
+        trim_group = QGroupBox("片段截取")
+        trim_vl = QVBoxLayout(trim_group)
+        trim_vl.setSpacing(D.SPACE_SM)
+        self.check_trim = QCheckBox("只转换指定片段")
         self.check_trim.stateChanged.connect(self._toggle_trim)
-        al.addWidget(self.check_trim)
-
-        self.trim_widget = QWidget()
-        trim_layout = QHBoxLayout(self.trim_widget)
-        trim_layout.setContentsMargins(24, 0, 0, 0)
-        trim_layout.addWidget(QLabel("起始:"))
+        trim_vl.addWidget(self.check_trim)
+        trim_layout = QHBoxLayout()
+        trim_layout.setSpacing(D.SPACE_SM)
+        trim_layout.addWidget(_field_label("起始"))
         self.input_start = QLineEdit()
         self.input_start.setPlaceholderText("00:01:30 或 90 秒")
         self.input_start.setEnabled(False)
-        self.input_start.setMinimumHeight(30)
+        self.input_start.setFixedHeight(D.H_INPUT)
         trim_layout.addWidget(self.input_start, 1)
-        trim_layout.addWidget(QLabel("时长:"))
+        trim_layout.addWidget(_field_label("时长"))
         self.input_duration = QLineEdit()
         self.input_duration.setPlaceholderText("00:00:30 或 30 秒")
         self.input_duration.setEnabled(False)
-        self.input_duration.setMinimumHeight(30)
+        self.input_duration.setFixedHeight(D.H_INPUT)
         trim_layout.addWidget(self.input_duration, 1)
-        al.addWidget(self.trim_widget)
+        trim_vl.addLayout(trim_layout)
+        al.addWidget(trim_group)
 
-        self.check_compress = QCheckBox("智能压缩 (指定目标大小)")
+        compress_group = QGroupBox("智能压缩")
+        compress_vl = QVBoxLayout(compress_group)
+        compress_vl.setSpacing(D.SPACE_SM)
+        self.check_compress = QCheckBox("按目标大小压缩（自动反推码率）")
         self.check_compress.stateChanged.connect(self._toggle_compress)
-        al.addWidget(self.check_compress)
-
-        self.compress_widget = QWidget()
-        compress_layout = QHBoxLayout(self.compress_widget)
-        compress_layout.setContentsMargins(24, 0, 0, 0)
-        compress_layout.addWidget(QLabel("目标大小:"))
+        compress_vl.addWidget(self.check_compress)
+        compress_layout = QHBoxLayout()
+        compress_layout.setSpacing(D.SPACE_SM)
+        compress_layout.addWidget(_field_label("目标大小"))
         self.spin_compress = QSpinBox()
         self.spin_compress.setRange(1, 10000)
         self.spin_compress.setValue(50)
         self.spin_compress.setSuffix(" MB")
         self.spin_compress.setEnabled(False)
-        self.spin_compress.setMinimumHeight(30)
-        self.spin_compress.setMinimumWidth(80)
+        self.spin_compress.setFixedHeight(D.H_INPUT)
+        self.spin_compress.setMinimumWidth(110)
         compress_layout.addWidget(self.spin_compress)
         self.label_estimate = QLabel("")
-        compress_layout.addWidget(self.label_estimate)
-        compress_layout.addStretch()
-        al.addWidget(self.compress_widget)
+        self.label_estimate.setObjectName("dialogHint")
+        compress_layout.addWidget(self.label_estimate, 1)
+        compress_vl.addLayout(compress_layout)
+        al.addWidget(compress_group)
 
         video_layout.addWidget(self._sec_audio)
         video_layout.addStretch()
@@ -530,40 +596,45 @@ class ParamPanel(QWidget):
         self._image_panel = QWidget()
         image_layout = QVBoxLayout(self._image_panel)
         image_layout.setContentsMargins(0, 0, 0, 0)
-        image_layout.setSpacing(10)
+        image_layout.setSpacing(D.SECTION_SPACING)
 
         img_quality_group = QGroupBox("图片质量")
         img_quality_layout = QVBoxLayout(img_quality_group)
+        img_quality_layout.setSpacing(D.SPACE_SM)
         img_quality_label_row = QHBoxLayout()
-        img_quality_label_row.addWidget(QLabel("质量 (数值越大质量越高):"))
+        img_quality_label_row.setSpacing(D.SPACE_SM)
+        img_quality_label_row.addWidget(_field_label("质量（数值越大质量越高）"))
         self.spin_img_quality = QSpinBox()
         self.spin_img_quality.setRange(1, 100)
         self.spin_img_quality.setValue(85)
-        self.spin_img_quality.setMinimumWidth(60)
+        self.spin_img_quality.setFixedHeight(D.H_INPUT)
+        self.spin_img_quality.setMinimumWidth(80)
         img_quality_label_row.addWidget(self.spin_img_quality)
         img_quality_label_row.addStretch()
         img_quality_layout.addLayout(img_quality_label_row)
-
-        img_info_label = QLabel("JPG/WebP: 1-100  |  PNG: 压缩级别自动映射")
-        img_info_label.setObjectName("dialogHint")
-        img_quality_layout.addWidget(img_info_label)
+        img_quality_layout.addWidget(_hint("JPG / WebP：1–100；PNG：自动映射为压缩级别"))
         image_layout.addWidget(img_quality_group)
 
         img_resize_group = QGroupBox("缩放")
         img_resize_layout = QHBoxLayout(img_resize_group)
-        img_resize_layout.addWidget(QLabel("宽度:"))
+        img_resize_layout.setSpacing(D.SPACE_SM)
+        img_resize_layout.addWidget(_field_label("宽度"))
         self.spin_img_width = QSpinBox()
         self.spin_img_width.setRange(0, 10000)
         self.spin_img_width.setValue(0)
-        self.spin_img_width.setSuffix(" px (0=原宽)")
-        self.spin_img_width.setMinimumWidth(120)
+        self.spin_img_width.setSuffix(" px")
+        self.spin_img_width.setFixedHeight(D.H_INPUT)
+        self.spin_img_width.setMinimumWidth(110)
+        self.spin_img_width.setToolTip("0 = 保持原宽")
         img_resize_layout.addWidget(self.spin_img_width)
-        img_resize_layout.addWidget(QLabel("高度:"))
+        img_resize_layout.addWidget(_field_label("高度"))
         self.spin_img_height = QSpinBox()
         self.spin_img_height.setRange(0, 10000)
         self.spin_img_height.setValue(0)
-        self.spin_img_height.setSuffix(" px (0=原高)")
-        self.spin_img_height.setMinimumWidth(120)
+        self.spin_img_height.setSuffix(" px")
+        self.spin_img_height.setFixedHeight(D.H_INPUT)
+        self.spin_img_height.setMinimumWidth(110)
+        self.spin_img_height.setToolTip("0 = 保持原高")
         img_resize_layout.addWidget(self.spin_img_height)
         img_resize_layout.addStretch()
         image_layout.addWidget(img_resize_group)
@@ -573,14 +644,15 @@ class ParamPanel(QWidget):
         self._audio_panel = QWidget()
         audio_layout = QVBoxLayout(self._audio_panel)
         audio_layout.setContentsMargins(0, 0, 0, 0)
-        audio_layout.setSpacing(10)
+        audio_layout.setSpacing(D.SECTION_SPACING)
 
         audio_codec_group = QGroupBox("音频编码器")
         audio_codec_layout = QHBoxLayout(audio_codec_group)
-        audio_codec_layout.addWidget(QLabel("编码器:"))
+        audio_codec_layout.setSpacing(D.SPACE_SM)
+        audio_codec_layout.addWidget(_field_label("编码器"))
         self.combo_audio_only_codec = QComboBox()
-        self.combo_audio_only_codec.setMinimumHeight(30)
-        self.combo_audio_only_codec.addItem("自动 (推荐)", "")
+        self.combo_audio_only_codec.setFixedHeight(D.H_INPUT)
+        self.combo_audio_only_codec.addItem("自动（推荐）", "")
         self.combo_audio_only_codec.addItem("AAC", "aac")
         self.combo_audio_only_codec.addItem("MP3 (libmp3lame)", "libmp3lame")
         self.combo_audio_only_codec.addItem("FLAC", "flac")
@@ -592,14 +664,20 @@ class ParamPanel(QWidget):
         audio_layout.addWidget(audio_codec_group)
 
         audio_bitrate_group = QGroupBox("音频码率")
-        audio_bitrate_layout = QHBoxLayout(audio_bitrate_group)
-        audio_bitrate_layout.addWidget(QLabel("码率:"))
+        audio_bitrate_vl = QVBoxLayout(audio_bitrate_group)
+        audio_bitrate_vl.setSpacing(D.SPACE_SM)
+        audio_bitrate_layout = QHBoxLayout()
+        audio_bitrate_layout.setSpacing(D.SPACE_SM)
+        audio_bitrate_layout.addWidget(_field_label("码率"))
         self.combo_audio_only_bitrate = QComboBox()
-        self.combo_audio_only_bitrate.setMinimumHeight(30)
+        self.combo_audio_only_bitrate.setFixedHeight(D.H_INPUT)
         self.combo_audio_only_bitrate.addItems(["自动", "64k", "96k", "128k", "192k", "256k", "320k"])
         self.combo_audio_only_bitrate.setCurrentText("192k")
+        self.combo_audio_only_bitrate.setMinimumWidth(120)
         audio_bitrate_layout.addWidget(self.combo_audio_only_bitrate)
         audio_bitrate_layout.addStretch()
+        audio_bitrate_vl.addLayout(audio_bitrate_layout)
+        audio_bitrate_vl.addWidget(_hint("数值越大音质越好，体积也越大"))
         audio_layout.addWidget(audio_bitrate_group)
         audio_layout.addStretch()
 
@@ -829,6 +907,11 @@ class ParamPanel(QWidget):
         self.btn_auto_crop.setEnabled(True)
         self.btn_auto_crop.setText("自动检测黑边")
 
+    def refresh_icons(self):
+        """主题切换后刷新折叠箭头等图标。"""
+        for sec in (self._sec_basic, self._sec_encode, self._sec_audio):
+            sec.refresh_icons()
+
     # ═══════ 公开接口 ═══════
     def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = '',
                           hardware_name: str = '', reason: str = '',
@@ -847,11 +930,13 @@ class ParamPanel(QWidget):
             self.check_gpu.setToolTip(f"GPU 加速: {display}" if display else '')
             # 硬件编码可用时默认开启（用户仍可手动取消）
             self.check_gpu.setChecked(True)
+            self._gpu_hint.setText("已检测到可用硬件编码，可显著提升转换速度。")
         else:
             self.check_gpu.setText("GPU 加速 (不可用)")
-            self.check_gpu.setToolTip(
-                self._gpu_unavailable_tooltip(hardware_name, reason, required_version, advice))
+            tip = self._gpu_unavailable_tooltip(hardware_name, reason, required_version, advice)
+            self.check_gpu.setToolTip(tip)
             self.check_gpu.setChecked(False)
+            self._gpu_hint.setText(tip.splitlines()[0] if tip else "当前只能使用 CPU 编码。")
 
         gpu_items = {'nvidia': ('h264_nvenc', 'H.264 NVENC (GPU)'),
                      'amd': ('h264_amf', 'H.264 AMF (GPU)'),

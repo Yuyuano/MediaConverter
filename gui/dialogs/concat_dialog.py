@@ -7,6 +7,7 @@ from PyQt6.QtCore import Qt
 from pathlib import Path
 
 from core.constants import VIDEO_EXTS
+from gui import design as D
 from gui.widgets.progress_panel import ProgressPanel
 from gui.workers.concat_worker import ConcatWorker
 
@@ -15,7 +16,7 @@ class ConcatDialog(QDialog):
     def __init__(self, converter, parent=None):
         super().__init__(parent)
         self.setWindowTitle("视频拼接")
-        self.setMinimumSize(640, 520)
+        self.setMinimumSize(680, 560)
         self._converter = converter
         self._worker = None
         self._pending_worker = None
@@ -25,11 +26,15 @@ class ConcatDialog(QDialog):
 
     def _init_ui(self):
         layout = QVBoxLayout(self)
-        layout.setSpacing(10)
+        layout.setContentsMargins(D.PAGE_MARGIN, D.PAGE_MARGIN, D.PAGE_MARGIN, D.PAGE_MARGIN)
+        layout.setSpacing(D.SPACE_MD)
 
-        header = QLabel("添加视频文件并调整顺序（拖拽排序）:")
-        header.setObjectName("dialogHeader")
+        header = QLabel("视频拼接")
+        header.setObjectName("pageTitle")
         layout.addWidget(header)
+        sub = QLabel("添加多段视频并拖拽调整顺序，合并为一个文件")
+        sub.setObjectName("pageSubtitle")
+        layout.addWidget(sub)
 
         self.list_files = QListWidget()
         self.list_files.setAlternatingRowColors(True)
@@ -38,60 +43,68 @@ class ConcatDialog(QDialog):
         layout.addWidget(self.list_files, 1)
 
         btn_row = QHBoxLayout()
-        btn_add = QPushButton("+ 添加文件")
+        btn_row.setSpacing(D.SPACE_SM)
+        btn_add = QPushButton("添加文件")
         btn_add.clicked.connect(self._add_files)
         btn_remove = QPushButton("移除选中")
         btn_remove.clicked.connect(self._remove_selected)
-        btn_up = QPushButton("▲ 上移")
+        btn_up = QPushButton("上移")
         btn_up.clicked.connect(self._move_up)
-        btn_down = QPushButton("▼ 下移")
+        btn_down = QPushButton("下移")
         btn_down.clicked.connect(self._move_down)
         btn_clear = QPushButton("清空")
+        btn_clear.setObjectName("dangerBtn")
         btn_clear.clicked.connect(self._clear_list)
         for b in (btn_add, btn_remove, btn_up, btn_down, btn_clear):
-            b.setFixedHeight(30)
+            b.setFixedHeight(D.H_BUTTON)
+            b.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_row.addWidget(btn_add)
         btn_row.addWidget(btn_remove)
         btn_row.addWidget(btn_up)
         btn_row.addWidget(btn_down)
         btn_row.addWidget(btn_clear)
+        btn_row.addStretch()
         layout.addLayout(btn_row)
 
         output_row = QHBoxLayout()
+        output_row.setSpacing(D.SPACE_SM)
         output_row.addWidget(QLabel("输出文件:"))
         self.edit_output = QLineEdit()
-        self.edit_output.setPlaceholderText("选择输出路径...")
+        self.edit_output.setPlaceholderText("选择输出路径…")
         self.edit_output.setReadOnly(True)
-        self.edit_output.setMinimumHeight(30)
+        self.edit_output.setFixedHeight(D.H_INPUT)
         output_row.addWidget(self.edit_output, 1)
-        btn_output = QPushButton("浏览...")
-        btn_output.setFixedHeight(30)
+        btn_output = QPushButton("浏览…")
+        btn_output.setFixedHeight(D.H_BUTTON)
+        btn_output.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_output.clicked.connect(self._browse_output)
         output_row.addWidget(btn_output)
         layout.addLayout(output_row)
 
         opts_row = QHBoxLayout()
+        opts_row.setSpacing(D.SPACE_SM)
         self.chk_stream_copy = QCheckBox("流复制（无损，推荐）")
         self.chk_stream_copy.setChecked(True)
         opts_row.addWidget(self.chk_stream_copy)
         opts_row.addStretch(1)
 
         self.btn_start = QPushButton("开始拼接")
-        self.btn_start.setObjectName("convertBtn")
-        self.btn_start.setFixedHeight(36)
+        self.btn_start.setObjectName("primaryBtn")
+        self.btn_start.setFixedHeight(D.H_BUTTON_PRIMARY)
+        self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.clicked.connect(self._start_concat)
         self.btn_start.setEnabled(False)
         opts_row.addWidget(self.btn_start)
 
         self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setFixedHeight(36)
+        self.btn_cancel.setFixedHeight(D.H_BUTTON)
         self.btn_cancel.setEnabled(False)
+        self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self._cancel_concat)
         opts_row.addWidget(self.btn_cancel)
         layout.addLayout(opts_row)
 
         self.progress_panel = ProgressPanel()
-        self.progress_panel.setMaximumHeight(180)
         self.progress_panel.hide()
         layout.addWidget(self.progress_panel)
 
@@ -196,8 +209,11 @@ class ConcatDialog(QDialog):
             return
         if success:
             self.progress_panel.set_progress(100)
-            QMessageBox.information(self, "完成", f"拼接完成!\n输出: {output_path}")
+            self.progress_panel.set_status("完成", "success")
+            self.progress_panel.append_log('info', f'拼接完成! 输出: {output_path}')
         else:
+            self.progress_panel.set_status("失败", "error")
+            self.progress_panel.append_log('error', '拼接失败，请检查日志')
             QMessageBox.critical(self, "失败", "拼接失败，请检查日志")
         self._worker = None
         self.btn_start.setEnabled(True)

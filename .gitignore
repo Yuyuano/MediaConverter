@@ -50,3 +50,6 @@ Thumbs.db
 *.log
 
 
+
+# WorkBuddy 项目数据（记忆/日志，非源码）
+.workbuddy/
