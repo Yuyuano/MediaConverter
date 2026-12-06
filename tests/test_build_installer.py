@@ -63,7 +63,9 @@ class TestInstallers(unittest.TestCase):
 
     def test_dry_run_does_not_compile(self):
         out = io.StringIO()
+        # CI 上没有便携版产物目录：dry-run 不应依赖前置条件检查
         with patch.object(build_installer, 'find_iscc', return_value='ISCC.exe'), \
+                patch.object(build_installer, 'check_prereqs', return_value=[]), \
                 contextlib.redirect_stdout(out):
             code = build_installer.main(['--dry-run', '--variant', 'gui-slim'])
         self.assertEqual(code, 0)
