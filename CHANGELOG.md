@@ -10,6 +10,28 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 - **修复 Release 流水线测试闸门未真正生效**：`release.yml` 的测试闸门把单元测试与 legacy 测试写在同一个 `run` 块里，PowerShell 只按最后一条命令的退出码判定，单元测试失败时仍会继续打包。现拆成两个独立 step，任一失败即终止。
 
+## v5.6.1（2026-12-06）
+
+### 新增 / 变更
+
+- **新增「关于」对话框**：GUI 侧边栏左下角的「关于」按钮与 `F1` 均可打开，展示作者（遇缘）、版本号、构建类型（GUI / TUI × Full / Slim，安装版 / 便携版 / 源码运行）、仓库地址与 GPLv3 许可信息，并集中提供**更新设置**（自动检查 / 自动下载 / 是否改用浏览器打开下载页）。
+- **新增 GitHub Release 自动检查**：默认开启，启动后异步查询最新版本并做 **24 小时节流**；开关状态、上次检查时间与已下载更新包记录持久化在程序目录 `history/update.json`（缺失 / 损坏时回退默认值）。
+- **新增更新提醒窗口**：发现新版本时提供「立即更新 / 下次再说 / 不再提醒」三个选项；「不再提醒」只忽略当前版本，后续版本仍会提示。
+- **安装版支持一键更新**：自动下载对应的 `MediaConverter[-TUI]-v<版本>-<full|slim>-setup.exe`，退出程序后由更新器**静默运行安装包**完成覆盖安装并重启。
+- **便携版内置 PowerShell 更新器**：自动下载对应的 `*-<full|slim>.zip`，程序生成 `tmp/updates/apply_update.ps1`，等待主进程退出后解压覆盖程序目录（robocopy 排除 `history/` 与 `tmp/`）并启动新版本；过程日志写入 `tmp/updates/apply_update.log`。
+- **源码运行不自动替换**：直接打开 GitHub Release 页面由用户自行更新；关于界面还提供「用浏览器打开下载页」选项，改由浏览器下载安装包。
+- **TUI 同步更新能力**：`F1` 打开关于界面、启动时自动检查更新、发现新版本弹出模态提醒窗口。
+- 默认**自动下载**更新包（可在关于界面关闭），下载缓存落在 `tmp/updates/`，更新完成后自动清理。
+- **作者显示名改为「遇缘（Yuyuano）」**（原「小特（Yuyuan / Yuyuano）」）：GitHub 账号与仓库地址不变，安装包发布者 / 公司 / 版权信息同步更新。
+
+### 工程 / CI
+
+- **新增 `core/updater.py`（纯业务，GUI 与 TUI 共用）**：版本解析与比较、GitHub Release 查询与解析、按构建形态选择更新包（安装版 `.exe` / 便携版 `.zip`）、带进度与可取消的下载、`UpdateSettings` 持久化，以及 PowerShell 更新器脚本的生成与启动（`build_update_script()` / `apply_update()` 可单测）。
+- **GUI 新增 `gui/workers/update_worker.py`、`gui/dialogs/about_dialog.py`、`gui/dialogs/update_dialog.py`**：主窗口启动约 2.5s 后按 24h 节流触发自动检查；检查与下载都在后台线程执行，不阻塞界面。
+- **CI 发布链路产出安装包**：`release.yml` 在 `pack_release.py` 之后自动定位 `ISCC.exe`（找不到时通过 Chocolatey 安装 Inno Setup，仍失败才告警跳过）并执行 `build_installer.py`；Actions 产物与 GitHub Release 现在**同时上传 4 个便携版 zip 与 4 个安装版 setup.exe**。
+- **版本号升至 `5.6.1`**；`core/constants.py` 新增 `APP_AUTHOR` / `APP_REPO_OWNER` / `APP_REPO_NAME` / `APP_REPO_URL` / `APP_RELEASES_URL` / `APP_LICENSE` 常量，作者与仓库信息不再散落在各处硬编码。
+- **新增 95 个测试用例**：`tests/test_updater.py`（47）、`tests/test_gui_update_dialogs.py`（25）、`tests/test_tui_update.py`（21）及导入测试扩展；全量 568 用例 + 19 legacy 用例全绿。
+
 ## v5.6.0（2026-12-06）
 
 ### 新增 / 变更

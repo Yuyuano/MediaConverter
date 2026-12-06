@@ -15,6 +15,7 @@ f 过滤、r 刷新历史、q 退出。
 """
 
 import logging
+import os
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -41,7 +42,14 @@ from textual.widgets import (
     TextArea,
 )
 
-from core.constants import APP_VERSION
+from core import updater
+from core.constants import (
+    APP_AUTHOR,
+    APP_LICENSE,
+    APP_RELEASES_URL,
+    APP_REPO_URL,
+    APP_VERSION,
+)
 from core.converter import MediaConverter
 
 from .i18n import t
@@ -126,6 +134,24 @@ def _audio_bitrate_options() -> List[Tuple[str, str]]:
         '320k': '320k',
     }
     return [(labels[value], value) for value in AUDIO_BITRATE_CHOICES]
+
+
+def _build_kind_text(build_info: updater.BuildInfo) -> str:
+    """
+    当前构建类型文案（源码运行 / 便携版 Full|Slim / 安装版 Full|Slim）
+
+    Args:
+        build_info: :func:`core.updater.detect_build_info` 的结果
+
+    Returns:
+        str: 当前语言下的构建类型描述
+    """
+    if build_info.is_source:
+        return t('源码运行', 'Source run')
+    kind = t('安装版', 'Installed') if build_info.installed else t('便携版', 'Portable')
+    if build_info.variant == 'full':
+        return t('{kind} · Full（内置 FFmpeg）', '{kind} · Full (bundled FFmpeg)', kind=kind)
+    return t('{kind} · Slim（使用本机 FFmpeg）', '{kind} · Slim (system FFmpeg)', kind=kind)
 
 
 # ==================== 弹窗 ====================
@@ -292,6 +318,699 @@ class InstallFFmpegModal(ModalScreen[str]):
         self.dismiss('install' if event.button.id == 'install' else 'skip')
 
 
+class AboutModal(ModalScreen[None]):
+    """关于：版本 / 作者 / 仓库 / 许可证 / 构建类型 + 手动检查更新
+
+    手动检查在后台线程执行，结果就地回填；发现新版本且未被忽略时出现
+    「查看更新」按钮，点击打开 :class:`UpdateModal`。Esc 关闭。
+    """
+
+    CSS = """
+    AboutModal { align: center middle; }
+    #about-box { width: 92; height: auto; max-height: 90%; padding: 1 2;
+                 border: round $accent; background: $surface; }
+    #about-box .title { text-style: bold; }
+    #about-info { margin: 1 0; }
+    #about-update-row { height: auto; margin-top: 1; }
+    #about-update { width: 1fr; color: $text-muted; }
+    #about-update-row Button { margin-left: 1; }
+    #about-last-check { color: $text-muted; }
+    #about-ignored-row { height: auto; margin-top: 1; }
+    #about-ignored { width: 1fr; color: $text-muted; }
+    #about-ignored-row Button { margin-left: 1; }
+    #about-actions { height: auto; align-horizontal: center; margin-top: 1; }
+    #about-actions Button { margin: 0 1; }
+    """
+    BINDINGS = [('escape', 'close', t('关闭', 'Close'))]
+
+    def __init__(self, settings: Optional[updater.UpdateSettings] = None,
+                 build_info: Optional[updater.BuildInfo] = None):
+        """
+        初始化关于窗
+
+        Args:
+            settings: 更新设置（默认从 history/update.json 读取）
+            build_info: 构建形态（默认探测 TUI 构建）
+        """
+        super().__init__()
+        self._settings = settings if settings is not None else updater.UpdateSettings.load()
+        self._build_info = build_info if build_info is not None else updater.detect_build_info('tui')
+        self._checking = False
+        self._result: Optional[updater.UpdateCheckResult] = None
+
+    def compose(self) -> ComposeResult:
+        """版本 / 作者 / 仓库 / 许可证 / 构建类型 + 更新状态与按钮"""
+        info_lines = [
+            t('作者：{author}', 'Author: {author}', author=APP_AUTHOR),
+            t('项目仓库：{url}', 'Repository: {url}', url=APP_REPO_URL),
+            t('许可证：{license}', 'License: {license}', license=APP_LICENSE),
+            t('构建类型：{kind}', 'Build: {kind}', kind=_build_kind_text(self._build_info)),
+        ]
+        with Vertical(id='about-box'):
+            yield Static(
+                t('关于 MediaConverter v{version}', 'About MediaConverter v{version}',
+                  version=APP_VERSION),
+                classes='title',
+            )
+            yield Static('\n'.join(info_lines), id='about-info')
+            with Horizontal(id='about-update-row'):
+                yield Static('', id='about-update')
+                yield Button(t('查看更新', 'View update'), variant='primary', id='about-view')
+            yield Static('', id='about-last-check')
+            with Horizontal(id='about-ignored-row'):
+                yield Static('', id='about-ignored')
+                yield Button(t('恢复提醒', 'Restore reminders'), id='about-restore')
+            with Horizontal(id='about-actions'):
+                yield Button(t('打开仓库', 'Open repository'), id='about-repo')
+                yield Button(t('检查更新', 'Check for updates'), id='about-check')
+                yield Button(t('打开下载页', 'Open downloads'), id='about-releases')
+                yield Button(t('关闭', 'Close'), id='about-close')
+
+    def on_mount(self) -> None:
+        """挂载后刷新更新状态（上次检查时间 / 已忽略版本）"""
+        self._refresh_update_status()
+
+    # ---------------- 状态刷新 ----------------
+
+    def _refresh_update_status(self) -> None:
+        """按当前检查结果刷新状态行、查看更新与已忽略提示（UI 线程）"""
+        result = self._result
+        if result is None:
+            status = t('检查 GitHub 上的最新版本。', 'Check the latest release on GitHub.')
+        elif not result.ok:
+            status = t('检查失败：{error}', 'Check failed: {error}', error=result.error)
+        elif result.update_available:
+            version = result.latest_version
+            if self._settings.is_ignored(version):
+                status = t('发现新版本 v{version}（已忽略该版本的更新提醒）',
+                           'New version v{version} found (its reminders are ignored)',
+                           version=version)
+            else:
+                status = t('发现新版本 v{version}，当前版本 v{current}',
+                           'New version v{version} found; current version v{current}',
+                           version=version, current=APP_VERSION)
+        else:
+            status = t('已是最新版本（v{version}）', 'You are on the latest version (v{version})',
+                       version=APP_VERSION)
+        self._set_static('#about-update', status)
+
+        last = updater.format_check_time(self._settings.last_check)
+        self._set_static(
+            '#about-last-check',
+            t('上次检查：{time}', 'Last check: {time}', time=last) if last
+            else t('尚未检查过更新', 'No update check yet'),
+        )
+
+        has_update = bool(
+            result is not None and result.ok and result.update_available
+            and not self._settings.is_ignored(result.latest_version)
+        )
+        try:
+            self.query_one('#about-view', Button).display = has_update
+        except NoMatches:
+            logger.debug('关于窗「查看更新」按钮尚未挂载')
+
+        ignored = self._settings.ignored_version
+        try:
+            self.query_one('#about-ignored-row').display = bool(ignored)
+        except NoMatches:
+            logger.debug('关于窗忽略提示行尚未挂载')
+        if ignored:
+            self._set_static(
+                '#about-ignored',
+                t('已忽略 v{version} 的更新提醒，更高版本仍会提醒。',
+                  'Reminders for v{version} are ignored; newer versions will still notify.',
+                  version=ignored),
+            )
+
+    def _set_static(self, selector: str, text: str) -> None:
+        """
+        更新 Static 文案（控件不存在时静默忽略）
+
+        Args:
+            selector: CSS 选择器
+            text: 新文案
+        """
+        try:
+            self.query_one(selector, Static).update(text)
+        except NoMatches:
+            logger.debug('关于窗控件不存在: %s', selector)
+
+    # ---------------- 手动检查更新 ----------------
+
+    def _start_check(self) -> None:
+        """开始手动检查更新（UI 线程只置状态并派发后台任务）"""
+        if self._checking:
+            return
+        self._checking = True
+        try:
+            button = self.query_one('#about-check', Button)
+            button.disabled = True
+            button.label = t('检查中…', 'Checking…')
+        except NoMatches:
+            logger.debug('关于窗检查按钮尚未挂载')
+        self._set_static('#about-update', t('正在检查更新…', 'Checking for updates…'))
+        self._check_job()
+
+    @work(thread=True, exit_on_error=False)
+    def _check_job(self) -> None:
+        """后台：查询 GitHub 最新 Release（网络错误由 core 转成结果对象）"""
+        try:
+            result = updater.check_for_update(current_version=APP_VERSION)
+        except Exception:  # noqa: BLE001 - 后台检查失败不能拖垮 TUI
+            logger.error('检查更新异常', exc_info=True)
+            result = updater.UpdateCheckResult(False, APP_VERSION, error='')
+        self._deliver(self._on_checked, result)
+
+    def _deliver(self, callback, *args) -> None:
+        """
+        把后台线程结果安全投递到 UI 线程
+
+        Args:
+            callback: 在 UI 线程执行的回调
+            *args: 回调参数
+        """
+        try:
+            self.app.call_from_thread(callback, *args)
+        except (RuntimeError, AttributeError):
+            logger.debug('更新检查结果投递失败（应用可能已退出）')
+
+    def _on_checked(self, result: object) -> None:
+        """手动检查完成（UI 线程）"""
+        self._checking = False
+        if not self.is_mounted:
+            return
+        try:
+            button = self.query_one('#about-check', Button)
+            button.disabled = False
+            button.label = t('检查更新', 'Check for updates')
+        except NoMatches:
+            logger.debug('关于窗检查按钮已卸载')
+        if not isinstance(result, updater.UpdateCheckResult):
+            return
+        self._result = result
+        if result.ok:
+            self._settings.mark_checked()
+        self._refresh_update_status()
+
+    def _on_view_update(self) -> None:
+        """打开更新提醒窗（仅在有未忽略的新版本时可用）"""
+        result = self._result
+        if not isinstance(result, updater.UpdateCheckResult) or not result.update_available:
+            return
+        self.app.push_screen(
+            UpdateModal(result, self._settings, self._build_info),
+            self._on_update_closed,
+        )
+
+    def _on_update_closed(self, _result: object = None) -> None:
+        """更新提醒窗关闭后刷新状态（可能刚写了 / 清了忽略版本）"""
+        self._refresh_update_status()
+
+    def _restore_ignored(self) -> None:
+        """恢复被忽略版本的提醒"""
+        previous = self._settings.ignored_version
+        self._settings.clear_ignored_version()
+        self._refresh_update_status()
+        if previous:
+            self.notify(
+                t('已恢复 v{version} 的更新提醒', 'Reminders restored for v{version}',
+                  version=previous),
+                title=t('更新', 'Updates'),
+            )
+
+    def _open_url(self, url: str) -> None:
+        """
+        用系统浏览器打开链接（失败时提示可复制的地址）
+
+        Args:
+            url: 目标地址
+        """
+        if not url:
+            return
+        if updater.open_url(url):
+            self.notify(t('已用系统浏览器打开链接', 'Opened the link in your browser'))
+        else:
+            self.notify(
+                t('无法打开浏览器，请手动访问：{url}',
+                  'Cannot open a browser; visit: {url}', url=url),
+                severity='warning',
+                title=t('打开链接失败', 'Cannot open link'),
+            )
+
+    # ---------------- 动作 / 按钮 ----------------
+
+    def action_close(self) -> None:
+        """Esc 关闭"""
+        self.dismiss(None)
+
+    def action_check(self) -> None:
+        """检查更新"""
+        self._start_check()
+
+    def action_restore_ignored(self) -> None:
+        """恢复提醒"""
+        self._restore_ignored()
+
+    def action_open_repo(self) -> None:
+        """打开项目仓库"""
+        self._open_url(APP_REPO_URL)
+
+    def action_open_releases(self) -> None:
+        """打开下载页"""
+        self._open_url(APP_RELEASES_URL)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """按钮 → 对应动作"""
+        mapping = {
+            'about-close': self.action_close,
+            'about-check': self.action_check,
+            'about-restore': self.action_restore_ignored,
+            'about-repo': self.action_open_repo,
+            'about-releases': self.action_open_releases,
+            'about-view': self._on_view_update,
+        }
+        action = mapping.get(event.button.id or '')
+        if action is not None:
+            action()
+
+
+class UpdateModal(ModalScreen[None]):
+    """发现新版本：版本对比 / Release 说明 / 更新包下载进度与三个动作
+
+    动作语义
+    --------
+    * **立即更新**：安装版 / 便携版下载更新包后交给 ``core.updater.apply_update``，
+      随后退出 App 由更新脚本完成替换并重启；浏览器模式 / 源码运行 / 无匹配
+      更新包时改为打开 Release 页面。
+    * **下次再说**：本次会话不再提醒（不写盘）；Esc 等同此动作。
+    * **不再提醒**：永久忽略该版本（``UpdateSettings.ignore_version``）。
+    """
+
+    CSS = """
+    UpdateModal { align: center middle; }
+    #update-box { width: 96; height: 80%; padding: 1 2;
+                  border: round $primary; background: $surface; }
+    #update-box .title { text-style: bold; }
+    #update-subtitle { color: $text-muted; }
+    #update-notes-scroll { height: 1fr; margin: 1 0; border: round $panel; padding: 0 1; }
+    #update-notes { height: auto; }
+    #update-package { color: $text-muted; margin-top: 1; }
+    #update-progress { margin-top: 1; }
+    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
+    .button-row Button { margin: 0 1; }
+    """
+    BINDINGS = [('escape', 'later', t('下次再说', 'Later'))]
+
+    def __init__(self, result: updater.UpdateCheckResult,
+                 settings: Optional[updater.UpdateSettings] = None,
+                 build_info: Optional[updater.BuildInfo] = None):
+        """
+        初始化更新提醒窗
+
+        Args:
+            result: 检查结果（应带 ``update_available=True``）
+            settings: 更新设置（默认从 history/update.json 读取）
+            build_info: 构建形态（默认探测 TUI 构建）
+        """
+        super().__init__()
+        self._result = result
+        self._settings = settings if settings is not None else updater.UpdateSettings.load()
+        self._build_info = build_info if build_info is not None else updater.detect_build_info('tui')
+        self._asset = updater.update_asset_for(result, self._build_info)
+        self._version = result.latest_version
+        self._package_path: Optional[Path] = None
+        self._downloading = False
+        self._apply_after_download = False
+        self._applying = False
+        self._decided = False
+
+    def compose(self) -> ComposeResult:
+        """版本对比 / 发布说明 / 更新包状态 + 进度 + 动作按钮"""
+        latest = self._result.latest
+        version = self._version
+        published = latest.published_at[:10] if latest is not None and latest.published_at else ''
+        subtitle = t('当前版本 v{version}', 'Current version v{version}',
+                     version=self._result.current_version)
+        if published:
+            subtitle = f'{subtitle} · ' + t('发布于 {date}', 'published {date}', date=published)
+        notes = (latest.notes if latest is not None else '').strip()
+        if not notes:
+            notes = t('该版本没有提供更新说明。', 'This release has no notes.')
+        with Vertical(id='update-box'):
+            yield Static(
+                t('发现新版本 v{version}', 'New version v{version} available', version=version),
+                classes='title',
+            )
+            yield Static(subtitle, id='update-subtitle')
+            with VerticalScroll(id='update-notes-scroll'):
+                yield Static(notes, id='update-notes')
+            yield Static(self._package_hint(), id='update-package')
+            yield ProgressBar(total=100, show_eta=False, id='update-progress')
+            with Horizontal(classes='button-row'):
+                yield Button(t('立即更新', 'Update now'), variant='primary', id='update-apply')
+                yield Button(t('下次再说', 'Later'), id='update-later')
+                yield Button(t('不再提醒', 'Never remind'), id='update-never')
+                yield Button(t('打开下载页', 'Open download page'), id='update-page')
+
+    def on_mount(self) -> None:
+        """挂载后隐藏进度条、按设置决定是否自动下载更新包"""
+        try:
+            self.query_one('#update-progress', ProgressBar).display = False
+        except NoMatches:
+            logger.debug('更新窗进度条尚未挂载')
+        self._refresh_actions()
+        self._maybe_auto_download()
+
+    # ---------------- 更新包状态 ----------------
+
+    def _package_hint(self) -> str:
+        """更新包说明（源码运行 / 匹配包名与大小 / 无匹配包）"""
+        if self._build_info.is_source:
+            return t('更新包：源码运行', 'Package: source run')
+        if self._asset is None:
+            return t('更新包：无匹配项', 'Package: no matching asset')
+        size = updater.format_bytes(self._asset.size) if self._asset.size else t('未知大小', 'unknown size')
+        return t('更新包：{name}（{size}）', 'Package: {name} ({size})',
+                 name=self._asset.name, size=size)
+
+    def _set_status(self, text: str) -> None:
+        """
+        更新包状态行
+
+        Args:
+            text: 状态文案
+        """
+        try:
+            self.query_one('#update-package', Static).update(text)
+        except NoMatches:
+            logger.debug('更新窗状态行尚未挂载')
+
+    def _refresh_actions(self) -> None:
+        """按浏览器模式 / 下载状态刷新「立即更新」按钮文案与可用性"""
+        browser_mode = self._browser_mode()
+        try:
+            button = self.query_one('#update-apply', Button)
+        except NoMatches:
+            logger.debug('更新窗更新按钮尚未挂载')
+            return
+        if browser_mode:
+            button.label = t('打开下载页', 'Open download page')
+            button.disabled = False
+        elif self._package_path is not None:
+            button.label = t('立即更新', 'Update now')
+            button.disabled = False
+        elif self._downloading:
+            button.label = t('下载中…', 'Downloading…')
+            button.disabled = True
+        else:
+            button.label = t('下载并更新', 'Download and update')
+            button.disabled = False
+
+    def _browser_mode(self) -> bool:
+        """是否只能通过浏览器手动更新（浏览器模式 / 源码运行 / 无匹配包）"""
+        return bool(
+            self._settings.browser_on_update
+            or self._build_info.is_source
+            or self._asset is None
+        )
+
+    def _maybe_auto_download(self) -> None:
+        """默认设置下打开即后台下载；已有下载包直接复用"""
+        if self._applying or self._decided:
+            return
+        if self._build_info.is_source:
+            self._set_status(t(
+                '源码运行：请打开下载页手动更新，或使用 Git 拉取最新代码。',
+                'Source run: open the download page to update manually, '
+                'or pull the latest code with Git.',
+            ))
+            return
+        if self._settings.browser_on_update:
+            self._set_status(t(
+                '已设置为用浏览器打开下载页，不会自动下载更新包。',
+                'Set to open the download page in a browser; the package will not download.',
+            ))
+            return
+        if self._asset is None:
+            self._set_status(t(
+                '该版本未提供与当前程序匹配的更新包，请打开下载页手动下载。',
+                'No package matches this build; download it manually from the release page.',
+            ))
+            return
+        existing = self._settings.existing_download(self._version)
+        if existing is not None:
+            self._use_package(existing, already_saved=True)
+            return
+        if self._settings.auto_download:
+            self._start_download()
+            return
+        self._set_status(t('点击「下载并更新」获取更新包。',
+                           'Click "Download and update" to fetch the package.'))
+
+    def _use_package(self, path: Path, already_saved: bool) -> None:
+        """
+        采用已就绪的更新包（复用已下载文件 / 下载完成）
+
+        Args:
+            path: 更新包本地路径
+            already_saved: True 表示该包已在设置里记录过，无需再次落盘
+        """
+        self._package_path = Path(path)
+        try:
+            size = self._package_path.stat().st_size
+        except OSError:
+            size = 0
+        if not already_saved:
+            self._settings.remember_download(self._version, self._package_path)
+        if size:
+            self._set_status(t(
+                '更新包已就绪：{name}（{size}）',
+                'Update package ready: {name} ({size})',
+                name=self._package_path.name, size=updater.format_bytes(size),
+            ))
+        else:
+            self._set_status(t(
+                '更新包已就绪：{name}', 'Update package ready: {name}',
+                name=self._package_path.name,
+            ))
+        self._refresh_actions()
+
+    # ---------------- 下载 ----------------
+
+    def _start_download(self) -> None:
+        """启动后台下载（UI 线程只置状态并派发任务）"""
+        if self._asset is None or self._downloading:
+            return
+        self._downloading = True
+        self._set_status(t('正在下载更新包…', 'Downloading the update package…'))
+        try:
+            progress = self.query_one('#update-progress', ProgressBar)
+            progress.update(total=100, progress=0)
+            progress.display = True
+        except NoMatches:
+            logger.debug('更新窗进度条尚未挂载')
+        self._refresh_actions()
+        self._download_job()
+
+    @work(thread=True, exit_on_error=False)
+    def _download_job(self) -> None:
+        """后台：下载更新包（进度经 call_from_thread 回填）"""
+        asset = self._asset
+        if asset is None:
+            return
+        try:
+            path = updater.download_update(
+                asset,
+                progress=lambda done, total: self._deliver(
+                    self._on_download_progress, done, total),
+            )
+        except updater.UpdateCancelled:
+            self._deliver(self._on_download_failed,
+                          t('已取消下载更新包。', 'Update download cancelled.'))
+        except updater.UpdateError as exc:
+            self._deliver(self._on_download_failed, str(exc))
+        except Exception:  # noqa: BLE001 - 后台下载失败必须回报
+            logger.error('更新包下载异常', exc_info=True)
+            self._deliver(self._on_download_failed,
+                          t('下载更新包失败', 'Failed to download the update package'))
+        else:
+            self._deliver(self._on_downloaded, path)
+
+    def _deliver(self, callback, *args) -> None:
+        """
+        把后台线程结果安全投递到 UI 线程
+
+        Args:
+            callback: 在 UI 线程执行的回调
+            *args: 回调参数
+        """
+        try:
+            self.app.call_from_thread(callback, *args)
+        except (RuntimeError, AttributeError):
+            logger.debug('更新下载结果投递失败（应用可能已退出）')
+
+    def _on_download_progress(self, done: int, total: int) -> None:
+        """下载进度（UI 线程）"""
+        if not self.is_mounted:
+            return
+        try:
+            progress = self.query_one('#update-progress', ProgressBar)
+        except NoMatches:
+            return
+        if total > 0:
+            percent = max(0, min(100, int(int(done) * 100 / int(total))))
+            progress.update(total=100, progress=percent)
+            self._set_status(t(
+                '正在下载更新包… {percent}%（{done} / {total}）',
+                'Downloading the update package… {percent}% ({done} / {total})',
+                percent=percent,
+                done=updater.format_bytes(done),
+                total=updater.format_bytes(total),
+            ))
+            return
+        progress.update(total=100, progress=0)
+        self._set_status(t(
+            '正在下载更新包… {done}',
+            'Downloading the update package… {done}',
+            done=updater.format_bytes(done),
+        ))
+
+    def _on_downloaded(self, path: Path) -> None:
+        """下载完成（UI 线程）：记录路径并启用「立即更新」"""
+        self._downloading = False
+        try:
+            self._settings.remember_download(self._version, path)
+        except OSError:
+            logger.warning('记录更新包路径失败', exc_info=True)
+        if not self.is_mounted:
+            return
+        try:
+            self.query_one('#update-progress', ProgressBar).display = False
+        except NoMatches:
+            pass
+        self._use_package(Path(path), already_saved=True)
+        if self._apply_after_download:
+            self._apply_after_download = False
+            self._apply_now()
+
+    def _on_download_failed(self, message: str) -> None:
+        """下载失败 / 取消（UI 线程）"""
+        self._downloading = False
+        if not self.is_mounted:
+            return
+        try:
+            self.query_one('#update-progress', ProgressBar).display = False
+        except NoMatches:
+            pass
+        self._set_status(str(message))
+        self._refresh_actions()
+
+    # ---------------- 动作 ----------------
+
+    def _open_page(self) -> bool:
+        """
+        用系统浏览器打开 Release 页面
+
+        Returns:
+            bool: True 表示已成功交给浏览器
+        """
+        url = self._result.page_url
+        if updater.open_url(url):
+            self._set_status(t('已用系统浏览器打开下载页。',
+                               'Opened the download page in your browser.'))
+            return True
+        self._set_status(t(
+            '无法打开浏览器，请手动访问：{url}',
+            'Cannot open a browser; visit: {url}', url=url,
+        ))
+        return False
+
+    def _on_apply(self) -> None:
+        """「立即更新」：浏览器模式打开下载页，否则确保包已下载后启动更新器"""
+        if self._applying or self._decided:
+            return
+        if self._browser_mode():
+            if self._open_page():
+                self.notify(
+                    t('已打开下载页，请手动下载并安装更新',
+                      'Download page opened; please download and update manually'),
+                    title=t('更新', 'Updates'),
+                )
+            return
+        if self._package_path is not None:
+            self._apply_now()
+            return
+        self._apply_after_download = True
+        self._start_download()
+
+    def _apply_now(self) -> None:
+        """启动更新器并退出 App（脚本会等待本进程退出后替换并重启）"""
+        if self._applying or self._package_path is None:
+            return
+        self._applying = True
+        self._decided = True
+        for button_id in ('#update-apply', '#update-later', '#update-never', '#update-page'):
+            try:
+                self.query_one(button_id, Button).disabled = True
+            except NoMatches:
+                continue
+        self._set_status(t(
+            '正在启动更新程序，程序即将退出并完成更新…',
+            'Starting the updater; the app will exit to finish updating…',
+        ))
+        try:
+            updater.apply_update(self._package_path, self._build_info, os.getpid())
+        except updater.UpdateError as exc:
+            self._applying = False
+            self._decided = False
+            self._set_status(str(exc))
+            self._refresh_actions()
+            self.notify(
+                t('更新失败：{error}', 'Update failed: {error}', error=exc),
+                severity='error',
+                title=t('更新失败', 'Update failed'),
+            )
+            return
+        logger.info('已启动更新程序，退出 TUI 以完成更新')
+        self.app.exit()
+
+    def _mark_session_skipped(self) -> None:
+        """会话级去重：同一版本本次会话不再自动提醒"""
+        marker = getattr(self.app, '_mark_update_skipped', None)
+        if callable(marker):
+            marker(self._version)
+
+    def action_later(self) -> None:
+        """「下次再说」/ Esc：本次会话不再提醒，不退出 App"""
+        if self._decided:
+            return
+        self._decided = True
+        self._mark_session_skipped()
+        self.dismiss(None)
+
+    def action_never(self) -> None:
+        """「不再提醒」：永久忽略该版本"""
+        if self._decided:
+            return
+        self._decided = True
+        self._settings.ignore_version(self._version)
+        self._mark_session_skipped()
+        self.dismiss(None)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """按钮 → 对应动作"""
+        mapping = {
+            'update-apply': self._on_apply,
+            'update-later': self.action_later,
+            'update-never': self.action_never,
+            'update-page': self._open_page,
+        }
+        action = mapping.get(event.button.id or '')
+        if action is not None:
+            action()
+
+
 # ==================== 主应用 ====================
 
 
@@ -341,15 +1060,19 @@ class MediaConverterTUI(App):
         ('d', 'detect_crop', t('检测黑边', 'Detect crop')),
         ('f', 'focus_filter', t('过滤结果', 'Filter results')),
         ('r', 'refresh_history', t('刷新历史', 'Refresh history')),
+        ('f1', 'about', t('关于', 'About')),
         ('q', 'quit', t('退出', 'Quit')),
     ]
 
-    def __init__(self, converter: Optional[MediaConverter] = None):
+    def __init__(self, converter: Optional[MediaConverter] = None,
+                 update_settings: Optional[updater.UpdateSettings] = None):
         """
         初始化应用
 
         Args:
             converter: 可注入的转换器（测试用）；None 时新建一个
+            update_settings: 可注入的更新设置（测试用）；None 时读取
+                ``history/update.json``（与 GUI 共用同一份偏好）
         """
         super().__init__()
         # 先静音控制台日志，再创建 converter：Textual 启动空窗期产生的日志
@@ -377,6 +1100,16 @@ class MediaConverterTUI(App):
         self._runtime_ready = False
         # 是否正在通过 winget 安装 FFmpeg（安装期间禁止起转换任务）
         self._installing_ffmpeg = False
+        # 更新设置（history/update.json，与 GUI 共用）与构建形态（决定更新包类型）
+        self._update_settings = (
+            update_settings if update_settings is not None
+            else updater.UpdateSettings.load()
+        )
+        self._build_info = updater.detect_build_info('tui')
+        # 同一版本在一次会话内只自动提醒一次（「下次再说」也记在这里）
+        self._notified_versions: set[str] = set()
+        # 自动检查每会话最多触发一次（避免安装 FFmpeg 后重新初始化时重复请求）
+        self._auto_check_started = False
 
     # ---------------- 布局 ----------------
 
@@ -773,6 +1506,7 @@ class MediaConverterTUI(App):
                 src=source_text, path=result.get('ffmpeg') or '?',
             ))
             self._write_gpu_report(result)
+            self._maybe_auto_check_update()
             return
 
         self._set_text('#phase', t(
@@ -784,6 +1518,81 @@ class MediaConverterTUI(App):
             title=t('初始化失败', 'Initialization failed'),
         )
         self._maybe_prompt_install()
+        self._maybe_auto_check_update()
+
+    # ---------------- 自动检查更新 ----------------
+
+    def _maybe_auto_check_update(self) -> None:
+        """初始化完成后按「设置开关 + 24h 节流」静默检查更新（每会话一次）"""
+        if self._auto_check_started:
+            return
+        if not updater.should_auto_check(self._update_settings):
+            return
+        self._auto_check_started = True
+        self._auto_update_job()
+
+    @work(thread=True, exit_on_error=False)
+    def _auto_update_job(self) -> None:
+        """后台：检查更新（失败静默，只写 debug 日志）"""
+        try:
+            result = updater.check_for_update(current_version=APP_VERSION)
+        except Exception:  # noqa: BLE001 - 自动检查失败不能拖垮 TUI
+            logger.debug('自动检查更新异常', exc_info=True)
+            return
+        self._deliver(self._on_auto_update_result, result)
+
+    def _on_auto_update_result(self, result: object) -> None:
+        """自动检查结果（UI 线程）：空闲时弹更新窗，否则降级为通知"""
+        if not isinstance(result, updater.UpdateCheckResult):
+            return
+        if not result.ok:
+            logger.debug('自动检查更新失败: %s', result.error)
+            return
+        self._update_settings.mark_checked()
+        if not result.update_available or result.latest is None:
+            return
+        version = result.latest_version
+        if self._update_settings.is_ignored(version):
+            return
+        if version in self._notified_versions:
+            return
+        self._notified_versions.add(version)
+        if self._can_prompt_update():
+            self.push_screen(UpdateModal(result, self._update_settings, self._build_info))
+            return
+        self.notify(
+            t('发现新版本 {v}，按 F1 查看', 'New version {v} found; press F1', v=version),
+            severity='information',
+            title=t('更新', 'Updates'),
+            timeout=10,
+        )
+
+    def _can_prompt_update(self) -> bool:
+        """
+        当前是否适合直接弹更新窗
+
+        其它模态窗开着 / 正在转换 / 正在安装 FFmpeg 时只能降级为通知，
+        避免打断已有流程。
+
+        Returns:
+            bool: True 表示可以推 UpdateModal
+        """
+        return bool(
+            len(self.screen_stack) <= 1
+            and not self._busy
+            and not self._installing_ffmpeg
+        )
+
+    def _mark_update_skipped(self, version: object) -> None:
+        """
+        会话级去重：同一版本本次会话不再自动提醒（「下次再说」/ Esc）
+
+        Args:
+            version: 版本号
+        """
+        text = str(version or '').strip()
+        if text:
+            self._notified_versions.add(text)
 
     @staticmethod
     def _gpu_summary(result: Dict) -> Tuple[str, bool]:
@@ -1052,6 +1861,12 @@ class MediaConverterTUI(App):
         self._load_history_rows()
         self.notify(t('历史记录已刷新', 'History refreshed'),
                     title=t('结果', 'Results'))
+
+    def action_about(self) -> None:
+        """打开关于窗（F1）；已有模态窗时不叠加"""
+        if len(self.screen_stack) > 1:
+            return
+        self.push_screen(AboutModal(self._update_settings, self._build_info))
 
     def action_quit(self) -> None:
         """退出（任务进行中先要求取消，避免遗留 ffmpeg 进程）"""

@@ -1,0 +1,330 @@
+"""关于对话框：作者信息、项目仓库、许可证、构建类型与检查更新设置。
+
+布局遵循 WinUI 3 / Fluent 规范：24px 页面边距、16px 卡片间距、
+1px 描边卡片（``Card``）、32epx 控件高度、强调色只用于主操作；
+所有颜色来自 QSS token，不在控件里写死颜色。
+"""
+import logging
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QIcon
+from PyQt6.QtWidgets import (
+    QCheckBox, QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget,
+)
+
+from core import updater
+from core.constants import (
+    APP_AUTHOR, APP_LICENSE, APP_RELEASES_URL, APP_REPO_URL, APP_VERSION,
+)
+from gui import design as D
+from gui.widgets.card import Card
+from gui.workers.update_worker import UpdateCheckWorker, stop_worker
+
+logger = logging.getLogger('MediaConverter')
+
+_ICON_PATH = Path(__file__).parent.parent.parent / "ico" / "Miku.ico"
+
+
+class AboutDialog(QDialog):
+    """关于 / 更新设置对话框。
+
+    手动「检查更新」在本对话框内完成并就地显示结果；
+    发现新版本时通过 :attr:`update_details_requested` 交给主窗口打开更新提醒窗口。
+    """
+
+    update_details_requested = pyqtSignal(object)   # updater.UpdateCheckResult
+
+    def __init__(self, parent=None, current_version: str = APP_VERSION,
+                 build_info=None, settings=None):
+        super().__init__(parent)
+        self.setWindowTitle("关于 MediaConverter")
+        self.setMinimumWidth(580)
+        self.resize(600, 600)
+        self.setWindowModality(Qt.WindowModality.ApplicationModal)
+
+        self._current_version = current_version
+        self._build_info = build_info or updater.detect_build_info('gui')
+        self._settings = settings or updater.UpdateSettings.load()
+        self._check_worker = None
+        self._latest_result = None
+        self._init_ui()
+        self._refresh_update_status()
+
+    # ══════════════════════════════════════════════════════
+    #  UI
+    # ══════════════════════════════════════════════════════
+    def _init_ui(self):
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(D.PAGE_MARGIN, D.PAGE_MARGIN,
+                                  D.PAGE_MARGIN, D.PAGE_MARGIN)
+        layout.setSpacing(D.SPACE_LG)
+
+        # ── 头部：图标 + 名称 + 版本 / 构建类型 ──
+        header = QHBoxLayout()
+        header.setSpacing(D.SPACE_MD)
+        self.icon_label = QLabel()
+        self.icon_label.setFixedSize(56, 56)
+        self.icon_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        if _ICON_PATH.exists():
+            self.icon_label.setPixmap(QIcon(str(_ICON_PATH)).pixmap(56, 56))
+        header.addWidget(self.icon_label)
+
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+        self.app_title = QLabel("MediaConverter")
+        self.app_title.setObjectName("appTitle")
+        title_col.addWidget(self.app_title)
+        self.subtitle_label = QLabel(f"v{self._current_version} · {self._build_kind_text()}")
+        self.subtitle_label.setObjectName("pageSubtitle")
+        title_col.addWidget(self.subtitle_label)
+        header.addLayout(title_col, 1)
+        layout.addLayout(header)
+
+        # ── 作者 / 仓库 / 许可 ──
+        about_card = Card("关于作者", APP_LICENSE)
+        self.author_value = self._add_info_row(about_card, "作者", APP_AUTHOR)
+        self.repo_value = self._add_info_row(about_card, "项目仓库", APP_REPO_URL,
+                                             selectable=True)
+        self.license_value = self._add_info_row(about_card, "许可证", APP_LICENSE)
+        self._add_info_row(about_card, "版权",
+                           f"Copyright © 2026 {APP_AUTHOR} · {APP_LICENSE}")
+        layout.addWidget(about_card)
+
+        # ── 更新：状态 + 检查 + 设置 ──
+        update_card = Card("更新", "GitHub Release")
+        self.status_label = QLabel()
+        self.status_label.setObjectName("dialogValue")
+        self.status_label.setWordWrap(True)
+        self.status_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse)
+        update_card.add(self.status_label)
+
+        self.last_check_label = QLabel()
+        self.last_check_label.setObjectName("dialogHint")
+        update_card.add(self.last_check_label)
+
+        action_row = QHBoxLayout()
+        action_row.setSpacing(D.SPACE_SM)
+        self.btn_check = QPushButton("检查更新")
+        self.btn_check.setObjectName("primaryBtn")
+        self.btn_check.setFixedHeight(D.H_BUTTON)
+        self.btn_check.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_check.clicked.connect(self._start_check)
+        action_row.addWidget(self.btn_check)
+
+        self.btn_view_update = QPushButton("查看更新")
+        self.btn_view_update.setFixedHeight(D.H_BUTTON)
+        self.btn_view_update.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_view_update.clicked.connect(self._on_view_update)
+        action_row.addWidget(self.btn_view_update)
+        self.btn_view_update.setVisible(False)
+        action_row.addStretch()
+        update_card.add_layout(action_row)
+
+        self.chk_auto_check = QCheckBox("启动时自动检查更新")
+        self.chk_auto_check.setToolTip("默认开启；每 24 小时最多自动检查一次")
+        self.chk_auto_download = QCheckBox("发现新版本后自动下载更新包")
+        self.chk_auto_download.setToolTip(
+            "安装版下载 setup.exe，便携版下载 zip 更新包；下载完成后由更新器重启生效")
+        self.chk_browser = QCheckBox("检测到更新时用浏览器打开下载页")
+        self.chk_browser.setToolTip("开启后不再自动下载，点击「立即更新」时打开 Release 页面")
+        for chk in (self.chk_auto_check, self.chk_auto_download, self.chk_browser):
+            chk.setCursor(Qt.CursorShape.PointingHandCursor)
+            update_card.add(chk)
+
+        self.ignored_row = QWidget()
+        ignored_layout = QHBoxLayout(self.ignored_row)
+        ignored_layout.setContentsMargins(0, 0, 0, 0)
+        ignored_layout.setSpacing(D.SPACE_SM)
+        self.ignored_label = QLabel()
+        self.ignored_label.setObjectName("dialogHint")
+        ignored_layout.addWidget(self.ignored_label, 1)
+        self.btn_restore = QPushButton("恢复提醒")
+        self.btn_restore.setObjectName("ghostBtn")
+        self.btn_restore.setFixedHeight(D.H_BUTTON)
+        self.btn_restore.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_restore.clicked.connect(self._on_restore_ignored)
+        ignored_layout.addWidget(self.btn_restore)
+        update_card.add(self.ignored_row)
+        self.ignored_row.setVisible(False)
+        layout.addWidget(update_card)
+
+        layout.addStretch()
+
+        # ── 底部按钮 ──
+        footer = QHBoxLayout()
+        footer.setSpacing(D.SPACE_SM)
+        self.btn_repo = QPushButton("打开仓库")
+        self.btn_repo.setObjectName("ghostBtn")
+        self.btn_repo.setFixedHeight(D.H_BUTTON)
+        self.btn_repo.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_repo.clicked.connect(lambda: updater.open_url(APP_REPO_URL))
+        footer.addWidget(self.btn_repo)
+
+        self.btn_releases = QPushButton("打开下载页")
+        self.btn_releases.setObjectName("ghostBtn")
+        self.btn_releases.setFixedHeight(D.H_BUTTON)
+        self.btn_releases.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_releases.clicked.connect(lambda: updater.open_url(APP_RELEASES_URL))
+        footer.addWidget(self.btn_releases)
+        footer.addStretch()
+
+        self.btn_close = QPushButton("关闭")
+        self.btn_close.setObjectName("ghostBtn")
+        self.btn_close.setFixedHeight(D.H_BUTTON)
+        self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_close.clicked.connect(self.accept)
+        footer.addWidget(self.btn_close)
+        layout.addLayout(footer)
+
+        # 初始化开关状态（先连接信号再赋值会写盘，这里先赋值后连接）
+        self.chk_auto_check.setChecked(self._settings.auto_check)
+        self.chk_auto_download.setChecked(self._settings.auto_download)
+        self.chk_browser.setChecked(self._settings.browser_on_update)
+        self.chk_auto_download.setEnabled(not self._settings.browser_on_update)
+        self.chk_auto_check.toggled.connect(self._on_setting_changed)
+        self.chk_auto_download.toggled.connect(self._on_setting_changed)
+        self.chk_browser.toggled.connect(self._on_setting_changed)
+
+    def _add_info_row(self, card: Card, label: str, value: str,
+                      selectable: bool = False) -> QLabel:
+        row = QHBoxLayout()
+        row.setSpacing(D.SPACE_MD)
+        key = QLabel(label)
+        key.setObjectName("fieldLabel")
+        key.setFixedWidth(80)
+        key.setAlignment(Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft)
+        row.addWidget(key)
+        val = QLabel(value)
+        val.setObjectName("dialogValue")
+        val.setWordWrap(True)
+        if selectable:
+            val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            val.setCursor(Qt.CursorShape.IBeamCursor)
+        row.addWidget(val, 1)
+        card.add_layout(row)
+        return val
+
+    def _build_kind_text(self) -> str:
+        if self._build_info.is_source:
+            return "源码运行"
+        kind = "安装版" if self._build_info.installed else "便携版"
+        variant = "Full（内置 FFmpeg）" if self._build_info.variant == "full" \
+            else "Slim（本机 FFmpeg）"
+        return f"{kind} · {variant}"
+
+    # ══════════════════════════════════════════════════════
+    #  设置
+    # ══════════════════════════════════════════════════════
+    def _on_setting_changed(self, _checked: bool = False):
+        self._settings.auto_check = self.chk_auto_check.isChecked()
+        self._settings.auto_download = self.chk_auto_download.isChecked()
+        self._settings.browser_on_update = self.chk_browser.isChecked()
+        # 浏览器模式不自动下载；保留用户原来的自动下载勾选值
+        self.chk_auto_download.setEnabled(not self._settings.browser_on_update)
+        self._settings.save()
+
+    def _on_restore_ignored(self):
+        previous = self._settings.ignored_version
+        self._settings.clear_ignored_version()
+        self._refresh_ignored_row()
+        if previous:
+            self.status_label.setText(f"已恢复 v{previous} 的更新提醒")
+        self.btn_view_update.setVisible(
+            bool(self._latest_result is not None
+                 and self._latest_result.update_available))
+
+    # ══════════════════════════════════════════════════════
+    #  检查更新
+    # ══════════════════════════════════════════════════════
+    def _start_check(self):
+        if self._check_worker is not None and self._check_worker.isRunning():
+            return
+        self.btn_check.setEnabled(False)
+        self.btn_check.setText("正在检查…")
+        self.status_label.setText("正在检查更新…")
+        worker = UpdateCheckWorker(self._current_version)
+        worker.checked.connect(self._on_checked)
+        worker.finished.connect(worker.deleteLater)
+        self._check_worker = worker
+        worker.start()
+
+    def _on_checked(self, result):
+        self._check_worker = None
+        self.btn_check.setEnabled(True)
+        self.btn_check.setText("检查更新")
+        if not isinstance(result, updater.UpdateCheckResult):
+            return
+        self._latest_result = result
+        if result.ok:
+            # 只有成功检查才写节流时间：网络失败时下次启动会重试
+            self._settings.mark_checked()
+        self._refresh_update_status()
+
+    def set_check_result(self, result):
+        """主窗口自动检查完成后同步结果（避免关于窗显示过期状态）。"""
+        if not isinstance(result, updater.UpdateCheckResult):
+            return
+        self._latest_result = result
+        self._refresh_update_status()
+
+    def _refresh_update_status(self):
+        last = updater.format_check_time(self._settings.last_check)
+        self.last_check_label.setText(
+            f"上次检查：{last}" if last else "尚未检查过更新")
+        result = self._latest_result
+        if result is None:
+            self.status_label.setText("检查 GitHub 上的最新版本。")
+            self.btn_view_update.setVisible(False)
+        elif not result.ok:
+            self.status_label.setText(f"检查失败：{result.error}")
+            self.btn_view_update.setVisible(False)
+        elif result.update_available:
+            version = result.latest_version
+            if self._settings.is_ignored(version):
+                self.status_label.setText(
+                    f"发现新版本 v{version}（已忽略本次更新提醒）")
+                self.btn_view_update.setVisible(False)
+            else:
+                self.status_label.setText(
+                    f"发现新版本 v{version}，当前版本 v{self._current_version}")
+                self.btn_view_update.setVisible(True)
+        else:
+            self.status_label.setText(f"已是最新版本（v{self._current_version}）")
+            self.btn_view_update.setVisible(False)
+        self._refresh_ignored_row()
+
+    def _refresh_ignored_row(self):
+        ignored = self._settings.ignored_version
+        self.ignored_row.setVisible(bool(ignored))
+        if ignored:
+            self.ignored_label.setText(
+                f"已忽略 v{ignored} 的更新提醒，更高版本仍会提醒。")
+
+    def _on_view_update(self):
+        if self._latest_result is not None and self._latest_result.update_available:
+            self.update_details_requested.emit(self._latest_result)
+
+    # ══════════════════════════════════════════════════════
+    #  生命周期
+    # ══════════════════════════════════════════════════════
+    def cleanup(self):
+        """关闭前安全停止检查线程（主窗口 closeEvent 也会调用）。"""
+        worker = self._check_worker
+        self._check_worker = None
+        if worker is not None:
+            try:
+                worker.checked.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            stop_worker(worker, wait_ms=800)
+
+    def closeEvent(self, event):
+        self.cleanup()
+        event.accept()
+
+    def done(self, result: int):
+        """按钮 / Esc / 关闭统一走这里：先停后台线程，再关闭窗口。"""
+        self.cleanup()
+        super().done(result)

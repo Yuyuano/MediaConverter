@@ -13,21 +13,25 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QStackedWidget, QMessageBox, QLabel,
+    QStackedWidget, QMessageBox, QLabel, QApplication,
 )
-from PyQt6.QtCore import Qt
+from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 
 from core.converter import MediaConverter
 from core.constants import APP_VERSION, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core import ffmpeg_setup
+from core import updater
 from gui import anim
 from gui import design as D
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
 from gui.pages.convert_page import ConvertPage
+from gui.dialogs.about_dialog import AboutDialog
+from gui.dialogs.update_dialog import UpdateDialog
 from gui.workers.detect_worker import DetectWorker
 from gui.workers.install_ffmpeg_worker import InstallFFmpegWorker
+from gui.workers.update_worker import UpdateCheckWorker, stop_worker
 
 logger = logging.getLogger('MediaConverter')
 
@@ -64,7 +68,7 @@ def _fmt_to_media_type(fmt: str) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, theme_mgr=None):
+    def __init__(self, theme_mgr=None, update_settings=None):
         super().__init__()
         self._theme_mgr = theme_mgr
         self.setWindowTitle(f"MediaConverter v{APP_VERSION} — 媒体格式转换工具")
@@ -82,10 +86,23 @@ class MainWindow(QMainWindow):
         self._gpu_warning_logged = False   # 「硬件存在但不可用」警告只写一次
         self._gpu_advice_shown = False     # 建议逐行写入日志面板只写一次
         self._user_collapsed = False       # 用户手动折叠过导航就不自动展开
+        # ── 关于 / 更新 ──
+        self._update_settings = update_settings or updater.UpdateSettings.load()
+        self._build_info = updater.detect_build_info('gui')
+        self._update_check_worker = None
+        self._about_dialog = None
+        self._update_dialog = None
+        self._session_skipped_versions = set()
         self._init_ui()
         self._connect_signals()
         self._install_shortcuts()
         self._start_gpu_detect()
+        # 启动后稍等主界面稳定再静默检查更新（默认开启，24h 节流）。
+        # 用带父对象的 QTimer：窗口关闭后定时器随窗口销毁，不会回调已析构的窗口。
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setSingleShot(True)
+        self._update_check_timer.timeout.connect(self._auto_check_updates)
+        self._update_check_timer.start(2500)
 
     # ══════════════════════════════════════════════════════
     #  UI
@@ -134,6 +151,7 @@ class MainWindow(QMainWindow):
         self.sidebar.page_changed.connect(self._on_page_changed)
         self.sidebar.theme_toggle_requested.connect(self._toggle_theme)
         self.sidebar.collapse_toggled.connect(self._on_collapse_toggled)
+        self.sidebar.about_requested.connect(self._open_about)
         for mt, page in self.pages.items():
             page.status_message.connect(self._set_status)
             page.conversion_done.connect(self.history_table.refresh)
@@ -144,6 +162,9 @@ class MainWindow(QMainWindow):
             sc = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self)
             sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
             sc.activated.connect(lambda idx=i: self.sidebar.set_active(idx))
+        sc_about = QShortcut(QKeySequence("F1"), self)
+        sc_about.setContext(Qt.ShortcutContext.ApplicationShortcut)
+        sc_about.activated.connect(self._open_about)
 
     # ── 状态栏 ──
     def _set_status(self, msg: str):
@@ -333,6 +354,168 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "FFmpeg 已安装但初始化失败，请重启程序。")
 
     # ══════════════════════════════════════════════════════
+    #  关于 / 更新
+    # ══════════════════════════════════════════════════════
+    def _open_about(self):
+        dialog = self._about_dialog
+        if dialog is not None:
+            try:
+                dialog.raise_()
+                dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._about_dialog = None
+        dialog = AboutDialog(
+            self, current_version=APP_VERSION,
+            build_info=self._build_info, settings=self._update_settings)
+        dialog.update_details_requested.connect(self._show_update_dialog)
+        dialog.finished.connect(lambda _=0, d=dialog: self._clear_about_dialog(d))
+        self._about_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _clear_about_dialog(self, dialog):
+        if self._about_dialog is dialog:
+            self._about_dialog = None
+        try:
+            dialog.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _auto_check_updates(self):
+        """启动后静默检查更新：默认开启，24h 节流，失败不打扰用户。"""
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        if not updater.should_auto_check(self._update_settings):
+            return
+        worker = UpdateCheckWorker(APP_VERSION)
+        worker.checked.connect(self._on_update_checked)
+        worker.finished.connect(worker.deleteLater)
+        self._update_check_worker = worker
+        worker.start()
+
+    def _on_update_checked(self, result):
+        self._update_check_worker = None
+        if not isinstance(result, updater.UpdateCheckResult):
+            return
+        if not result.ok:
+            # 失败不写节流时间：下次启动会重新尝试，且不打扰用户
+            logger.debug(f"自动检查更新失败: {result.error}")
+            return
+        self._update_settings.mark_checked()
+        if self._about_dialog is not None:
+            try:
+                self._about_dialog.set_check_result(result)
+            except RuntimeError:
+                self._about_dialog = None
+        if not result.update_available:
+            return
+        version = result.latest_version
+        if self._update_settings.is_ignored(version):
+            return
+        if version in self._session_skipped_versions:
+            return
+        # 已有其它模态窗（FFmpeg 安装询问等）时不叠加弹窗，改为状态栏提示
+        if QApplication.activeModalWidget() is not None:
+            self._set_status(f"发现新版本 v{version}，可在「关于」中查看")
+            return
+        self._set_status(f"发现新版本 v{version}")
+        self._show_update_dialog(result)
+
+    def _show_update_dialog(self, result):
+        if not isinstance(result, updater.UpdateCheckResult) or not result.update_available:
+            return
+        dialog = self._update_dialog
+        if dialog is not None:
+            try:
+                dialog.raise_()
+                dialog.activateWindow()
+                return
+            except RuntimeError:
+                self._update_dialog = None
+        dialog = UpdateDialog(
+            result, build_info=self._build_info,
+            settings=self._update_settings, parent=self)
+        version = result.latest_version
+        dialog.apply_requested.connect(self._apply_update)
+        dialog.later_requested.connect(lambda v=version: self._on_update_later(v))
+        dialog.never_requested.connect(self._on_update_never)
+        dialog.finished.connect(lambda _=0, d=dialog: self._clear_update_dialog(d))
+        self._update_dialog = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _clear_update_dialog(self, dialog):
+        if self._update_dialog is dialog:
+            self._update_dialog = None
+        try:
+            dialog.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _on_update_later(self, version: str):
+        self._session_skipped_versions.add(version)
+        self._set_status(f"已稍后提醒：v{version}")
+
+    def _on_update_never(self, version: str):
+        self._set_status(f"已忽略 v{version} 的更新提醒")
+
+    def _apply_update(self, package_path: str):
+        """启动更新器；安装版静默安装，便携版解压覆盖后重启。"""
+        try:
+            updater.apply_update(package_path, self._build_info, os.getpid())
+        except updater.UpdateError as exc:
+            logger.warning(f"启动更新失败: {exc}")
+            if self._update_dialog is not None:
+                try:
+                    self._update_dialog.reset_after_apply_failure(str(exc))
+                except RuntimeError:
+                    pass
+            QMessageBox.warning(self, "更新失败", str(exc))
+            return
+        self._set_status("正在更新，程序即将重启…")
+        QTimer.singleShot(400, self._quit_for_update)
+
+    def _quit_for_update(self):
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    def _cleanup_update_ui(self):
+        timer = getattr(self, '_update_check_timer', None)
+        if timer is not None:
+            try:
+                timer.stop()
+            except RuntimeError:
+                pass
+        about = self._about_dialog
+        update = self._update_dialog
+        self._about_dialog = None
+        self._update_dialog = None
+        for dialog in (about, update):
+            if dialog is None:
+                continue
+            try:
+                dialog.cleanup()
+            except (RuntimeError, AttributeError):
+                pass
+            try:
+                dialog.close()
+            except RuntimeError:
+                pass
+        worker = self._update_check_worker
+        self._update_check_worker = None
+        if worker is not None:
+            try:
+                worker.checked.disconnect()
+            except (TypeError, RuntimeError):
+                pass
+            stop_worker(worker, wait_ms=800)
+
+    # ══════════════════════════════════════════════════════
     #  导航
     # ══════════════════════════════════════════════════════
     def _on_page_changed(self, idx: int):
@@ -371,6 +554,7 @@ class MainWindow(QMainWindow):
         self._set_status(f"已加载历史文件: {Path(filepath).name}")
 
     def closeEvent(self, event):
+        self._cleanup_update_ui()
         for conv in self._converters.values():
             conv.cleanup()
         try:

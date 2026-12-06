@@ -113,6 +113,12 @@ QLabel#pageTitle {{
     font-weight: 600;
     background-color: transparent;
 }}
+QLabel#appTitle {{
+    color: {text};
+    font-size: 24px;
+    font-weight: 600;
+    background-color: transparent;
+}}
 QLabel#pageSubtitle {{
     color: {text_secondary};
     font-size: 12px;

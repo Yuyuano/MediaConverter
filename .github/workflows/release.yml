@@ -72,18 +72,57 @@ jobs:
         # pack_release.py 与本地手工发版共用同一套命名 / 压缩逻辑（zip 内保留产物目录）
         run: python pack_release.py
 
+      - name: 编译安装包（Inno Setup，未安装则跳过）
+        # runner 上默认没有 Inno Setup：能找到 ISCC.exe 就编译 setup.exe，
+        # 找不到只告警并跳过，便携版 zip 仍照常产出，不影响发版。
+        shell: pwsh
+        run: |
+          $candidates = @(
+            'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
+            'C:\Program Files\Inno Setup 6\ISCC.exe',
+            'C:\Program Files (x86)\Inno Setup 7\ISCC.exe',
+            'C:\Program Files\Inno Setup 7\ISCC.exe'
+          )
+          $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          if (-not $iscc) {
+            # windows-latest 默认没有 Inno Setup：用 Chocolatey 装一份，保证 Release 里有 setup.exe
+            # （安装版自动更新依赖它）。choco 失败时不阻塞发版，仍继续产出便携版 zip。
+            Write-Host '未找到 ISCC.exe，尝试通过 Chocolatey 安装 Inno Setup...'
+            choco install innosetup --no-progress -y
+            $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
+          }
+          if (-not $iscc) {
+            Write-Warning '未找到 ISCC.exe（Inno Setup 不可用），跳过安装包编译；本次只产出便携版 zip'
+            exit 0
+          }
+          Write-Host "使用 ISCC: $iscc"
+          python build_installer.py --iscc "$iscc"
+          if ($LASTEXITCODE -ne 0) { throw "build_installer.py 执行失败（退出码 $LASTEXITCODE）" }
+
       - name: 列出发布包
         shell: pwsh
         run: |
           Get-ChildItem dist-release -Filter *.zip |
             Select-Object Name, @{ n = '大小(MB)'; e = { [math]::Round($_.Length / 1MB, 1) } } |
             Format-Table -AutoSize
+          $installers = @(Get-ChildItem dist-release\installer -Filter *.exe -ErrorAction SilentlyContinue)
+          if ($installers.Count -gt 0) {
+            $installers |
+              Select-Object Name, @{ n = '大小(MB)'; e = { [math]::Round($_.Length / 1MB, 1) } } |
+              Format-Table -AutoSize
+          } else {
+            Write-Host '未生成安装包（runner 上没有 Inno Setup）'
+          }
 
       - name: 上传 Actions 产物（保留 14 天）
         uses: actions/upload-artifact@v7
         with:
           name: MediaConverter-v${{ steps.ver.outputs.version }}
-          path: dist-release/*.zip
+          # 便携版 zip + 安装版 setup.exe（没有 Inno Setup 时 exe 不存在，忽略而不是失败）
+          path: |
+            dist-release/*.zip
+            dist-release/installer/*.exe
+          if-no-files-found: ignore
           retention-days: 14
 
       - name: 创建 / 更新 GitHub Release
@@ -102,14 +141,25 @@ jobs:
             Write-Warning "标签 $tag 与 core/constants.py 的 APP_VERSION ($v) 不一致，请确认是否需要同步版本号"
           }
 
+          # 发布包 = 便携版 zip + 安装版 setup.exe（runner 没有 Inno Setup 时只有 zip）
+          $files = @(Get-ChildItem dist-release -Filter *.zip) +
+                   @(Get-ChildItem dist-release\installer -Filter *.exe -ErrorAction SilentlyContinue)
+          # PowerShell 会把数组展开成多个参数；先判空，避免 gh 收到空参数列表
+          $paths = @($files.FullName)
+          if ($paths.Count -eq 0) {
+            throw '未找到任何发布包（dist-release/*.zip 或 dist-release/installer/*.exe），无法创建 Release'
+          }
+          Write-Host "待上传发布包：$($paths.Count) 个"
+          $paths | ForEach-Object { Write-Host "  $_" }
+
           # 已存在同名 Release 时改为补传文件，避免重跑失败
           gh release view $tag --json tagName 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {
             Write-Host "Release $tag 已存在，更新发布包..."
-            gh release upload $tag dist-release/*.zip --clobber
+            gh release upload $tag $paths --clobber
           } else {
             Write-Host "创建 Release $tag ..."
-            gh release create $tag dist-release/*.zip `
+            gh release create $tag $paths `
               --title "MediaConverter v$v" `
               --generate-notes
           }

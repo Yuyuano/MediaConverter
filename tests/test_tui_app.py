@@ -10,6 +10,7 @@
 因此不依赖本机是否安装 FFmpeg。
 """
 
+import os
 import sys
 import tempfile
 import threading
@@ -51,6 +52,26 @@ BOOTSTRAP_OK = {'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
                 'gpu_type': None, 'gpu_name': ''}
 BOOTSTRAP_FAIL = {'ok': False, 'ffmpeg': None, 'source': None,
                   'gpu_type': None, 'gpu_name': ''}
+
+# 更新检查环境变量闸门：本文件只测界面行为，绝不允许触发真实网络请求
+# （需要测自动检查的用例在 tests/test_tui_update.py 里显式打开并 mock 网络）
+UPDATE_ENV = 'MEDIACONVERTER_NO_UPDATE_CHECK'
+
+
+class _NoUpdateCheckCase(unittest.IsolatedAsyncioTestCase):
+    """所有用例的基类：关闭自动更新检查、固定中文界面，退出时恢复环境"""
+
+    def setUp(self):
+        self._previous_update_env = os.environ.get(UPDATE_ENV)
+        os.environ[UPDATE_ENV] = '1'
+        reset_language()
+        configure_language('zh')
+
+    def tearDown(self):
+        if self._previous_update_env is None:
+            os.environ.pop(UPDATE_ENV, None)
+        else:
+            os.environ[UPDATE_ENV] = self._previous_update_env
 
 
 class FakeConverter:
@@ -132,12 +153,8 @@ async def _wait_until(pilot, predicate, attempts=80, delay=0.05):
     return predicate()
 
 
-class TestTuiLayout(unittest.IsolatedAsyncioTestCase):
+class TestTuiLayout(_NoUpdateCheckCase):
     """布局 = Header + 左栏配置 + 右栏(进度 + 日志/结果 TabbedContent) + Footer"""
-
-    def setUp(self):
-        reset_language()
-        configure_language('zh')
 
     async def test_header_footer_and_body(self):
         async with _app() as (app, pilot, _converter):
@@ -259,17 +276,13 @@ class TestTuiLayout(unittest.IsolatedAsyncioTestCase):
         actions = {binding[1] for binding in MediaConverterTUI.BINDINGS}
         for action in (
             'convert', 'cancel', 'batch', 'preview', 'probe',
-            'detect_crop', 'focus_filter', 'refresh_history', 'quit',
+            'detect_crop', 'focus_filter', 'refresh_history', 'about', 'quit',
         ):
             self.assertIn(action, actions)
 
 
-class TestTuiInteractions(unittest.IsolatedAsyncioTestCase):
+class TestTuiInteractions(_NoUpdateCheckCase):
     """交互行为"""
-
-    def setUp(self):
-        reset_language()
-        configure_language('zh')
 
     async def test_media_type_switch(self):
         async with _app() as (app, pilot, _converter):
@@ -383,12 +396,8 @@ class TestTuiInteractions(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(app._file_info, {})
 
 
-class TestTuiFlows(unittest.IsolatedAsyncioTestCase):
+class TestTuiFlows(_NoUpdateCheckCase):
     """转换 / 批量 / 取消 / 预览 / 覆盖确认"""
-
-    def setUp(self):
-        reset_language()
-        configure_language('zh')
 
     async def test_convert_flow(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -544,12 +553,8 @@ class TestTuiFlows(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(app.query_one('#btn-cancel', Button).disabled)
 
 
-class TestTuiFfmpegSetup(unittest.IsolatedAsyncioTestCase):
+class TestTuiFfmpegSetup(_NoUpdateCheckCase):
     """FFmpeg 缺失时的检测 / 询问 / winget 安装流程"""
-
-    def setUp(self):
-        reset_language()
-        configure_language('zh')
 
     async def test_missing_ffmpeg_prompts_install_once(self):
         """本机与内置都没有时弹一次安装询问，并先落盘「已询问」"""

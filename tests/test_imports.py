@@ -93,6 +93,24 @@ class TestImports(unittest.TestCase):
         self.assertTrue(hasattr(ffmpeg_setup, 'install_ffmpeg_via_winget'))
         self.assertTrue(hasattr(ffmpeg_setup, 'should_prompt_install'))
 
+    def test_import_core_updater(self):
+        from core import updater
+        self.assertTrue(hasattr(updater, 'check_for_update'))
+        self.assertTrue(hasattr(updater, 'detect_build_info'))
+        self.assertTrue(hasattr(updater, 'UpdateSettings'))
+        self.assertTrue(hasattr(updater, 'apply_update'))
+
+    def test_import_gui_update_modules(self):
+        from gui.dialogs.about_dialog import AboutDialog
+        from gui.dialogs.update_dialog import UpdateDialog
+        from gui.workers.update_worker import (
+            UpdateCheckWorker, UpdateDownloadWorker,
+        )
+        self.assertIsNotNone(AboutDialog)
+        self.assertIsNotNone(UpdateDialog)
+        self.assertIsNotNone(UpdateCheckWorker)
+        self.assertIsNotNone(UpdateDownloadWorker)
+
     def test_import_gui_install_ffmpeg_worker(self):
         from gui.workers.install_ffmpeg_worker import InstallFFmpegWorker
         self.assertIsNotNone(InstallFFmpegWorker)

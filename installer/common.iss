@@ -2,7 +2,7 @@
 ; MediaConverter Inno Setup 公共脚本
 ; 变体脚本通过 #define 提供 APP_ID / APP_NAME / APP_EXE / APP_SRC / APP_DIR /
 ; VARIANT_KEY，再 #include 本文件；APP_VERSION 由 build_installer.py 传入
-; （ISCC /DAPP_VERSION=5.6.0），保证版本号唯一来源是 core/constants.py。
+; （ISCC /DAPP_VERSION=5.6.1），保证版本号唯一来源是 core/constants.py。
 ; ============================================================================
 
 #ifndef APP_VERSION
@@ -14,16 +14,16 @@ AppId={{{#APP_ID}}
 AppName={#APP_NAME}
 AppVersion={#APP_VERSION}
 AppVerName={#APP_NAME} {#APP_VERSION}
-AppPublisher=Yuyuano
+AppPublisher=遇缘
 AppPublisherURL=https://github.com/Yuyuano/MediaConverter
 AppSupportURL=https://github.com/Yuyuano/MediaConverter
 AppUpdatesURL=https://github.com/Yuyuano/MediaConverter/releases
-VersionInfoCompany=Yuyuano
+VersionInfoCompany=遇缘
 VersionInfoDescription={#APP_NAME} Setup
 VersionInfoProductName={#APP_NAME}
 VersionInfoProductVersion={#APP_VERSION}
 VersionInfoVersion={#APP_VERSION}.0
-VersionInfoCopyright=Copyright © 2026 Yuyuano · GPLv3
+VersionInfoCopyright=Copyright © 2026 遇缘 · GPLv3
 DefaultDirName={autopf}\{#APP_DIR}
 DefaultGroupName=MediaConverter
 DisableProgramGroupPage=yes

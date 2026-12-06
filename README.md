@@ -3,12 +3,12 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
-![Version](https://img.shields.io/badge/version-5.6.0-green.svg)
+![Version](https://img.shields.io/badge/version-5.6.1-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.6.0** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.6.1** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -50,6 +50,7 @@ MediaConverter 是 Windows 上的一体化媒体转换工具，基于 **FFmpeg**
 | 亮 / 暗主题切换 | ✅ | — | WinUI 3 token 系统 |
 | 中英双语 | — | ✅ | `MEDIACONVERTER_LANG=zh\|en` |
 | FFmpeg 检测 / 自动安装 | ✅ | ✅ | 本机优先 → winget → 内置兜底 |
+| 关于 / 检查更新 | ✅ | ✅ | 侧栏左下角「关于」/ `F1`；GitHub Release 自动检查 + 一键更新 |
 | 拖拽选择 / 缩略图预览 | ✅ | — | GUI 能力 |
 
 ### 🖥️ 安装与运行
@@ -85,30 +86,42 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 
 | 安装包 | 体积 | 说明 |
 |--------|------|------|
-| `MediaConverter-v5.6.0-full-setup.exe` | 82.1 MB | GUI · **内置 FFmpeg**，离线可用 |
-| `MediaConverter-v5.6.0-slim-setup.exe` | 26.6 MB | GUI · 本机检测 FFmpeg，缺失时 winget 自动安装 |
-| `MediaConverterTUI-v5.6.0-full-setup.exe` | 69.1 MB | TUI · **内置 FFmpeg**，终端运行 |
-| `MediaConverterTUI-v5.6.0-slim-setup.exe` | 13.6 MB | TUI · 精简包，终端运行 |
+| `MediaConverter-v5.6.1-full-setup.exe` | 82.1 MB | GUI · **内置 FFmpeg**，离线可用 |
+| `MediaConverter-v5.6.1-slim-setup.exe` | 26.6 MB | GUI · 本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-v5.6.1-full-setup.exe` | 69.1 MB | TUI · **内置 FFmpeg**，终端运行 |
+| `MediaConverterTUI-v5.6.1-slim-setup.exe` | 13.6 MB | TUI · 精简包，终端运行 |
 
 - 安装向导支持**简体中文 / English**（默认跟随系统语言）；
 - 默认**仅当前用户**安装（`%LOCALAPPDATA%\Programs`，免管理员），安装时也可切换为所有用户（`Program Files`，需管理员）；
 - 开始菜单快捷方式默认创建，桌面快捷方式可选；
 - 安装向导显示 **GPLv3** 许可协议，安装目录附带 `LICENSE`；
-- 安装后可通过 Windows「应用和功能」卸载；历史记录与日志保存在安装目录的 `history/`、`tmp/`（安装包已确保可写）。
+- 安装后可通过 Windows「应用和功能」卸载；历史记录与日志保存在安装目录的 `history/`、`tmp/`（安装包已确保可写）；
+- 安装版同样支持**自动更新**：发现新版本时下载对应的 `*-setup.exe` 并静默安装（更新设置见「关于」界面，见下文[关于与自动更新](#-关于与自动更新)）。
 
 #### 便携版（免安装）
 
 | 发布包 | 体积 | 说明 |
 |--------|------|------|
-| `MediaConverter-v5.6.0-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
-| `MediaConverter-v5.6.0-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
-| `MediaConverterTUI-v5.6.0-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
-| `MediaConverterTUI-v5.6.0-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
+| `MediaConverter-v5.6.1-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
+| `MediaConverter-v5.6.1-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-v5.6.1-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
+| `MediaConverterTUI-v5.6.1-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
 
 > Full 包内置的 FFmpeg 位于程序目录的 `_internal/` 下（PyInstaller 目录布局），程序自动识别；
 > 即使使用 Full 包，只要本机已安装 FFmpeg 仍会**优先使用本机版本**，没有时才回退到内置版本。
 > 便携版解压即用，所有配置 / 历史 / 日志都落在程序目录内，删除目录即可完全清理。
 > 下载：[Releases](https://github.com/Yuyuano/MediaConverter/releases)
+
+### 🔄 关于与自动更新
+
+侧边栏左下角的「**关于**」按钮（或按 `F1`）会打开关于界面：显示作者 **遇缘**、当前版本与**构建类型**（GUI / TUI × Full / Slim，安装版 / 便携版 / 源码运行）、仓库地址与 **GPLv3** 许可信息，并提供**更新设置**（自动检查、自动下载、是否改为用浏览器打开下载页）。
+
+- **自动检查**：默认**开启**，启动后自动查询 GitHub Release 的最新版本；同一台机器 **24 小时内最多检查一次**（节流），开关与检查记录保存在程序目录的 `history/update.json`；
+- **更新提醒**：发现新版本时弹窗提供三个选项 —— **立即更新** / **下次再说** / **不再提醒**（「不再提醒」只忽略当前版本，后续版本仍会提示）；
+- **安装版（setup.exe）**：下载对应的 `*-setup.exe`，退出程序后由更新器**静默安装**新版本并重新启动；
+- **便携版（zip）**：下载对应的 `*-<full|slim>.zip`，由程序生成的 **PowerShell 更新器**等待主进程退出后解压覆盖程序目录（**保留 `history/` 与 `tmp/`**），随后重新启动新版本；
+- **源码运行**：不替换本地文件，直接打开 GitHub Release 页面，由用户自行 `git pull`；
+- 默认**自动下载**更新包，也可在关于界面关闭；下载缓存位于 `tmp/updates/`，更新完成后自动清理。
 
 ### 🔍 FFmpeg 检测与自动安装
 
@@ -150,6 +163,7 @@ TUI 同时支持**鼠标点击**（按钮、下拉框、Tab 切换、滚动、�
 | `d` | 检测黑边并填入裁剪参数 |
 | `f` | 过滤结果表 |
 | `r` | 刷新转换历史 |
+| `F1` | 关于 / 检查更新 |
 | `q` | 退出（任务进行中会先要求取消） |
 
 ### 🌐 界面语言
@@ -196,6 +210,7 @@ MediaConverter/
 │   ├── converter.py              # 转换引擎（组合 Probe/CommandBuilder/ProgressParser）
 │   ├── ffmpeg.py                 # FFmpeg 路径查找 + GPU 检测 + SHA256 指纹校验
 │   ├── ffmpeg_setup.py           # FFmpeg 来源探测 + winget 自动安装 + 询问状态
+│   ├── updater.py                # 更新检查 / 下载 / 更新器脚本（版本比较、Release 解析、设置持久化）
 │   ├── probe.py                  # ffprobe 探测（JSON 解析 + 缓存）
 │   ├── command_builder.py        # FFmpeg 命令行构建（独立可测）
 │   ├── progress_parser.py        # 进度解析 + ETA
@@ -208,8 +223,8 @@ MediaConverter/
 │   ├── main_window.py            # 主窗口（侧边栏 + QStackedWidget + 状态栏）
 │   ├── pages/convert_page.py     # 自包含转换页（实例化 3 次：视频/图片/音频）
 │   ├── widgets/                  # 参数面板 / 文件拖拽 / 格式选择 / 进度日志 / 历史表
-│   ├── dialogs/                  # 批量 / 拼接 / 媒体信息 对话框
-│   ├── workers/                  # QThread：转换、批量、检测、裁剪、信息、拼接、安装
+│   ├── dialogs/                  # 批量 / 拼接 / 媒体信息 / 关于 / 更新提醒 对话框
+│   ├── workers/                  # QThread：转换、批量、检测、裁剪、信息、拼接、安装、更新检查
 │   ├── theme.py                  # WinUI 3 双主题 token 管理器
 │   └── styles/material.qss       # WinUI 3 QSS 模板（{token} 占位符）
 ├── tui/                          # Textual TUI 层（与 gui/ 互不 import，只共享 core/）
@@ -217,7 +232,7 @@ MediaConverter/
 │   ├── worker.py                 # 只做业务：探测 / 转换 / 批量 / 命令预览
 │   ├── log_bridge.py             # 控制台日志闸门 + logging → 日志面板桥接
 │   └── i18n.py                   # t('中文','English') 成对文案
-├── tests/                        # unittest（473 用例 / 22 文件）
+├── tests/                        # unittest（568 用例 / 25 文件）
 ├── installer/                    # Inno Setup 脚本（common.iss + 四个变体）
 ├── .github/workflows/            # CI（ci.yml）+ 发布（release.yml）
 ├── docs/screenshots/             # README 截图
@@ -229,7 +244,7 @@ MediaConverter/
 ### 🧪 测试
 
 ```bash
-# 核心 + GUI + TUI 测试（473 用例）
+# 核心 + GUI + TUI 测试（568 用例）
 .venv\Scripts\python -m unittest discover tests -v
 
 # 旧版 CLI 模块测试（19 用例）
@@ -284,7 +299,7 @@ set FFMPEG_AUTO_DOWNLOAD=true
 ```bash
 # 版本号默认取 core/constants.py 的 APP_VERSION，输出到 dist-release/
 .venv\Scripts\python pack_release.py
-.venv\Scripts\python pack_release.py --dist dist-release --version 5.6.0
+.venv\Scripts\python pack_release.py --dist dist-release --version 5.6.1
 ```
 
 ### 🧰 制作安装包（Inno Setup）
@@ -314,21 +329,21 @@ set FFMPEG_AUTO_DOWNLOAD=true
 
 | 工作流 | 触发 | 内容 |
 |--------|------|------|
-| [`ci.yml`](.github/workflows/ci.yml) | 推送到 `main`、任意 PR、手动 | `ruff check .` 静态检查 → 473 用例单元测试 + 19 用例 legacy 测试 → `build.py --dry-run` 参数自检；`main` 上有新提交时额外打包 GUI/TUI **Slim** 版验证打包链路 |
-| [`release.yml`](.github/workflows/release.yml) | 推送 `v*` 标签、手动 | 测试闸门 → 自动下载 FFmpeg 并打包 **GUI/TUI × Full/Slim** 四件套 → `pack_release.py` 压成 `MediaConverter-v<版本>-full.zip` 等 4 个包 → 创建 GitHub Release（已存在则补传更新） |
+| [`ci.yml`](.github/workflows/ci.yml) | 推送到 `main`、任意 PR、手动 | `ruff check .` 静态检查 → 568 用例单元测试 + 19 用例 legacy 测试 → `build.py --dry-run` 参数自检；`main` 上有新提交时额外打包 GUI/TUI **Slim** 版验证打包链路 |
+| [`release.yml`](.github/workflows/release.yml) | 推送 `v*` 标签、手动 | 测试闸门 → 自动下载 FFmpeg 并打包 **GUI/TUI × Full/Slim** 四件套 → `pack_release.py` 压成 `MediaConverter-v<版本>-full.zip` 等 4 个包 → 定位 `ISCC.exe`（缺失时用 Chocolatey 自动安装 Inno Setup）并 `build_installer.py` 编译 4 个 setup.exe → 创建 GitHub Release 并同时上传 zip 与 setup.exe（已存在则补传更新） |
 
 **发版流程**（版本号只改 `core/constants.py` 的 `APP_VERSION`）：
 
 ```bash
 # 1) 提交改动并更新版本号 / CHANGELOG
 # 2) 打标签推送，CI 自动打包并发布
-git tag v5.6.0
-git push origin v5.6.0
+git tag v5.6.1
+git push origin v5.6.1
 ```
 
 - 也可以在 Actions 页面手动运行 `Release`（勾选 `make_release` 才会创建 Release，否则只产出 14 天有效的 Actions 产物）；
 - CI 不依赖本机 FFmpeg：测试全部 mock，打包时由 `FFMPEG_AUTO_DOWNLOAD=true` 自动下载；
-- CI 只产出便携版 zip；**安装版 setup.exe 需要 Inno Setup，由本地 `build_installer.py` 生成**后随 Release 手动上传；
+- CI 产出便携版 zip 与安装版 setup.exe：`windows-latest` 默认没有 Inno Setup，流水线会先尝试用 Chocolatey 安装，失败才跳过安装包编译（不影响 zip 发版）；
 - 想验证打包但不想发版：手动运行 `Release`，到该次运行页面下载 `MediaConverter-v<版本>` 产物即可。
 
 ### 🛡️ TUI 日志隔离
@@ -395,7 +410,7 @@ Textual 使用终端交替屏幕缓冲区，任何直接写 `sys.stdout` 的日�
 
 ### 📧 联系
 
-- 作者：小特（Yuyuan / Yuyuano）
+- 作者：遇缘（Yuyuano）
 - 仓库：https://github.com/Yuyuano/MediaConverter
 - 发布：https://github.com/Yuyuano/MediaConverter/releases
 

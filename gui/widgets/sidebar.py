@@ -31,6 +31,7 @@ class Sidebar(QWidget):
     page_changed = pyqtSignal(int)
     collapse_toggled = pyqtSignal(bool)
     theme_toggle_requested = pyqtSignal()
+    about_requested = pyqtSignal()
 
     def __init__(self):
         super().__init__()
@@ -106,6 +107,19 @@ class Sidebar(QWidget):
 
         layout.addStretch()
 
+        # 底部固定入口：关于（NavigationView 的 bottom item 模式，位于左下角）
+        self.btn_about = QPushButton("关于")
+        self.btn_about.setObjectName("sidebarBtn")
+        self.btn_about.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_about.setFixedHeight(D.H_NAV_ITEM)
+        self.btn_about.setToolTip("关于 MediaConverter（F1）")
+        self.btn_about.setProperty("nav_icon", "info")
+        self.btn_about.setProperty("nav_text", "关于")
+        self.btn_about.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_about.clicked.connect(self.about_requested.emit)
+        layout.addWidget(self.btn_about)
+
         # 底部：主题切换 + 版本
         sep2 = QWidget()
         sep2.setObjectName("sidebarSep")
@@ -145,6 +159,7 @@ class Sidebar(QWidget):
         tm = get_theme()
         dark = tm is None or tm.current == 'dark'
         self.btn_collapse.setIcon(self._icon('sidebar', 'muted'))
+        self.btn_about.setIcon(self._icon('info', 'muted'))
         self.btn_theme.setIcon(self._icon('moon' if dark else 'sun', 'muted'))
         self.btn_theme.setToolTip("切换到浅色主题" if dark else "切换到深色主题")
         for key, btn in self._buttons.items():
@@ -202,6 +217,11 @@ class Sidebar(QWidget):
             btn.setProperty("collapsed", collapsed)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        self.btn_about.setText("" if collapsed else "关于")
+        self.btn_about.setToolTip("关于 MediaConverter（F1）")
+        self.btn_about.setProperty("collapsed", collapsed)
+        self.btn_about.style().unpolish(self.btn_about)
+        self.btn_about.style().polish(self.btn_about)
         self.collapse_toggled.emit(collapsed)
 
     def toggle_collapsed(self):
