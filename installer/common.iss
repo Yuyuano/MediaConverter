@@ -46,7 +46,9 @@ RestartApplications=no
 LanguageDetectionMethod=uilanguage
 
 [Languages]
-Name: "chs"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+; 中文语言文件随仓库提供（installer\Languages），不依赖 runner / 本机 Inno Setup 是否带
+; 非官方翻译：官方安装包默认只装英文，GitHub runner 上编译会报 Couldn't open include file。
+Name: "chs"; MessagesFile: "Languages\ChineseSimplified.isl"
 Name: "en"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
