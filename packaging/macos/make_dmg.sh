@@ -68,7 +68,7 @@ ARCH=$(uname -m)
 OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.dmg"
 OUT_PATH="$OUT_DIR/$OUT_NAME"
 
-echo "[*] 生成 dmg: $OUT_NAME（卷名 $VOL_NAME）"
+echo "[*] 生成 dmg: ${OUT_NAME}（卷名 ${VOL_NAME}）"
 # -ov 覆盖同名输出；UDZO = zlib 压缩的只读 dmg（发布常用格式）
 hdiutil create \
     -volname "$VOL_NAME" \

@@ -62,7 +62,7 @@ for candidate in "$PRODUCT" "MediaConverter" "MediaConverter-slim" "MediaConvert
     fi
 done
 if [ -z "$APP_EXEC_NAME" ]; then
-    echo "[!] 在 $APP_DIR 中找不到主程序（期望 $PRODUCT）" >&2
+    echo "[!] 在 $APP_DIR 中找不到主程序（期望 ${PRODUCT}）" >&2
     exit 1
 fi
 chmod +x "$APP_DIR/$APP_EXEC_NAME"
@@ -132,7 +132,7 @@ ln -sfn "usr/bin/$APP_EXEC_NAME" "$APPDIR/AppRun"
 OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.AppImage"
 OUT_PATH="$OUT_DIR/$OUT_NAME"
 
-echo "[*] 运行 appimagetool（ARCH=$ARCH）"
+echo "[*] 运行 appimagetool（ARCH=${ARCH}）"
 ARCH="$ARCH" "$APPIMAGETOOL" \
     ${APPIMAGETOOL_EXTRACT:+--appimage-extract-and-run} \
     "$APPDIR" "$OUT_PATH"
