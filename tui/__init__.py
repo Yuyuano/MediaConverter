@@ -12,4 +12,8 @@
 
 依赖方向：``tui.py`` → ``tui`` → ``core``。GUI（``main.py`` → ``gui``）与
 TUI 互不 import，只共享 ``core``，因此两者可分别打包。
+
+跨平台：TUI 面向 Windows / Linux / macOS 终端；平台专有判断统一走
+:mod:`core.platform_compat`（FFmpeg 安装命令、自动更新能力、命令回显引用、
+可执行文件名），TUI 自身不散落 ``os.name`` / ``sys.platform`` 判断。
 """

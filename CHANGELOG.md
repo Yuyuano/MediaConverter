@@ -4,11 +4,26 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
-## 未发布
+## v5.6.2（2026-12-07）
+
+> 本次版本的主线是**跨平台支持**：GUI 与 TUI 在 Windows / Linux / macOS 上共用同一套 `core/`，打包与 CI 同步矩阵化。Windows 行为与既有测试保持零回归。
+
+### 新增 / 变更
+
+- **支持 Linux 与 macOS**：GUI（PyQt6）与 TUI（Textual）在三个平台共用同一套 `core/`，平台专有调用统一收敛到新增的 `core/platform_compat.py`（子进程隐藏控制台标志、文件管理器打开/定位、包管理器识别、系统语言、字体栈、PyInstaller 参数分隔符、命令回显与 concat demuxer 路径转义）。
+- **FFmpeg 获取跨平台**：macOS 追加 Homebrew（`/opt/homebrew/bin`、`/usr/local/bin`）与 MacPorts（`/opt/local/bin`），Linux 追加 `/usr/bin`、`/usr/local/bin`、`/snap/bin`、`~/.local/bin`；缺失时 Windows 仍可一键 `winget` 安装，Linux/macOS 改为展示可复制的 `brew` / `sudo apt-get` / `dnf` / `pacman` 命令（依旧只提示一次）。
+- **硬件编码扩展**：macOS 支持 VideoToolbox（`h264_videotoolbox` / `hevc_videotoolbox`，型号探测走 `system_profiler`），Linux 支持 NVENC + VAAPI（自动注入 `-vaapi_device` 与 `format=nv12,hwupload`，VAAPI 需真实渲染节点）；1 帧 lavfi 实测与 GPU 失败自动回退 CPU 的逻辑不变。
+- **只读安装可运行**：历史 / 日志 / 临时文件默认仍落在程序目录，程序目录不可写时自动回落到用户数据目录（Linux `~/.local/share/MediaConverter`、macOS `~/Library/Application Support/MediaConverter`）；主题图标缓存、`.theme_pref` 与 FFmpeg SHA256 指纹同步迁到 `core.paths`。
+- **GUI 跨平台适配**：Linux 设置 `desktopFileName`、非 Windows 使用 Fusion 风格；字体栈与等宽字体按平台注入 QSS token（Windows 渲染结果不变）；控件高度改为「最小高度 + 按字体行高增长」避免 CJK 裁字；打开输出目录统一走 `platform_compat.open_path()`（修掉 macOS 无 `xdg-open` 必然抛异常）；macOS 支持 Cmd 快捷键；批量文件名清洗按平台区分（Windows 保留名 + POSIX 只禁 `/`）。
+- **TUI 跨平台适配**：`_prepare_stdio()` 三平台统一 UTF-8 重配置（修 `LANG=C` 终端启动崩溃）；系统语言优先走 `platform_compat.user_language()`；FFmpeg 安装提示按平台给命令、非 Windows 不提供自动安装；`MEDIACONVERTER_ASCII=1` 可在缺字终端切换 ASCII 前缀。
+- **自动更新降级**：非 Windows 关闭自动检查 / 自动下载 / 自动安装（更新器依赖 PowerShell），关于与更新窗口只保留「检查更新 / 打开 Release 页面」，不会生成 `.ps1` 也不会启动 PowerShell；Windows 行为完全不变。
+- **打包链路平台化**：`build.py` 的 `--add-data/--add-binary` 分隔符、图标（`.ico` / `.icns` / 不传）、可执行名与 macOS `.app`（`--windowed`）按平台处理，POSIX 默认 `slim`；`pack_release.py` Windows 出 `.zip`、Linux/macOS 出 `.tar.gz`（归档内路径统一 `/`，修 Linux 解压出反斜杠文件名的 bug）；新增 `packaging/`（`gen_icon.py` 生成 256px PNG + icns、`linux/build_appimage.sh` 产 AppImage、`macos/make_dmg.sh` 产 dmg）；`build_installer.py` 在非 Windows 友好退出。
+- **CI 三平台矩阵**：`ci.yml` / `release.yml` 改为 windows / ubuntu / macOS 矩阵（全量测试、Slim 打包验证、AppImage 与 dmg 构建），版本号读取与 Release 资产汇总改用跨平台写法；新增 `.gitattributes` 强制脚本类文件 LF。
 
 ### 工程 / CI
 
 - **修复 Release 流水线测试闸门未真正生效**：`release.yml` 的测试闸门把单元测试与 legacy 测试写在同一个 `run` 块里，PowerShell 只按最后一条命令的退出码判定，单元测试失败时仍会继续打包。现拆成两个独立 step，任一失败即终止。
+- **测试补齐到 852 用例（28 文件）**：新增 `test_platform_compat.py`（兼容层 API 与三平台分支）、`test_paths.py`（只读安装回落）、`test_gui_platform.py`（GUI 平台行为），并为 ffmpeg / command_builder / options / converter / build / pack_release / build_installer / updater / TUI 补齐平台参数化用例；`test_ffmpeg_setup.py` 的 winget 用例改为显式 patch 平台标志，可在 POSIX runner 上通过。
 
 ## v5.6.1（2026-12-06）
 

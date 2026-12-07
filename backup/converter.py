@@ -27,10 +27,17 @@ except ImportError:
     class Style:
         RESET_ALL = DIM = BRIGHT = ''
 
+# 子进程隐藏控制台窗口标志（POSIX 上该常量不存在，取 0 即可）
+_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+
 # 日志配置
-# 注意：legacy 模块，默认使用 LOCALAPPDATA；受限环境下创建失败时
+# 注意：legacy 模块，Windows 下默认使用 LOCALAPPDATA；受限环境下创建失败时
 # 回退到项目内 history/ 目录（与新版应用约定一致），保证导入不抛异常。
-LOG_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'FFmpegConverter'
+# 非 Windows 平台没有 LOCALAPPDATA，直接落到项目内 history/，避免污染用户主目录。
+if os.name == 'nt':
+    LOG_DIR = Path(os.environ.get('LOCALAPPDATA', str(Path.home() / 'AppData/Local'))) / 'FFmpegConverter'
+else:
+    LOG_DIR = Path(__file__).resolve().parent.parent / 'history' / 'FFmpegConverter'
 try:
     LOG_DIR.mkdir(parents=True, exist_ok=True)
 except OSError:
@@ -308,7 +315,7 @@ class MediaConverter:
         try:
             r = subprocess.run([self.ffmpeg_path, '-encoders'], capture_output=True,
                                text=True, encoding='utf-8', errors='replace',
-                               timeout=10, creationflags=subprocess.CREATE_NO_WINDOW)
+                               timeout=10, creationflags=_NO_WINDOW)
             output = r.stdout
             if 'h264_nvenc' in output:
                 self.gpu_type = 'nvidia'
@@ -384,7 +391,7 @@ class MediaConverter:
         try:
             r = subprocess.run([path, '-version'], capture_output=True,
                                text=True, encoding='utf-8', errors='replace',
-                               timeout=5, creationflags=subprocess.CREATE_NO_WINDOW)
+                               timeout=5, creationflags=_NO_WINDOW)
             return r.returncode == 0 and 'version' in r.stdout
         except (OSError, subprocess.SubprocessError):
             return False
@@ -398,7 +405,7 @@ class MediaConverter:
             sys.exit(1)
         v = subprocess.run([self.ffmpeg_path, '-version'], capture_output=True, text=True,
                            encoding='utf-8', errors='replace',
-                           creationflags=subprocess.CREATE_NO_WINDOW)
+                           creationflags=_NO_WINDOW)
         ffmpeg_ver = v.stdout.split()[2] if v.stdout else 'OK'
         _c("[+]", f"FFmpeg: {ffmpeg_ver}", Fore.GREEN)
         logger.info(f"FFmpeg 版本: {ffmpeg_ver}")
@@ -427,7 +434,7 @@ class MediaConverter:
         try:
             r = subprocess.run(cmd, capture_output=True, text=True,
                                encoding='utf-8', errors='replace',
-                               creationflags=subprocess.CREATE_NO_WINDOW)
+                               creationflags=_NO_WINDOW)
             info = {}
             for line in r.stdout.split('\n'):
                 if '=' in line:
@@ -760,7 +767,7 @@ class MediaConverter:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 text=True, encoding='utf-8', errors='replace',
-                creationflags=subprocess.CREATE_NO_WINDOW
+                creationflags=_NO_WINDOW
             )
             self._current_process = process
             for line in process.stdout:

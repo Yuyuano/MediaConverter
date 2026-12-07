@@ -144,6 +144,23 @@ class TestConvertOptions(unittest.TestCase):
         self.assertEqual(opts.crop_x, 10)
         self.assertEqual(opts.crop_y, 20)
 
+    def test_videotoolbox_codecs_accepted(self):
+        """macOS VideoToolbox 编码器名必须通过白名单校验"""
+        for codec in ('h264_videotoolbox', 'hevc_videotoolbox'):
+            with self.subTest(codec=codec):
+                self.assertEqual(ConvertOptions(codec=codec).codec, codec)
+
+    def test_vaapi_codecs_accepted(self):
+        """Linux VAAPI 编码器名必须通过白名单校验（av1_vaapi 视 FFmpeg 支持）"""
+        for codec in ('h264_vaapi', 'hevc_vaapi', 'av1_vaapi'):
+            with self.subTest(codec=codec):
+                self.assertEqual(ConvertOptions(codec=codec).codec, codec)
+
+    def test_windows_hardware_codecs_still_accepted(self):
+        for codec in ('h264_nvenc', 'hevc_nvenc', 'h264_amf', 'h264_qsv'):
+            with self.subTest(codec=codec):
+                self.assertEqual(ConvertOptions(codec=codec).codec, codec)
+
 
 if __name__ == '__main__':
     unittest.main()

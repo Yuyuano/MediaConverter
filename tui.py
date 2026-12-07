@@ -2,8 +2,9 @@
 # -*- coding: utf-8 -*-
 """MediaConverter — TUI 入口（PyInstaller 打包目标）
 
-双击 ``MediaConverterTUI/MediaConverterTUI.exe`` 或源码下
-``python tui.py`` 进入终端图形界面；GUI 版本仍由 ``main.py`` 启动。
+Windows 双击 ``MediaConverterTUI\\MediaConverterTUI.exe``；Linux / macOS
+运行打包产物 ``./MediaConverterTUI``（无 ``.exe`` 后缀）；源码下三平台都是
+``python tui.py``。GUI 版本仍由 ``main.py`` 启动。
 
 启动顺序（重要）：
 
@@ -29,12 +30,21 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 
 def _prepare_stdio() -> None:
-    """Windows 控制台切换到 UTF-8，避免中文/框线字符乱码"""
-    if sys.platform != 'win32':
-        return
+    """把标准输出 / 标准错误切到 UTF-8，避免中文与框线字符乱码
+
+    Windows 控制台默认使用本地代码页（cp936 / cp1252）；Linux / macOS 在
+    ``LANG=C``、``LC_ALL=POSIX`` 或未配置 UTF-8 locale 的终端里，``sys.stdout``
+    的编码也可能是 ASCII —— 两种情况都会让 Textual 画界面时抛
+    ``UnicodeEncodeError``。因此三个平台统一尝试 ``reconfigure``：
+
+    * 编码固定为 UTF-8；
+    * ``errors='replace'`` 兜底（字体缺字时显示替换符，而不是整个界面崩掉）；
+    * 不支持 ``reconfigure`` 的流（被替换成 ``StringIO`` / 管道 / BytesIO）或
+      已关闭的流静默跳过。
+    """
     for stream in (sys.stdout, sys.stderr):
         try:
-            stream.reconfigure(encoding='utf-8')  # type: ignore[union-attr]
+            stream.reconfigure(encoding='utf-8', errors='replace')  # type: ignore[union-attr]
         except (AttributeError, OSError, ValueError):
             pass
 

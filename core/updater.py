@@ -16,6 +16,11 @@
   - **源码运行**（未冻结）：不替换文件，只提供 Release 页面。
 * 自动检查默认开启、24 小时节流；用户偏好持久化在 ``history/update.json``，
   GUI 与 TUI 共用同一份设置。
+* **平台降级**：更新器脚本是 PowerShell，应用内自动更新仅在 Windows 可用。
+  Linux / macOS 上 ``should_auto_check()`` 恒为 False（不发网络请求）、更新包
+  选择返回 None、``build_update_script()`` / ``apply_update()`` 抛
+  :class:`UpdateError` 且**不会**生成 ``.ps1`` 或启动 ``powershell.exe``；
+  UI 只提示用户手动下载 Release 包。手动「检查更新」在所有平台仍然可用。
 """
 
 import json
@@ -34,7 +39,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
 
-from core import paths
+from core import paths, platform_compat as pc
 from core.constants import (
     APP_RELEASES_URL, APP_REPO_NAME, APP_REPO_OWNER, APP_VERSION,
 )
@@ -56,6 +61,40 @@ class UpdateCancelled(Exception):
 
 class UpdateError(Exception):
     """更新流程中的可预期错误（消息可直接展示给用户）。"""
+
+
+# ══════════════════════════════════════════════════════════
+#  平台能力（GUI / TUI / 测试统一以这里的函数为准）
+# ══════════════════════════════════════════════════════════
+#: 非 Windows 平台给用户的手动更新提示（UI 与异常消息共用）
+MANUAL_UPDATE_HINT = '当前平台请手动下载更新包'
+
+#: 非 Windows 平台尝试应用内自动更新时的错误消息
+AUTO_UPDATE_UNSUPPORTED_MESSAGE = '自动更新仅支持 Windows，请手动下载'
+
+#: 平台标识 → 展示名（更新提示文案用）
+_PLATFORM_DISPLAY_NAMES = {
+    pc.PLATFORM_WINDOWS: 'Windows',
+    pc.PLATFORM_MACOS: 'macOS',
+    pc.PLATFORM_LINUX: 'Linux',
+    pc.PLATFORM_OTHER: '当前系统',
+}
+
+
+def auto_update_supported() -> bool:
+    """当前平台是否支持应用内自动更新（下载 + 静默安装 + 重启）。
+
+    更新器是 PowerShell 脚本，目前仅 Windows 实现；Linux / macOS 只提示
+    用户手动从 Release 页面下载。GUI、TUI 与测试统一调用本函数（而不是
+    直接读 ``platform_compat.IS_WINDOWS``），便于在测试里 patch
+    ``core.updater.auto_update_supported``。
+    """
+    return bool(pc.auto_update_supported())
+
+
+def platform_display_name() -> str:
+    """当前平台的展示名（如 ``Linux``），用于更新提示文案。"""
+    return _PLATFORM_DISPLAY_NAMES.get(pc.current_platform(), '当前系统')
 
 
 # ══════════════════════════════════════════════════════════
@@ -171,8 +210,12 @@ class BuildInfo:
 
     @property
     def package_extension(self) -> str:
-        """更新包扩展名：安装版 ``.exe`` / 便携版 ``.zip`` / 源码空串。"""
-        if self.is_source:
+        """更新包扩展名：安装版 ``.exe`` / 便携版 ``.zip`` / 源码或非 Windows 空串。
+
+        非 Windows 平台没有可用的应用内更新包（更新器只支持 Windows），
+        因此返回空串，由 UI 引导用户手动下载。
+        """
+        if self.is_source or not auto_update_supported():
             return ''
         return '.exe' if self.installed else '.zip'
 
@@ -181,14 +224,18 @@ class BuildInfo:
 #  构建形态探测
 # ══════════════════════════════════════════════════════════
 def _has_bundled_ffmpeg(program_dir: Path) -> bool:
-    """Full 版会把 ffmpeg.exe 放进 PyInstaller 的 ``_internal``（= sys._MEIPASS）。"""
+    """Full 版会把 FFmpeg 放进 PyInstaller 的 ``_internal``（= sys._MEIPASS）。
+
+    文件名按平台补全：Windows 为 ``ffmpeg.exe``，Linux / macOS 为 ``ffmpeg``
+    （无后缀），否则 Full 版会被误判成 Slim。
+    """
     roots = []
     meipass = getattr(sys, '_MEIPASS', '')
     if meipass:
         roots.append(Path(meipass))
     roots.append(Path(program_dir))
     for root in roots:
-        for candidate in (root / 'ffmpeg.exe', root / 'ffmpeg' / 'ffmpeg.exe'):
+        for candidate in (root / pc.FFMPEG_EXE, root / 'ffmpeg' / pc.FFMPEG_EXE):
             try:
                 if candidate.is_file():
                     return True
@@ -198,7 +245,13 @@ def _has_bundled_ffmpeg(program_dir: Path) -> bool:
 
 
 def _looks_installed(program_dir: Path) -> bool:
-    """安装版目录里有 Inno Setup 生成的卸载程序（便携版没有）。"""
+    """安装版目录里有 Inno Setup 生成的卸载程序（``unins*.exe``）。
+
+    该判定只对 Windows 有意义：Linux / macOS 没有 Inno Setup，直接返回
+    False，避免把便携版误判成安装版（否则会去下载 Windows 的 setup.exe）。
+    """
+    if not pc.is_windows():
+        return False
     try:
         return any(program_dir.glob('unins*.exe'))
     except OSError:
@@ -216,6 +269,10 @@ def detect_build_info(
         ui: ``gui`` / ``tui``
         program_dir: 覆盖程序目录（默认 ``core.paths.program_dir()``）
         executable: 覆盖主程序路径
+
+    Note:
+        非 Windows 平台的 ``installed`` 恒为 False（按便携版处理），
+        因为安装版判定依赖 Inno Setup 的 ``unins*.exe``。
     """
     frozen = bool(getattr(sys, 'frozen', False))
     app_dir = Path(program_dir) if program_dir is not None else paths.program_dir()
@@ -248,10 +305,10 @@ def settings_path() -> Path:
 
 
 def should_auto_check(settings: 'UpdateSettings', now: Optional[float] = None) -> bool:
-    """是否允许自动检查更新：设置开关 + 24h 节流 + 测试用环境变量闸门。
+    """是否允许自动检查更新：平台支持 + 设置开关 + 24h 节流 + 测试环境变量闸门。
 
-    环境变量 ``MEDIACONVERTER_NO_UPDATE_CHECK=1`` 会关闭自动检查（测试 / CI 用），
-    手动检查不受影响。
+    非 Windows 平台恒为 False（不发任何网络请求）；手动检查不受影响。
+    环境变量 ``MEDIACONVERTER_NO_UPDATE_CHECK=1`` 会关闭自动检查（测试 / CI 用）。
     """
     if os.environ.get('MEDIACONVERTER_NO_UPDATE_CHECK', '').strip().lower() in (
             '1', 'true', 'yes', 'on'):
@@ -348,7 +405,13 @@ class UpdateSettings:
 
     # ── 行为 ──
     def should_auto_check(self, now: Optional[float] = None) -> bool:
-        """是否满足「开启自动检查 + 距上次检查满 24 小时」。"""
+        """是否满足「平台支持 + 开启自动检查 + 距上次检查满 24 小时」。
+
+        非 Windows 平台（Linux / macOS）直接返回 False：既不读取
+        ``last_check``，也不会触发任何网络请求；用户仍可手动点「检查更新」。
+        """
+        if not auto_update_supported():
+            return False
         if not self.auto_check:
             return False
         current = time.time() if now is None else float(now)
@@ -489,8 +552,14 @@ def check_for_update(
 #  更新包选择与下载
 # ══════════════════════════════════════════════════════════
 def expected_asset_name(version: object, build_info: BuildInfo) -> str:
-    """按构建形态推导发布包名，例如 ``MediaConverter-v5.6.1-full-setup.exe``。"""
-    if build_info.is_source:
+    """按构建形态推导发布包名，例如 ``MediaConverter-v5.6.1-full-setup.exe``。
+
+    * 源码运行 → 空串；
+    * 非 Windows 平台 → 空串（发布物只有 Windows 的 ``*-setup.exe`` / ``*.zip``，
+      不能拿来安装，UI 改为「打开 Release 页面」）；
+    * 安装版 ``*-setup.exe``、便携版 ``*.zip``。
+    """
+    if build_info.is_source or not auto_update_supported():
         return ''
     prefix = 'MediaConverterTUI' if build_info.ui == 'tui' else 'MediaConverter'
     variant = build_info.variant if build_info.variant in ('full', 'slim') else 'full'
@@ -504,8 +573,12 @@ def find_update_asset(
     version: object,
     build_info: BuildInfo,
 ) -> Optional[ReleaseAsset]:
-    """从 Release 附件里挑出与当前构建形态匹配的更新包。"""
-    if not assets or build_info.is_source:
+    """从 Release 附件里挑出与当前构建形态匹配的更新包。
+
+    非 Windows 平台直接返回 None：发布物是 Windows 的 setup.exe / zip，
+    绝不把它们当作本平台可安装的更新包（UI 走「打开 Release 页面」）。
+    """
+    if not assets or build_info.is_source or not auto_update_supported():
         return None
     expected = expected_asset_name(version, build_info).lower()
     for asset in assets:
@@ -532,7 +605,7 @@ def update_asset_for(
     result: UpdateCheckResult,
     build_info: BuildInfo,
 ) -> Optional[ReleaseAsset]:
-    """发现更新时返回匹配的更新包；无更新 / 无匹配包时返回 None。"""
+    """发现更新时返回匹配的更新包；无更新 / 无匹配包 / 非 Windows 时返回 None。"""
     if not result.update_available or result.latest is None:
         return None
     return find_update_asset(result.latest.assets, result.latest.version, build_info)
@@ -643,7 +716,13 @@ def build_update_script(
     * 安装版：等待主进程退出后静默运行 setup.exe；
     * 便携版：等待主进程退出 → 解压 zip 到程序内暂存目录 → robocopy 覆盖
       （排除 history / tmp）→ 启动新程序 → 清理。
+
+    Raises:
+        UpdateError: 当前平台不支持应用内自动更新（非 Windows）
+        ValueError: 源码运行（未冻结）没有可替换的程序目录
     """
+    if not auto_update_supported():
+        raise UpdateError(AUTO_UPDATE_UNSUPPORTED_MESSAGE)
     if build_info.is_source:
         raise ValueError('源码运行不支持自动更新')
     package = Path(package_path)
@@ -727,11 +806,16 @@ def apply_update(
     调用方（GUI / TUI）应在调用后立即退出程序：脚本会等待 ``wait_pid``
     对应的进程结束，再安装 / 解压覆盖并重启新版本。
 
+    Note:
+        仅 Windows 可用。非 Windows 平台在写任何文件之前就抛
+        :class:`UpdateError`，不会生成 ``.ps1``，也不会启动
+        ``powershell.exe``。
+
     Raises:
-        UpdateError: 平台不支持、更新包不匹配或无法启动更新进程
+        UpdateError: 平台不支持、更新包缺失 / 不匹配或无法启动更新进程
     """
-    if os.name != 'nt':
-        raise UpdateError('自动更新仅支持 Windows')
+    if not auto_update_supported():
+        raise UpdateError(AUTO_UPDATE_UNSUPPORTED_MESSAGE)
     if build_info.is_source:
         raise UpdateError('源码运行不支持自动更新，请使用 Git 拉取更新')
     package = Path(package_path)

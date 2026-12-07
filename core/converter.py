@@ -13,7 +13,7 @@ from queue import Queue, Empty
 from typing import Optional, List, Callable, Dict
 
 from .options import ConvertOptions
-from .ffmpeg import FFmpegManager, GPU_REASON_LABELS
+from .ffmpeg import FFmpegManager, GPU_REASON_LABELS, vaapi_devices
 from .history import HistoryManager
 from .paths import tmp_dir, history_dir
 from .validators import validate_extra_args, validate_output_dir
@@ -21,6 +21,7 @@ from .constants import VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from .probe import MediaProbe
 from .command_builder import CommandBuilder
 from .progress_parser import ProgressParser
+from . import platform_compat as pc
 
 logger = logging.getLogger('MediaConverter')
 
@@ -44,6 +45,12 @@ _FAILURE_HINTS = (
     (re.compile(r'cannot load nvcuda|amfrt64.*failed|error creating a mfx session',
                 re.IGNORECASE),
      '显卡驱动或硬件编码运行库异常（请更新驱动或关闭 GPU 加速）'),
+    (re.compile(r'cannot load libva|libva error|failed to initialise vaapi|'
+                r'no va display|vaapi.*not available|impossible to convert', re.IGNORECASE),
+     'VAAPI 硬件编码不可用（请检查显卡驱动 / libva，或关闭 GPU 加速）'),
+    (re.compile(r'videotoolbox.*(?:not|fail|error)|vtcompressionsession|'
+                r'no videotoolbox|hardware accelerator failed', re.IGNORECASE),
+     'VideoToolbox 硬件编码不可用（请关闭 GPU 加速后重试）'),
     (re.compile(r'error while opening encoder|initializeencoder failed', re.IGNORECASE),
      '编码器初始化失败（编码参数与硬件不匹配）'),
     (re.compile(r'error (?:while )?opening output|error initializing output|'
@@ -59,10 +66,13 @@ _FAILURE_HINTS = (
 _FAILURE_TAIL_LINES = 20
 
 # 硬件编码器名（GPU 路径失败后回退 CPU 时需要清除用户显式选择的硬件编码器）
+# Windows: NVENC / AMF / QSV；macOS: VideoToolbox；Linux: VAAPI（+ QSV/NVENC）
 _GPU_CODEC_NAMES = frozenset({
     'h264_nvenc', 'hevc_nvenc', 'av1_nvenc',
     'h264_amf', 'hevc_amf', 'av1_amf',
     'h264_qsv', 'hevc_qsv', 'av1_qsv',
+    'h264_videotoolbox', 'hevc_videotoolbox', 'prores_videotoolbox',
+    'h264_vaapi', 'hevc_vaapi', 'av1_vaapi', 'mjpeg_vaapi', 'vp8_vaapi', 'vp9_vaapi',
 })
 
 # 这些失败与硬件加速无关，CPU 重试也不会成功（避免白白多转一遍）
@@ -75,9 +85,9 @@ _NO_GPU_RETRY_RE = re.compile(
 
 
 def _format_cmd(cmd: List[str]) -> str:
-    """把命令列表整理成可直接复制的命令行（失败诊断用）"""
+    """把命令列表整理成可直接复制的命令行（失败诊断用，按平台引号规则）"""
     try:
-        return subprocess.list2cmdline([str(part) for part in cmd])
+        return pc.shell_join([str(part) for part in cmd])
     except (TypeError, ValueError):
         return ' '.join(str(part) for part in cmd)
 
@@ -145,6 +155,24 @@ class MediaConverter:
         """显卡硬件与硬件编码能力检测结论（core.ffmpeg.GPUStatus）"""
         return self._ffmpeg_mgr.gpu_status
 
+    def _vaapi_device(self) -> Optional[str]:
+        """
+        VAAPI 渲染节点（仅当硬件解码走 VAAPI 时返回到可用节点）
+
+        VAAPI 编码必须在 ``-i`` 之前注入 ``-vaapi_device <render node>``，
+        否则 FFmpeg 会报 "Cannot open VAAPI device"。
+
+        Returns:
+            Optional[str]: 设备路径；非 VAAPI 路径或无可用节点返回 None
+        """
+        if self.hwaccel != 'vaapi':
+            return None
+        try:
+            devices = vaapi_devices()
+        except (OSError, ValueError):
+            return None
+        return devices[0] if devices else None
+
     @property
     def gpu_hint(self) -> str:
         """一行中文的 GPU 加速结论（供状态栏 / TUI 展示）"""
@@ -160,7 +188,9 @@ class MediaConverter:
     def init(self) -> bool:
         path = self._ffmpeg_mgr.find_ffmpeg()
         if not path:
-            self._on_log('error', '未找到 FFmpeg，请将 ffmpeg.exe 放在程序目录')
+            self._on_log('error',
+                         f'未找到 FFmpeg，请将 {pc.FFMPEG_EXE} 放在程序目录，'
+                         f'或用包管理器安装后设置 FFMPEG_PATH')
             return False
         ver = self._ffmpeg_mgr.get_version()
         self._on_log('info', f'FFmpeg: {ver}')
@@ -302,8 +332,8 @@ class MediaConverter:
         try:
             with open(filelist.name, 'w', encoding='utf-8') as fh:
                 for f in input_files:
-                    escaped = f.replace("\\", "\\\\").replace("'", "'\\''").replace("\n", "_").replace("\r", "_")
-                    fh.write(f"file '{escaped}'\n")
+                    # 按平台转义：Windows 路径的反斜杠需要再转义，POSIX 上反斜杠是合法字符
+                    fh.write(f"file '{pc.escape_concat_path(f)}'\n")
             cmd = [self.ffmpeg_path, '-y', '-f', 'concat', '-safe', '0',
                    '-i', filelist.name]
             if stream_copy:
@@ -463,7 +493,7 @@ class MediaConverter:
                 process = subprocess.Popen(
                     cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding='utf-8', errors='replace',
-                    creationflags=subprocess.CREATE_NO_WINDOW
+                    **pc.no_window_kwargs()
                 )
                 self._active_processes.add(process)
 
@@ -635,6 +665,9 @@ class MediaConverter:
 
         cmd = [self.ffmpeg_path, '-y']
         if is_video_input and is_video_output and opts.use_gpu and self.hwaccel:
+            device = self._vaapi_device()
+            if device:
+                cmd.extend(['-vaapi_device', device])
             cmd.extend(['-hwaccel', self.hwaccel])
         if opts.start_time:
             cmd.extend(['-ss', opts.start_time])
@@ -657,6 +690,9 @@ class MediaConverter:
             if is_image_input:
                 prefix = [self.ffmpeg_path, '-y']
                 if opts.use_gpu and self.hwaccel:
+                    device = self._vaapi_device()
+                    if device:
+                        prefix.extend(['-vaapi_device', device])
                     prefix.extend(['-hwaccel', self.hwaccel])
                 if opts.start_time:
                     prefix.extend(['-ss', opts.start_time])

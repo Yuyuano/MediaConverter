@@ -26,6 +26,10 @@ import logging
 from pathlib import Path
 from typing import Dict, Optional
 
+from core import paths as app_paths
+from core import platform_compat as pc
+from gui import design as D
+
 logger = logging.getLogger('MediaConverter')
 
 
@@ -264,6 +268,114 @@ LOG_COLORS_MD3 = {'info': '#4CC2FF', 'error': '#FF99A4', 'warning': '#FCE100'}
 LOG_COLORS_MD3_LIGHT = {'info': '#0078D4', 'error': '#C42B1C', 'warning': '#9D5D00'}
 
 
+# ── 字体栈（QSS token）──────────────────────────────────
+# material.qss 的 ``font-family`` 不再写死 Windows 族名：由这里按平台生成，
+# 通过 ``{font_family}`` / ``{font_mono}`` 注入模板。
+#
+# Windows 前缀逐字保留改造前的 QSS 族名顺序（Segoe UI Variable Text → … →
+# Microsoft YaHei），因此 Windows 上首个可用字体完全不变，渲染结果与改造前
+# 等价；追加的回退族只在原有族名全部缺失时才生效，用于 Linux / macOS。
+_WINDOWS_FONT_STACK = (
+    'Segoe UI Variable Text', 'Segoe UI Variable', 'Segoe UI',
+    'Microsoft YaHei UI', 'Microsoft YaHei',
+)
+_WINDOWS_MONO_STACK = ('Cascadia Mono', 'Consolas', 'Courier New')
+
+#: 跨平台无衬线回退（macOS CJK → Linux CJK → 通用西文）
+_CROSS_PLATFORM_FONT_FALLBACKS = (
+    'PingFang SC', 'Hiragino Sans GB', 'Noto Sans CJK SC',
+    'Source Han Sans SC', 'WenQuanYi Micro Hei', 'Helvetica Neue', 'DejaVu Sans',
+)
+#: 等宽回退（macOS SF Mono / Menlo → Linux DejaVu / Noto / Liberation）
+_CROSS_PLATFORM_MONO_FALLBACKS = (
+    'SF Mono', 'Menlo', 'DejaVu Sans Mono', 'Noto Sans Mono', 'Liberation Mono',
+)
+
+
+#: 通用族名（必须排在字体栈最后，否则后面的真实字体会被忽略）
+_GENERIC_FAMILIES = ('sans-serif', 'serif', 'monospace', 'system-ui')
+
+
+def _split_families(value: str) -> list:
+    """把 ``a, "b c", d`` 拆成族名列表（去掉引号与空白）。"""
+    families = []
+    for part in (value or '').split(','):
+        name = part.strip().strip('"').strip("'")
+        if name:
+            families.append(name)
+    return families
+
+
+def _format_families(families) -> str:
+    """族名列表 → QSS ``font-family`` 值（含空格的族名加双引号）。"""
+    out = []
+    for name in families:
+        out.append(f'"{name}"' if ' ' in name else name)
+    return ', '.join(out)
+
+
+def _merged_stack(base: str, preferred, fallbacks, generic: str) -> str:
+    """按「首选 → 平台栈 → 跨平台回退 → 通用族」合并字体栈（去重）。"""
+    families = list(preferred)
+    for name in _split_families(base):
+        if name not in _GENERIC_FAMILIES and name not in families:
+            families.append(name)
+    for name in fallbacks:
+        if name not in families:
+            families.append(name)
+    families.append(generic)
+    return _format_families(families)
+
+
+def gui_font_family_token() -> str:
+    """QSS ``font-family`` 的跨平台字体栈
+
+    Windows 保持既有族名顺序（渲染等价），Linux / macOS 使用
+    :func:`core.platform_compat.gui_font_family` 提供的平台栈，并统一追加
+    跨平台 CJK / 西文回退，避免缺字体时出现豆腐块。
+
+    Returns:
+        str: 逗号分隔的字体族列表（可直接写进 QSS）
+    """
+    if pc.IS_WINDOWS:
+        return _merged_stack(pc.gui_font_family(), _WINDOWS_FONT_STACK,
+                             _CROSS_PLATFORM_FONT_FALLBACKS, 'sans-serif')
+    return _merged_stack(pc.gui_font_family(), (), _CROSS_PLATFORM_FONT_FALLBACKS,
+                         'sans-serif')
+
+
+def monospace_font_family_token() -> str:
+    """QSS 等宽字体栈（日志面板 / 终端输出）
+
+    Windows 仍以 Cascadia Mono / Consolas 开头（渲染等价），其它平台追加
+    SF Mono / Menlo / DejaVu Sans Mono 等系统等宽字体。
+
+    Returns:
+        str: 逗号分隔的字体族列表
+    """
+    if pc.IS_WINDOWS:
+        return _merged_stack(pc.monospace_font_family(), _WINDOWS_MONO_STACK,
+                             _CROSS_PLATFORM_MONO_FALLBACKS, 'monospace')
+    return _merged_stack(pc.monospace_font_family(), (),
+                         _CROSS_PLATFORM_MONO_FALLBACKS, 'monospace')
+
+
+def find_app_icon(root: Path) -> Optional[Path]:
+    """应用图标路径：优先 PNG（Linux / macOS 高 DPI 与任务栏需要），回退 ICO
+
+    Args:
+        root: 程序根目录
+
+    Returns:
+        Optional[Path]: 图标文件路径；都不存在时返回 None
+    """
+    for name in ('MediaConverter.png', 'Miku.ico'):
+        candidate = Path(root) / 'ico' / name
+        if candidate.exists():
+            return candidate
+    return None
+
+
 # ── 图标系统 ────────────────────────────────────────────
 # 线性图标（24 网格、1.8 描边），按主题色渲染成 SVG 缓存。
 _ICON_BODIES: Dict[str, str] = {
@@ -362,8 +474,11 @@ class ThemeManager:
         self._app = app
         self._root = Path(root)
         self._template_path = self._root / "gui" / "styles" / "material.qss"
-        self._pref_path = self._root / "history" / ".theme_pref"
-        self._icon_root = self._root / "history" / ".icons"
+        # 偏好与图标缓存写在运行时数据目录（程序目录不可写时自动回落用户目录，
+        # 见 core.paths）；Windows 上仍是 <程序目录>/history。
+        data_dir = app_paths.history_dir()
+        self._pref_path = data_dir / ".theme_pref"
+        self._icon_root = data_dir / ".icons"
         self._current = self._load_pref()
         self._template = ""
         self._icon_dir: Optional[Path] = None
@@ -413,6 +528,12 @@ class ThemeManager:
         if self._template:
             tokens = dict(self.tokens)
             tokens['icons_dir'] = (self._icon_dir or self._icon_root).as_posix()
+            # 字体栈按平台注入（Windows 前缀与改造前一致，Linux/macOS 追加 CJK 回退）
+            tokens['font_family'] = gui_font_family_token()
+            tokens['font_mono'] = monospace_font_family_token()
+            # 控件最小高度同样按平台注入：QSS 的 min-height 会在 polish 时覆盖
+            # setMinimumHeight，跨平台增高必须写进样式表（Windows 值不变）
+            tokens.update(D.qss_min_heights())
             qss = self._template.format(**tokens)
             self._app.setStyleSheet(qss)
         self._save_pref()

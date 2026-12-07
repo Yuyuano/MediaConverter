@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""打包脚本（build.py）多 UI × 多变体支持测试
+"""打包脚本（build.py）多 UI × 多变体 × 多平台支持测试
 
 只校验参数生成与命令行解析，不真正调用 PyInstaller（也不需要安装它）。
+
+平台相关用例通过 patch ``core.platform_compat`` 的 ``IS_WINDOWS`` / ``IS_MACOS`` /
+``IS_LINUX`` / ``EXE_SUFFIX`` 常量来模拟目标平台 —— ``build.py`` 只在调用时读取这些
+常量（``pc.is_windows()`` / ``pc.path_sep()`` / ``pc.app_executable()``），所以能在
+Windows 本机验证 Linux / macOS 的命令行参数。
 """
 
 import contextlib
 import io
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -17,10 +23,27 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 import build  # noqa: E402
+import core.platform_compat as pc  # noqa: E402
 
 
 def _args(ui: str, variant: str = 'full', binaries=None) -> list:
     return build.pyinstaller_args(ui, variant, [] if binaries is None else binaries)
+
+
+@contextlib.contextmanager
+def fake_platform(windows: bool = False, macos: bool = False, linux: bool = False):
+    """把 core.platform_compat 的平台常量切到指定平台
+
+    Args:
+        windows: 是否模拟 Windows
+        macos: 是否模拟 macOS
+        linux: 是否模拟 Linux
+    """
+    with patch.object(pc, 'IS_WINDOWS', windows), \
+            patch.object(pc, 'IS_MACOS', macos), \
+            patch.object(pc, 'IS_LINUX', linux), \
+            patch.object(pc, 'EXE_SUFFIX', '.exe' if windows else ''):
+        yield
 
 
 class TestVariants(unittest.TestCase):
@@ -37,6 +60,7 @@ class TestVariants(unittest.TestCase):
         self.assertEqual(args[0], 'main.py')
         self.assertIn('--name=MediaConverter', args)
         self.assertIn('--windowed', args)
+        # Windows 产物零回归：分隔符仍是 ';'
         self.assertIn('--add-binary=C:/ffmpeg/ffmpeg.exe;.', args)
 
     def test_gui_slim_args(self):
@@ -88,6 +112,290 @@ class TestVariants(unittest.TestCase):
         self.assertNotIn('import PyInstaller.__main__', head)
 
 
+class TestPlatformArguments(unittest.TestCase):
+    """PyInstaller 参数按平台生成：分隔符 / 图标 / 可执行名"""
+
+    def test_add_binary_uses_platform_path_sep(self):
+        """POSIX 的 --add-binary 分隔符是 ':'（硬编码 ';' 会让 Linux 构建报错）"""
+        with patch.object(pc, 'path_sep', return_value=':'):
+            args = _args('gui', 'full', [('C:/ffmpeg/ffmpeg', '.')])
+        self.assertIn('--add-binary=C:/ffmpeg/ffmpeg:.', args)
+
+    def test_add_data_uses_platform_path_sep(self):
+        with patch.object(pc, 'path_sep', return_value=':'):
+            args = _args('gui', 'slim')
+        self.assertIn('--add-data=ico:ico', args)
+        self.assertIn('--add-data=gui/styles:gui/styles', args)
+
+    def test_windows_separator_stays_semicolon(self):
+        with patch.object(pc, 'path_sep', return_value=';'):
+            args = _args('tui', 'full', [('X:/ffmpeg/ffmpeg.exe', '.')])
+        self.assertIn('--add-binary=X:/ffmpeg/ffmpeg.exe;.', args)
+
+    def test_path_sep_is_os_pathsep(self):
+        self.assertEqual(pc.path_sep(), os.pathsep)
+        with fake_platform(windows=True):
+            self.assertIn('--add-data=ico;ico', _args('gui', 'slim'))
+
+    def test_executable_name_per_platform(self):
+        with fake_platform(windows=True):
+            self.assertEqual(build.executable_name('MediaConverter'), 'MediaConverter.exe')
+        with fake_platform(macos=True):
+            self.assertEqual(build.executable_name('MediaConverter'), 'MediaConverter')
+        with fake_platform(linux=True):
+            self.assertEqual(build.executable_name('MediaConverterTUI'), 'MediaConverterTUI')
+
+    def test_ffmpeg_binary_names_per_platform(self):
+        with fake_platform(windows=True):
+            self.assertEqual(build.ffmpeg_binary_names(), ('ffmpeg.exe', 'ffprobe.exe'))
+        with fake_platform(linux=True):
+            self.assertEqual(build.ffmpeg_binary_names(), ('ffmpeg', 'ffprobe'))
+
+    def test_icon_args_windows_uses_ico(self):
+        with fake_platform(windows=True):
+            args = build.icon_args()
+        self.assertEqual(args, ['--icon', str(build.WINDOWS_ICON)])
+
+    def test_icon_args_linux_omits_icon(self):
+        """Linux 不传 --icon（图标交给 AppImage / .desktop）"""
+        with fake_platform(linux=True):
+            self.assertEqual(build.icon_args(), [])
+            self.assertNotIn('--icon', _args('gui', 'slim'))
+
+    def test_icon_args_macos_only_when_icns_exists(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            icns = Path(tmp) / 'MediaConverter.icns'
+            with fake_platform(macos=True), patch.object(build, 'ICNS_PATH', icns):
+                self.assertEqual(build.icon_args(), [], '未生成 .icns 时不能把缺失路径传给 PyInstaller')
+                icns.write_bytes(b'icns\x00\x00\x00\x10ic08\x00\x00\x00\x08')
+                self.assertEqual(build.icon_args(), ['--icon', str(icns)])
+
+    def test_gui_windowed_on_macos_for_app_bundle(self):
+        """macOS 的 GUI 必须 --windowed 才会产出 .app"""
+        with fake_platform(macos=True):
+            self.assertIn('--windowed', _args('gui', 'slim'))
+
+    def test_tui_keeps_console_on_macos(self):
+        """TUI 在各平台都保留控制台（不传 --windowed）"""
+        with fake_platform(macos=True):
+            self.assertNotIn('--windowed', _args('tui', 'slim'))
+        with fake_platform(windows=True):
+            self.assertNotIn('--windowed', _args('tui', 'slim'))
+
+
+class TestPlatformDefaults(unittest.TestCase):
+    """缺省变体按平台：Windows full，Linux / macOS slim"""
+
+    def test_windows_default_variant_is_full(self):
+        with fake_platform(windows=True), patch.dict(os.environ, {}, clear=False):
+            os.environ.pop('MC_VARIANT', None)
+            self.assertEqual(build.default_variant(), 'full')
+            self.assertEqual(build.parse_args([]).variant, 'full')
+
+    def test_posix_default_variant_is_slim(self):
+        for kwargs in ({'macos': True}, {'linux': True}):
+            with fake_platform(**kwargs), patch.dict(os.environ, {}, clear=False):
+                os.environ.pop('MC_VARIANT', None)
+                self.assertEqual(build.default_variant(), 'slim')
+                self.assertEqual(build.parse_args([]).variant, 'slim')
+
+    def test_env_variable_overrides_platform_default(self):
+        with fake_platform(linux=True), patch.dict(os.environ, {'MC_VARIANT': 'full'}):
+            self.assertEqual(build.parse_args([]).variant, 'full')
+
+    def test_empty_env_falls_back_to_platform_default(self):
+        with fake_platform(linux=True), patch.dict(os.environ, {'MC_VARIANT': ''}):
+            self.assertEqual(build.parse_args([]).variant, 'slim')
+
+
+class TestBinaryFiltering(unittest.TestCase):
+    """内置文件过滤：Windows 看 .exe/.dll，POSIX 看 ffmpeg/ffprobe/.so*/.dylib"""
+
+    def _make_ffmpeg_dir(self, root: Path) -> Path:
+        ffmpeg_dir = root / 'ffmpeg'
+        ffmpeg_dir.mkdir(parents=True)
+        for name in ('ffmpeg.exe', 'ffprobe.exe', 'ffmpeg', 'ffprobe',
+                     'avcodec-60.dll', 'libavcodec.so.60', 'libavutil.dylib', 'readme.txt'):
+            (ffmpeg_dir / name).write_text(name, encoding='utf-8')
+        return ffmpeg_dir
+
+    def test_collect_binaries_windows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_ffmpeg_dir(root)
+            with fake_platform(windows=True), patch.object(build, 'ROOT', root):
+                names = {Path(src).name for src, _dst in build.collect_binaries(verbose=False)}
+        self.assertEqual(names, {'ffmpeg.exe', 'ffprobe.exe', 'avcodec-60.dll'})
+
+    def test_collect_binaries_posix(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._make_ffmpeg_dir(root)
+            with fake_platform(linux=True), patch.object(build, 'ROOT', root):
+                names = {Path(src).name for src, _dst in build.collect_binaries(verbose=False)}
+        self.assertEqual(names, {'ffmpeg', 'ffprobe', 'libavcodec.so.60', 'libavutil.dylib'})
+
+    def test_collect_binaries_missing_dir_is_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(build, 'ROOT', Path(tmp)):
+                self.assertEqual(build.collect_binaries(verbose=False), [])
+
+
+class TestFullVariantPerPlatform(unittest.TestCase):
+    """Full 变体：Windows 可自动下载，POSIX 只接受本地二进制"""
+
+    def test_posix_full_refuses_auto_download(self):
+        """POSIX 上即使 FFMPEG_AUTO_DOWNLOAD=true 也不能下载，必须非 0 退出"""
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with fake_platform(macos=True), \
+                    patch.object(build, 'ROOT', Path(tmp)), \
+                    patch.object(build, 'AUTO_DOWNLOAD', True), \
+                    patch.object(build, 'FFMPEG_SOURCE', ''), \
+                    patch.object(build, 'download_ffmpeg',
+                                 side_effect=AssertionError('POSIX 不允许自动下载')), \
+                    patch('builtins.input', side_effect=AssertionError('POSIX 不应交互询问')), \
+                    contextlib.redirect_stdout(out):
+                code = build.main(['--ui', 'gui', '--variant', 'full'])
+        text = out.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn('不支持自动下载', text)
+        self.assertIn('--variant slim', text)
+
+    def test_posix_full_without_local_binaries_returns_1(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with fake_platform(linux=True), \
+                    patch.object(build, 'ROOT', Path(tmp)), \
+                    patch.object(build, 'AUTO_DOWNLOAD', False), \
+                    patch.object(build, 'FFMPEG_SOURCE', ''), \
+                    contextlib.redirect_stdout(out):
+                code = build.main(['--ui', 'gui', '--variant', 'full'])
+        text = out.getvalue()
+        self.assertEqual(code, 1)
+        self.assertIn('Full 版需要本机已有的 ffmpeg', text)
+
+    def test_posix_full_accepts_local_binaries(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ffmpeg_dir = root / 'ffmpeg'
+            ffmpeg_dir.mkdir()
+            for name in ('ffmpeg', 'ffprobe', 'libavcodec.so.60'):
+                (ffmpeg_dir / name).write_text('bin', encoding='utf-8')
+            with fake_platform(linux=True), \
+                    patch.object(build, 'ROOT', root), \
+                    patch.object(build, 'AUTO_DOWNLOAD', True), \
+                    patch.object(build, 'FFMPEG_SOURCE', ''), \
+                    contextlib.redirect_stdout(out):
+                self.assertTrue(build.prepare_ffmpeg())
+                binaries = build.collect_binaries(verbose=False)
+        self.assertEqual({Path(src).name for src, _dst in binaries},
+                         {'ffmpeg', 'ffprobe', 'libavcodec.so.60'})
+        self.assertIn('使用现有的 ffmpeg 文件', out.getvalue())
+
+    def test_posix_full_args_use_colon_separator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            ffmpeg_dir = root / 'ffmpeg'
+            ffmpeg_dir.mkdir()
+            (ffmpeg_dir / 'ffmpeg').write_text('bin', encoding='utf-8')
+            with fake_platform(linux=True), \
+                    patch.object(build, 'ROOT', root), \
+                    patch.object(pc, 'path_sep', return_value=':'):
+                args = build.pyinstaller_args('gui', 'full')
+        self.assertIn(f'--add-binary={ffmpeg_dir / "ffmpeg"}:.', args)
+
+    def test_windows_full_still_downloads(self):
+        """Windows 保持现有自动下载链路：无本地文件时会调用 download_ffmpeg"""
+        out = io.StringIO()
+        calls = {}
+
+        def fake_download(target_dir):
+            calls['called'] = True
+            (target_dir / 'ffmpeg.exe').write_text('x', encoding='utf-8')
+            (target_dir / 'ffprobe.exe').write_text('x', encoding='utf-8')
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with fake_platform(windows=True), \
+                    patch.object(build, 'ROOT', root), \
+                    patch.object(build, 'AUTO_DOWNLOAD', True), \
+                    patch.object(build, 'FFMPEG_SOURCE', ''), \
+                    patch.object(build, 'download_ffmpeg', side_effect=fake_download), \
+                    contextlib.redirect_stdout(out):
+                self.assertTrue(build.prepare_ffmpeg())
+        self.assertTrue(calls.get('called'))
+
+    def test_download_ffmpeg_is_windows_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with fake_platform(linux=True), contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertFalse(build.download_ffmpeg(Path(tmp)))
+            self.assertIn('仅支持 Windows', out.getvalue())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class TestCopyDist(unittest.TestCase):
+    """产物复制：主程序名 / macOS .app 包 / 缺失报错"""
+
+    def _prepare_root(self, root: Path) -> None:
+        (root / 'LICENSE').write_text('GPLv3', encoding='utf-8')
+
+    def test_copy_dist_windows_uses_exe_suffix(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._prepare_root(root)
+            product = root / 'dist' / 'MediaConverter'
+            product.mkdir(parents=True)
+            (product / 'MediaConverter.exe').write_text('exe', encoding='utf-8')
+            with fake_platform(windows=True), patch.object(build, 'ROOT', root), \
+                    contextlib.redirect_stdout(out):
+                self.assertTrue(build._copy_dist('MediaConverter'))
+            self.assertTrue((root / 'MediaConverter' / 'MediaConverter.exe').is_file())
+            self.assertTrue((root / 'MediaConverter' / 'LICENSE').is_file())
+        self.assertIn('运行方式: MediaConverter/MediaConverter.exe', out.getvalue())
+
+    def test_copy_dist_posix_uses_bare_name(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._prepare_root(root)
+            product = root / 'dist' / 'MediaConverter-slim'
+            product.mkdir(parents=True)
+            (product / 'MediaConverter-slim').write_text('bin', encoding='utf-8')
+            with fake_platform(linux=True), patch.object(build, 'ROOT', root), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(build._copy_dist('MediaConverter-slim'))
+            self.assertTrue((root / 'MediaConverter-slim' / 'MediaConverter-slim').is_file())
+        self.assertIn('build_appimage.sh', out.getvalue())
+
+    def test_copy_dist_macos_prefers_app_bundle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._prepare_root(root)
+            bundle = root / 'dist' / 'MediaConverter.app' / 'Contents' / 'MacOS'
+            bundle.mkdir(parents=True)
+            (bundle / 'MediaConverter').write_text('bin', encoding='utf-8')
+            with fake_platform(macos=True), patch.object(build, 'ROOT', root), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertTrue(build._copy_dist('MediaConverter'))
+            final = root / 'MediaConverter.app'
+            self.assertTrue((final / 'Contents' / 'MacOS' / 'MediaConverter').is_file())
+            self.assertTrue((final / 'Contents' / 'Resources' / 'LICENSE').is_file())
+        self.assertIn('make_dmg.sh', out.getvalue())
+
+    def test_copy_dist_missing_executable_returns_false(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._prepare_root(root)
+            (root / 'dist' / 'MediaConverter').mkdir(parents=True)
+            with fake_platform(windows=True), patch.object(build, 'ROOT', root), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                self.assertFalse(build._copy_dist('MediaConverter'))
+        self.assertIn('打包失败', out.getvalue())
+
+
 class TestParseArgs(unittest.TestCase):
     """命令行解析"""
 
@@ -97,7 +405,7 @@ class TestParseArgs(unittest.TestCase):
             os.environ.pop('MC_VARIANT', None)
             args = build.parse_args([])
         self.assertEqual(args.ui, 'gui')
-        self.assertEqual(args.variant, 'full')
+        self.assertEqual(args.variant, build.default_variant())
         self.assertFalse(args.dry_run)
 
     def test_explicit(self):
@@ -140,6 +448,20 @@ class TestDryRun(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn('MediaConverter-slim', text)
         self.assertNotIn('--add-binary', text)
+
+    def test_dry_run_posix_full_never_downloads(self):
+        out = io.StringIO()
+        with fake_platform(linux=True), \
+                patch.object(build, 'prepare_ffmpeg',
+                             side_effect=AssertionError('dry-run 不应准备 FFmpeg')), \
+                patch.object(build, 'collect_binaries', return_value=[]), \
+                patch.object(pc, 'path_sep', return_value=':'), \
+                contextlib.redirect_stdout(out):
+            code = build.main(['--ui', 'gui', '--variant', 'full', '--dry-run'])
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn('--add-data=ico:ico', text)
+        self.assertIn('不会自动下载', text)
 
 
 class TestNames(unittest.TestCase):

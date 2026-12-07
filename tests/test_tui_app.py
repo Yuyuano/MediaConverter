@@ -10,6 +10,7 @@
 因此不依赖本机是否安装 FFmpeg。
 """
 
+import importlib.util
 import os
 import sys
 import tempfile
@@ -23,6 +24,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
+from textual.css.query import NoMatches  # noqa: E402
 from textual.widgets import (  # noqa: E402
     Button,
     DataTable,
@@ -37,6 +39,8 @@ from textual.widgets import (  # noqa: E402
     TabbedContent,
 )
 
+from core import platform_compat as pc  # noqa: E402
+from core import updater  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 from tui import log_bridge  # noqa: E402
 from tui.app import (  # noqa: E402
@@ -45,6 +49,8 @@ from tui.app import (  # noqa: E402
     InstallFFmpegModal,
     MediaConverterTUI,
     OverwriteModal,
+    UpdateModal,
+    _build_kind_text,
 )
 from tui.i18n import configure_language, reset_language  # noqa: E402
 
@@ -56,6 +62,25 @@ BOOTSTRAP_FAIL = {'ok': False, 'ffmpeg': None, 'source': None,
 # 更新检查环境变量闸门：本文件只测界面行为，绝不允许触发真实网络请求
 # （需要测自动检查的用例在 tests/test_tui_update.py 里显式打开并 mock 网络）
 UPDATE_ENV = 'MEDIACONVERTER_NO_UPDATE_CHECK'
+
+
+def _posix(macos: bool = False):
+    """模拟非 Windows 平台（patch 平台标志，自动更新能力随之关闭）"""
+    return patch.multiple(
+        pc,
+        IS_WINDOWS=False,
+        IS_MACOS=macos,
+        IS_LINUX=not macos,
+        AUTO_UPDATE_SUPPORTED=False,
+    )
+
+
+def _load_entry_module():
+    """按文件路径加载入口 ``tui.py``（与 ``tui`` 包重名，不能直接 import）"""
+    spec = importlib.util.spec_from_file_location('tui_entry_under_test', ROOT / 'tui.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class _NoUpdateCheckCase(unittest.IsolatedAsyncioTestCase):
@@ -621,6 +646,224 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
                     await pilot.pause()
                 self.assertFalse(run.called)
                 app._installing_ffmpeg = False
+
+
+class TestTuiStdio(unittest.TestCase):
+    """入口 stdio 准备：三平台都切 UTF-8（不再只在 Windows 执行）"""
+
+    @staticmethod
+    def _stream():
+        """可记录 reconfigure 调用的假输出流"""
+        class _Stream:
+            def __init__(self):
+                self.calls = []
+
+            def reconfigure(self, **kwargs):
+                self.calls.append(kwargs)
+
+        return _Stream()
+
+    def test_prepare_stdio_runs_on_posix(self):
+        entry = _load_entry_module()
+        out, err = self._stream(), self._stream()
+        with patch.object(sys, 'stdout', out), patch.object(sys, 'stderr', err), \
+                patch.object(sys, 'platform', 'linux'):
+            entry._prepare_stdio()
+        self.assertEqual(out.calls, [{'encoding': 'utf-8', 'errors': 'replace'}])
+        self.assertEqual(err.calls, [{'encoding': 'utf-8', 'errors': 'replace'}])
+
+    def test_prepare_stdio_runs_on_macos(self):
+        entry = _load_entry_module()
+        out, err = self._stream(), self._stream()
+        with patch.object(sys, 'stdout', out), patch.object(sys, 'stderr', err), \
+                patch.object(sys, 'platform', 'darwin'):
+            entry._prepare_stdio()
+        self.assertEqual(len(out.calls), 1)
+        self.assertEqual(len(err.calls), 1)
+
+    def test_prepare_stdio_runs_on_windows(self):
+        """Windows 行为不变（仍切 UTF-8）"""
+        entry = _load_entry_module()
+        out, err = self._stream(), self._stream()
+        with patch.object(sys, 'stdout', out), patch.object(sys, 'stderr', err), \
+                patch.object(sys, 'platform', 'win32'):
+            entry._prepare_stdio()
+        self.assertEqual(len(out.calls), 1)
+        self.assertEqual(len(err.calls), 1)
+
+    def test_prepare_stdio_ignores_unsupported_streams(self):
+        """不支持 reconfigure / 已关闭的流被静默跳过（LANG=C、管道重定向）"""
+        entry = _load_entry_module()
+
+        class _Bad:
+            def reconfigure(self, **kwargs):
+                raise ValueError('closed')
+
+        class _NoReconfigure:
+            pass
+
+        with patch.object(sys, 'stdout', _Bad()), \
+                patch.object(sys, 'stderr', _NoReconfigure()):
+            entry._prepare_stdio()  # 不应抛异常
+
+
+class TestTuiPlatformBranches(_NoUpdateCheckCase):
+    """非 Windows 分支：安装提示、命令预览、ASCII 符号、构建类型"""
+
+    async def test_posix_install_modal_has_no_winget_button(self):
+        """Linux/macOS 询问窗不提供自动安装按钮，只展示包管理器命令"""
+        with _posix(), patch.object(pc, 'package_manager', return_value='brew'):
+            async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
+                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                modal = app.screen
+                with self.assertRaises(NoMatches):
+                    modal.query_one('#install', Button)
+                self.assertTrue(modal.query_one('#skip', Button).display)
+                command = str(modal.query_one('#install-cmd', Static).content)
+                self.assertIn('brew install ffmpeg', command)
+                hint = str(modal.query_one('#install-hint', Static).content)
+                self.assertIn('ffmpeg', hint)
+                self.assertNotIn('winget', command.lower())
+
+    async def test_posix_skip_does_not_start_winget(self):
+        """跳过安装只记录状态，不启动任何安装任务"""
+        with _posix(), patch.object(pc, 'package_manager', return_value='apt'), \
+                patch('tui.app.install_ffmpeg') as install:
+            async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
+                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                await pilot.press('escape')
+                await _wait_until(
+                    pilot, lambda: 'skipped' in [c.args[0] for c in marked.call_args_list])
+                self.assertIn('skipped', [c.args[0] for c in marked.call_args_list])
+                self.assertFalse(install.called)
+
+    async def test_posix_start_install_is_refused(self):
+        """即使被调用也不启动安装线程，改为在日志里给命令"""
+        async with _app() as (app, pilot, _converter):
+            with _posix(), patch.object(pc, 'package_manager', return_value='apt'), \
+                    patch('tui.app.install_ffmpeg') as install:
+                app._start_ffmpeg_install()
+                await pilot.pause()
+            self.assertFalse(install.called, '非 Windows 平台不得启动安装线程')
+            self.assertFalse(app._installing_ffmpeg)
+            rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
+            self.assertIn('apt-get', rendered)
+
+    async def test_posix_preview_uses_shell_join(self):
+        """非 Windows 用 shlex 安全引用（$ 与反引号不会被 shell 展开）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            command = ['ffmpeg', '-i', 'a b.mp4', '$HOME/out.mp4', '`x`.mp4']
+            async with _app() as (app, pilot, _converter):
+                app.query_one('#input-file', Input).value = str(source)
+                with _posix(), patch('tui.app.command_preview', return_value=command):
+                    app.action_preview()
+                    await pilot.pause()
+                self.assertIsInstance(app.screen, CommandModal)
+                text = str(app.screen.query_one('#cmd-text', Static).content)
+                self.assertIn("'$HOME/out.mp4'", text)
+                self.assertIn("'a b.mp4'", text)
+                self.assertIn("'`x`.mp4'", text)
+
+    async def test_ascii_symbols_env_switches_prefix(self):
+        """MEDIACONVERTER_ASCII=1 时日志前缀用 x / ! 代替 ✖ / ⚠"""
+        async with _app() as (app, pilot, _converter):
+            with patch.dict(os.environ, {'MEDIACONVERTER_ASCII': '1'}):
+                app._write_log_level('error', 'boom-ascii')
+                app._write_log_level('warning', 'warn-ascii')
+            await pilot.pause()
+            rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
+            self.assertIn('x boom-ascii', rendered)
+            self.assertIn('! warn-ascii', rendered)
+            self.assertNotIn('✖', rendered)
+
+    async def test_default_symbols_unchanged(self):
+        """默认行为不变：仍用 ✖ / ⚠ 前缀"""
+        async with _app() as (app, pilot, _converter):
+            os.environ.pop('MEDIACONVERTER_ASCII', None)
+            app._write_log_level('error', 'boom-default')
+            await pilot.pause()
+            rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
+            self.assertIn('✖ boom-default', rendered)
+
+    def test_build_kind_text_posix_hides_installed(self):
+        """非 Windows 不显示「安装版」（Inno Setup 判定是 Windows 专有）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            info = updater.BuildInfo(
+                ui='tui', variant='full', frozen=True, installed=True,
+                program_dir=Path(tmp), exe_path=Path(tmp) / 'MediaConverterTUI',
+            )
+            configure_language('zh')
+            with _posix():
+                kind = _build_kind_text(info)
+            self.assertIn('便携版', kind)
+            self.assertNotIn('安装版', kind)
+            with patch.object(pc, 'IS_WINDOWS', True):
+                self.assertIn('安装版', _build_kind_text(info))
+
+    async def test_gpu_report_shows_encoder_on_new_platforms(self):
+        """macOS / Linux：GPU 日志额外显示实际硬件编码器"""
+        async with _app() as (app, pilot, _converter):
+            app._write_gpu_report({'gpu_status': {
+                'usable': True, 'hardware_type': 'apple',
+                'hardware_name': 'Apple M2', 'encoder': 'h264_videotoolbox',
+            }})
+            await pilot.pause()
+            rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
+            self.assertIn('Apple M2', rendered)
+            self.assertIn('h264_videotoolbox', rendered)
+
+    async def test_gpu_report_windows_log_unchanged(self):
+        """Windows 日志逐字不变：不追加编码器行"""
+        async with _app() as (app, pilot, _converter):
+            app._write_gpu_report({'gpu_status': {
+                'usable': True, 'hardware_type': 'nvidia',
+                'hardware_name': 'RTX 3060', 'encoder': 'h264_nvenc',
+            }})
+            await pilot.pause()
+            rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
+            self.assertIn('GPU 加速: RTX 3060', rendered)
+            self.assertNotIn('h264_nvenc', rendered)
+
+    def test_gpu_summary_new_platform_labels(self):
+        """新平台（Apple / VAAPI）无具体型号时用中英成对厂商标签"""
+        name, usable = MediaConverterTUI._gpu_summary({
+            'ok': True, 'gpu_type': 'vaapi', 'gpu_name': '',
+            'gpu_status': {'usable': True, 'hardware_type': 'vaapi',
+                           'encoder': 'h264_vaapi'},
+        })
+        self.assertTrue(usable)
+        self.assertEqual(name, 'VAAPI 硬件编码')
+
+        name, usable = MediaConverterTUI._gpu_summary({
+            'ok': True, 'gpu_type': 'apple', 'gpu_name': '',
+            'gpu_status': {'usable': True, 'hardware_type': 'apple',
+                           'encoder': 'h264_videotoolbox'},
+        })
+        self.assertTrue(usable)
+        self.assertEqual(name, 'Apple (VideoToolbox)')
+
+    def test_gpu_summary_windows_labels_unchanged(self):
+        """Windows 展示名与旧版一致（仍为厂商大写名，不变成编码器名）"""
+        name, usable = MediaConverterTUI._gpu_summary({
+            'ok': True, 'gpu_type': 'nvidia', 'gpu_name': '',
+            'gpu_status': {'usable': True, 'hardware_type': 'nvidia',
+                           'encoder': 'h264_nvenc'},
+        })
+        self.assertTrue(usable)
+        self.assertEqual(name, 'NVIDIA')
+
+    def test_ffmpeg_missing_text_platform(self):
+        """缺 FFmpeg 的阶段文案不再硬编码 ffmpeg.exe"""
+        # 该方法只读模块级平台常量，不需要真正的 App 实例（避免启动副作用）
+        with _posix():
+            text = MediaConverterTUI._ffmpeg_missing_text(None)
+            self.assertIn('请先安装', text)
+            self.assertNotIn('ffmpeg.exe', text)
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(pc, 'FFMPEG_EXE', 'ffmpeg.exe'):
+            self.assertIn('ffmpeg.exe', MediaConverterTUI._ffmpeg_missing_text(None))
 
 
 if __name__ == '__main__':

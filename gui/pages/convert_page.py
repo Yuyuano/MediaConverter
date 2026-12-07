@@ -29,6 +29,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QKeySequence, QShortcut
 
 from core.options import ConvertOptions
+from core import platform_compat as pc
 from gui import design as D
 from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader
@@ -102,7 +103,7 @@ class ConvertPage(QWidget):
         self.header = PageHeader(title, subtitle)
         self.btn_batch = QPushButton("批量转换")
         self.btn_batch.setObjectName("ghostBtn")
-        self.btn_batch.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_batch, D.H_BUTTON)
         self.btn_batch.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_batch.setToolTip("一次转换多个文件（Ctrl+B）")
         self.btn_batch.clicked.connect(self._open_batch)
@@ -110,7 +111,7 @@ class ConvertPage(QWidget):
 
         self.btn_concat = QPushButton("视频拼接")
         self.btn_concat.setObjectName("ghostBtn")
-        self.btn_concat.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_concat, D.H_BUTTON)
         self.btn_concat.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_concat.setToolTip("把多段视频按顺序合并成一个文件")
         self.btn_concat.clicked.connect(self._open_concat)
@@ -146,7 +147,7 @@ class ConvertPage(QWidget):
         self.combo_output = QComboBox()
         self.combo_output.addItem("与源文件同目录")
         self.combo_output.setEditable(True)
-        self.combo_output.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_output, D.H_INPUT)
         self.combo_output.setMinimumWidth(120)
         self.combo_output.setSizePolicy(QSizePolicy.Policy.Expanding,
                                         QSizePolicy.Policy.Fixed)
@@ -154,7 +155,7 @@ class ConvertPage(QWidget):
         self.combo_output.currentTextChanged.connect(lambda _: self._update_output_preview())
         dir_row.addWidget(self.combo_output, 1)
         self.btn_browse = QPushButton("浏览")
-        self.btn_browse.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_browse, D.H_BUTTON)
         self.btn_browse.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_browse.clicked.connect(self._browse_dir)
         dir_row.addWidget(self.btn_browse)
@@ -227,14 +228,14 @@ class ConvertPage(QWidget):
 
         self.btn_open_out = QPushButton("打开输出目录")
         self.btn_open_out.setObjectName("ghostBtn")
-        self.btn_open_out.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_open_out, D.H_BUTTON)
         self.btn_open_out.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_out.setVisible(False)
         self.btn_open_out.clicked.connect(self._open_output_dir)
         btn_layout.addWidget(self.btn_open_out)
 
         self.btn_preview = QPushButton("预览命令")
-        self.btn_preview.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_preview, D.H_BUTTON)
         self.btn_preview.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_preview.setToolTip("查看将要执行的 FFmpeg 命令（Ctrl+P）")
         self.btn_preview.clicked.connect(self._on_preview)
@@ -242,7 +243,7 @@ class ConvertPage(QWidget):
 
         self.btn_convert = QPushButton("开始转换")
         self.btn_convert.setObjectName("primaryBtn")
-        self.btn_convert.setFixedHeight(D.H_BUTTON_PRIMARY)
+        D.apply_control_height(self.btn_convert, D.H_BUTTON_PRIMARY)
         self.btn_convert.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_convert.setToolTip("开始转换当前文件（Ctrl+Enter）")
         self.btn_convert.clicked.connect(self._on_convert)
@@ -257,10 +258,13 @@ class ConvertPage(QWidget):
         self._install_shortcuts()
 
     def _install_shortcuts(self):
-        def bind(seq: str, slot):
-            sc = QShortcut(QKeySequence(seq), self)
-            sc.setContext(Qt.ShortcutContext.WindowShortcut)
-            sc.activated.connect(slot)
+        def bind(sequence: str, slot):
+            # macOS 上 Ctrl 由 Qt 映射为 Command；辅助函数会额外注册 Meta 别名，
+            # 保证 Cmd+O / Ctrl+O 都能触发
+            for seq in D.shortcut_sequences(sequence):
+                sc = QShortcut(QKeySequence(seq), self)
+                sc.setContext(Qt.ShortcutContext.WindowShortcut)
+                sc.activated.connect(slot)
 
         bind("Ctrl+O", self.file_drop.select_file)
         bind("Ctrl+Return", self._on_convert)
@@ -437,7 +441,12 @@ class ConvertPage(QWidget):
         if cmd is None:
             QMessageBox.warning(self, "提示", "无法构建命令，请检查参数")
             return
-        cmd_text = ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in cmd)
+        # Windows 沿用原来的「按空格加引号」回显；POSIX 用 shlex 规则，
+        # 复制到 zsh / bash 时 $、反引号、单引号都不会被再次展开。
+        if pc.IS_WINDOWS:
+            cmd_text = ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in cmd)
+        else:
+            cmd_text = pc.shell_join(cmd)
         msg = QMessageBox(self)
         msg.setWindowTitle("FFmpeg 命令预览")
         msg.setText(cmd_text)
@@ -583,11 +592,9 @@ class ConvertPage(QWidget):
         if not os.path.isdir(folder):
             QMessageBox.warning(self, "提示", f"目录不存在:\n{folder}")
             return
-        if os.name == 'nt':
-            os.startfile(folder)
-        else:
-            import subprocess
-            subprocess.run(['xdg-open', folder])
+        # 统一走跨平台封装：Windows os.startfile / macOS open / Linux xdg-open
+        if not pc.open_path(folder):
+            self.status_message.emit("无法打开输出目录")
 
     def _on_cancel(self):
         if self._worker and self._worker.isRunning():

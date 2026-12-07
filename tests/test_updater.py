@@ -528,6 +528,129 @@ class TestApplyUpdate(unittest.TestCase):
             updater.apply_update(package, _build(variant='source'), wait_pid=1)
 
 
+class TestNonWindowsDegradation(unittest.TestCase):
+    """非 Windows 平台降级：不自动检查、不选 Windows 安装包、不生成 / 不执行 ps1。
+
+    被测模块用 ``from core import platform_compat as pc`` 引用依赖，所以
+    patch 对准 ``core.updater.auto_update_supported``（模块引用点）或
+    ``core.platform_compat.auto_update_supported``（底层实现）都能生效。
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.settings = updater.UpdateSettings.load(self.dir / 'update.json')
+        self.build = _build(program_dir=self.dir / 'MediaConverter')
+
+    @staticmethod
+    def _unsupported():
+        return patch.object(updater, 'auto_update_supported', return_value=False)
+
+    def test_auto_update_supported_delegates_to_platform_compat(self):
+        with patch('core.platform_compat.auto_update_supported', return_value=False):
+            self.assertFalse(updater.auto_update_supported())
+        with patch('core.platform_compat.auto_update_supported', return_value=True):
+            self.assertTrue(updater.auto_update_supported())
+
+    def test_platform_display_name(self):
+        with patch('core.platform_compat.current_platform', return_value='linux'):
+            self.assertEqual(updater.platform_display_name(), 'Linux')
+        with patch('core.platform_compat.current_platform', return_value='macos'):
+            self.assertEqual(updater.platform_display_name(), 'macOS')
+        with patch('core.platform_compat.current_platform', return_value='windows'):
+            self.assertEqual(updater.platform_display_name(), 'Windows')
+
+    def test_should_auto_check_false_on_non_windows(self):
+        self.settings.auto_check = True
+        self.settings.last_check = 0.0
+        with self._unsupported():
+            self.assertFalse(self.settings.should_auto_check(1_800_000_000.0))
+            self.assertFalse(
+                updater.should_auto_check(self.settings, now=1_800_000_000.0))
+        # 未发生检查 → 不能写节流时间（否则平台受限会静默吃掉一次检查窗口）
+        self.assertEqual(self.settings.last_check, 0.0)
+
+    def test_should_auto_check_false_via_platform_compat_flag(self):
+        with patch('core.platform_compat.AUTO_UPDATE_SUPPORTED', False):
+            self.assertFalse(self.settings.should_auto_check(1_800_000_000.0))
+
+    def test_installed_detection_ignores_windows_uninstaller(self):
+        app_dir = self.dir / 'MediaConverter'
+        app_dir.mkdir()
+        (app_dir / 'unins000.exe').write_bytes(b'x')
+        with patch.object(sys, 'frozen', True, create=True), \
+                patch.object(sys, '_MEIPASS', str(self.dir / 'none'), create=True), \
+                patch('core.platform_compat.IS_WINDOWS', False):
+            info = updater.detect_build_info('gui', program_dir=app_dir)
+        self.assertTrue(info.frozen)
+        # 非 Windows 绝不能因为 unins*.exe 被判成安装版
+        self.assertFalse(info.installed)
+        self.assertEqual(info.variant, 'slim')
+        with self._unsupported():
+            self.assertEqual(info.package_extension, '')
+
+    def test_bundled_ffmpeg_without_exe_suffix(self):
+        meipass = self.dir / '_internal'
+        meipass.mkdir()
+        (meipass / 'ffmpeg').write_bytes(b'x')
+        with patch.object(sys, 'frozen', True, create=True), \
+                patch.object(sys, '_MEIPASS', str(meipass), create=True), \
+                patch('core.platform_compat.IS_WINDOWS', False), \
+                patch('core.platform_compat.FFMPEG_EXE', 'ffmpeg'):
+            info = updater.detect_build_info(
+                'gui', program_dir=self.dir / 'MediaConverter',
+                executable=self.dir / 'MediaConverter' / 'MediaConverter')
+        self.assertEqual(info.variant, 'full')
+        self.assertFalse(info.installed)
+
+    def test_expected_asset_name_empty_on_non_windows(self):
+        with self._unsupported():
+            self.assertEqual(
+                updater.expected_asset_name('5.7.0', _build(installed=True)), '')
+            self.assertEqual(updater.expected_asset_name('5.7.0', _build()), '')
+
+    def test_never_selects_windows_installer(self):
+        assets = (
+            _asset('MediaConverter-v5.7.0-full-setup.exe'),
+            _asset('MediaConverter-v5.7.0-full.zip'),
+        )
+        latest = updater.ReleaseInfo(
+            version='5.7.0', tag='v5.7.0', title='', notes='', page_url='',
+            published_at='', assets=assets)
+        result = updater.UpdateCheckResult(True, '5.6.1', latest=latest)
+        with self._unsupported():
+            self.assertIsNone(updater.find_update_asset(
+                assets, '5.7.0', _build(installed=True)))
+            self.assertIsNone(updater.find_update_asset(assets, '5.7.0', _build()))
+            self.assertIsNone(updater.update_asset_for(result, _build()))
+
+    def test_build_update_script_raises_without_writing_ps1(self):
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        updates = self.dir / 'updates'
+        with self._unsupported(), \
+                patch.object(updater, 'updates_dir', return_value=updates):
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.build_update_script(package, self.build, wait_pid=1)
+        self.assertIn('手动下载', str(caught.exception))
+        self.assertFalse((updates / 'apply_update.ps1').exists())
+        self.assertFalse(updates.exists())
+
+    def test_apply_update_never_starts_powershell(self):
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        updates = self.dir / 'updates'
+        with self._unsupported(), \
+                patch.object(updater, 'updates_dir', return_value=updates), \
+                patch.object(updater.subprocess, 'Popen') as popen:
+            with self.assertRaises(updater.UpdateError) as caught:
+                updater.apply_update(package, self.build, wait_pid=1)
+        self.assertIn('仅支持 Windows', str(caught.exception))
+        popen.assert_not_called()
+        self.assertFalse((updates / 'apply_update.ps1').exists())
+
+
 class TestHelpers(unittest.TestCase):
     def test_open_url(self):
         with patch.object(updater.webbrowser, 'open', return_value=True):

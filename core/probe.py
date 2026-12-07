@@ -9,6 +9,7 @@ from typing import Optional, Dict
 
 from .options import ConvertOptions
 from .constants import FFMPEG_SUBPROCESS_TIMEOUT
+from . import platform_compat as pc
 
 logger = logging.getLogger('MediaConverter')
 
@@ -69,7 +70,7 @@ class MediaProbe:
             r = subprocess.run(
                 cmd, capture_output=True, text=True,
                 encoding='utf-8', errors='replace',
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                **pc.no_window_kwargs(),
                 timeout=FFMPEG_SUBPROCESS_TIMEOUT
             )
             if r.returncode != 0 or not r.stdout.strip():
@@ -113,7 +114,7 @@ class MediaProbe:
             r = subprocess.run(
                 cmd, capture_output=True, text=True,
                 encoding='utf-8', errors='replace',
-                creationflags=subprocess.CREATE_NO_WINDOW,
+                **pc.no_window_kwargs(),
                 timeout=FFMPEG_SUBPROCESS_TIMEOUT
             )
             return float(r.stdout.strip()) if r.stdout.strip() else 0.0
@@ -204,7 +205,7 @@ class MediaProbe:
             r = subprocess.run(
                 cmd, capture_output=True, text=True,
                 encoding='utf-8', errors='replace',
-                timeout=FFMPEG_SUBPROCESS_TIMEOUT, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=FFMPEG_SUBPROCESS_TIMEOUT, **pc.no_window_kwargs()
             )
             for line in reversed(r.stderr.split('\n')):
                 m = _CROP_DETECT_RE.search(line)
@@ -224,7 +225,7 @@ class MediaProbe:
             r = subprocess.run(
                 cmd, capture_output=True, text=True,
                 encoding='utf-8', errors='replace',
-                timeout=FFMPEG_SUBPROCESS_TIMEOUT, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=FFMPEG_SUBPROCESS_TIMEOUT, **pc.no_window_kwargs()
             )
             return r.returncode == 0
         except (OSError, subprocess.SubprocessError):

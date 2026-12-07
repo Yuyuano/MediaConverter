@@ -56,7 +56,7 @@ class ConcatDialog(QDialog):
         btn_clear.setObjectName("dangerBtn")
         btn_clear.clicked.connect(self._clear_list)
         for b in (btn_add, btn_remove, btn_up, btn_down, btn_clear):
-            b.setFixedHeight(D.H_BUTTON)
+            D.apply_control_height(b, D.H_BUTTON)
             b.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_row.addWidget(btn_add)
         btn_row.addWidget(btn_remove)
@@ -72,10 +72,10 @@ class ConcatDialog(QDialog):
         self.edit_output = QLineEdit()
         self.edit_output.setPlaceholderText("选择输出路径…")
         self.edit_output.setReadOnly(True)
-        self.edit_output.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.edit_output, D.H_INPUT)
         output_row.addWidget(self.edit_output, 1)
         btn_output = QPushButton("浏览…")
-        btn_output.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(btn_output, D.H_BUTTON)
         btn_output.setCursor(Qt.CursorShape.PointingHandCursor)
         btn_output.clicked.connect(self._browse_output)
         output_row.addWidget(btn_output)
@@ -90,14 +90,14 @@ class ConcatDialog(QDialog):
 
         self.btn_start = QPushButton("开始拼接")
         self.btn_start.setObjectName("primaryBtn")
-        self.btn_start.setFixedHeight(D.H_BUTTON_PRIMARY)
+        D.apply_control_height(self.btn_start, D.H_BUTTON_PRIMARY)
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.clicked.connect(self._start_concat)
         self.btn_start.setEnabled(False)
         opts_row.addWidget(self.btn_start)
 
         self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_cancel, D.H_BUTTON)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self._cancel_concat)
@@ -152,7 +152,7 @@ class ConcatDialog(QDialog):
 
     def _browse_output(self):
         path, _ = QFileDialog.getSaveFileName(
-            self, "保存拼接视频", "", "视频文件 (*.mp4);;所有文件 (*.*)"
+            self, "保存拼接视频", "", "视频文件 (*.mp4);;所有文件 (*)"
         )
         if path:
             self.edit_output.setText(path)

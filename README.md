@@ -2,21 +2,21 @@
 
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
-![Platform](https://img.shields.io/badge/platform-Windows-lightgrey)
-![Version](https://img.shields.io/badge/version-5.6.1-green.svg)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
+![Version](https://img.shields.io/badge/version-5.6.2-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.6.1** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.6.2** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
-MediaConverter 是 Windows 上的一体化媒体转换工具，基于 **FFmpeg**，支持视频 / 图片 / 音频格式互转。
+MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体转换工具，基于 **FFmpeg**，支持视频 / 图片 / 音频格式互转。
 同时提供两套完全解耦的界面：**PyQt6 GUI**（拖拽、主题、拼接、智能压缩）与 **Textual TUI**（终端界面、中英双语，支持鼠标点击与键盘快捷键），
 两者共享同一套 `core/` 业务层，可分别打包为 **Slim**（不内置 FFmpeg）或 **Full**（内置 FFmpeg）版本。
 
-启动时会自动检测本机 FFmpeg；找不到时可**一键用 winget 安装**（只询问一次），最后回退到随包内置版本。
+启动时会自动检测本机 FFmpeg；找不到时 **Windows** 可一键用 `winget` 安装，**Linux / macOS** 给出 `brew` / `apt` / `dnf` / `pacman` 安装命令（都只提示一次），最后回退到随包内置版本（Full 变体）。
 
 ### 🖼️ 界面预览
 
@@ -62,21 +62,29 @@ cd MediaConverter
 
 # 2) 创建虚拟环境并安装依赖（含 GUI 的 PyQt6 与 TUI 的 Textual）
 python -m venv .venv
-.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\pip install -r requirements.txt      # Windows
+# .venv/bin/pip install -r requirements.txt         # Linux / macOS
 
 # 3) 运行 GUI 版
-.venv\Scripts\python main.py
+.venv\Scripts\python main.py                       # Windows
+# .venv/bin/python main.py                         # Linux / macOS
 
 # 4) 运行 TUI 版（终端界面）
-.venv\Scripts\python tui.py
+.venv\Scripts\python tui.py                        # Windows
+# .venv/bin/python tui.py                          # Linux / macOS
 
 # 5) 运行测试
-.venv\Scripts\python -m unittest discover tests -v
+.venv\Scripts\python -m unittest discover tests -v  # Windows
+# .venv/bin/python -m unittest discover tests -v    # Linux / macOS
 ```
 
-TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字体支持，建议使用等宽中文字体。
+Linux 需要桌面环境与 Qt 运行库（Debian / Ubuntu 可执行
+`sudo apt install libgl1 libegl1 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3 libfontconfig1`）；
+无显示环境（服务器 / CI）时设置 `QT_QPA_PLATFORM=offscreen`。
 
-> 普通用户无需配置 Python 环境：直接下载下一节的**安装版 setup.exe** 或**便携版 zip** 即可。
+TUI 需要等宽终端（Windows Terminal / 各平台现代终端均可）；中文字符需终端字体支持，建议使用等宽中文字体。
+
+> 普通用户无需配置 Python 环境：**Windows** 下载**安装版 setup.exe** 或**便携版 zip**；**Linux / macOS** 下载 **AppImage / dmg / tar.gz** 即可。
 
 ### 📦 下载发布包
 
@@ -86,10 +94,10 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 
 | 安装包 | 体积 | 说明 |
 |--------|------|------|
-| `MediaConverter-v5.6.1-full-setup.exe` | 82.1 MB | GUI · **内置 FFmpeg**，离线可用 |
-| `MediaConverter-v5.6.1-slim-setup.exe` | 26.6 MB | GUI · 本机检测 FFmpeg，缺失时 winget 自动安装 |
-| `MediaConverterTUI-v5.6.1-full-setup.exe` | 69.1 MB | TUI · **内置 FFmpeg**，终端运行 |
-| `MediaConverterTUI-v5.6.1-slim-setup.exe` | 13.6 MB | TUI · 精简包，终端运行 |
+| `MediaConverter-v5.6.2-full-setup.exe` | 82.1 MB | GUI · **内置 FFmpeg**，离线可用 |
+| `MediaConverter-v5.6.2-slim-setup.exe` | 26.6 MB | GUI · 本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-v5.6.2-full-setup.exe` | 69.1 MB | TUI · **内置 FFmpeg**，终端运行 |
+| `MediaConverterTUI-v5.6.2-slim-setup.exe` | 13.6 MB | TUI · 精简包，终端运行 |
 
 - 安装向导支持**简体中文 / English**（默认跟随系统语言）；
 - 默认**仅当前用户**安装（`%LOCALAPPDATA%\Programs`，免管理员），安装时也可切换为所有用户（`Program Files`，需管理员）；
@@ -102,15 +110,34 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 
 | 发布包 | 体积 | 说明 |
 |--------|------|------|
-| `MediaConverter-v5.6.1-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
-| `MediaConverter-v5.6.1-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
-| `MediaConverterTUI-v5.6.1-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
-| `MediaConverterTUI-v5.6.1-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
+| `MediaConverter-v5.6.2-full.zip` | 113 MB | GUI · **内置 FFmpeg**，完全离线可用，解压双击 `MediaConverter.exe` |
+| `MediaConverter-v5.6.2-slim.zip` | 36 MB | GUI · 精简包，本机检测 FFmpeg，缺失时 winget 自动安装 |
+| `MediaConverterTUI-v5.6.2-full.zip` | 91 MB | TUI · **内置 FFmpeg**，终端运行 `MediaConverterTUI.exe` |
+| `MediaConverterTUI-v5.6.2-slim.zip` | 14 MB | TUI · 精简包，终端运行 `MediaConverterTUI-slim.exe` |
 
 > Full 包内置的 FFmpeg 位于程序目录的 `_internal/` 下（PyInstaller 目录布局），程序自动识别；
 > 即使使用 Full 包，只要本机已安装 FFmpeg 仍会**优先使用本机版本**，没有时才回退到内置版本。
 > 便携版解压即用，所有配置 / 历史 / 日志都落在程序目录内，删除目录即可完全清理。
 > 下载：[Releases](https://github.com/Yuyuano/MediaConverter/releases)
+
+#### Linux / macOS
+
+Linux 与 macOS 由 CI 三平台矩阵构建，产物形式：
+
+| 发布包 | 平台 | 说明 |
+|--------|------|------|
+| `MediaConverter[-slim]-v<版本>-<架构>.AppImage` | Linux | 单文件可执行，`chmod +x` 后双击或命令行运行 |
+| `MediaConverter[-slim]-v<版本>-<架构>.dmg` | macOS | 打开后把 `.app` 拖入「应用程序」 |
+| `MediaConverter-v<版本>-<full\|slim>.tar.gz` | Linux / macOS | 免安装解压版（tar 保留可执行权限位） |
+
+- Linux / macOS 的 `full` 变体**不内置 FFmpeg**（发行包体积与许可考虑），请优先用系统包管理器安装
+  （`brew install ffmpeg` / `sudo apt install ffmpeg` 等），或用 `FFMPEG_PATH` 指向自备的 FFmpeg；
+- 首次运行 AppImage 若提示缺少 FUSE，可用 `./MediaConverter-*.AppImage --appimage-extract` 解包运行，
+  或安装 `libfuse2`；
+- macOS 未做代码签名，首次打开如被 Gatekeeper 拦截，可在「系统设置 → 隐私与安全性」中允许，
+  或执行 `xattr -dr com.apple.quarantine /Applications/MediaConverter.app`；
+- 程序目录不可写时（例如装到 `/usr` 或只读挂载），历史记录 / 日志 / 临时文件会**自动回落到用户数据目录**
+  （Linux `~/.local/share/MediaConverter`、macOS `~/Library/Application Support/MediaConverter`）。
 
 ### 🔄 关于与自动更新
 
@@ -121,19 +148,27 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 - **安装版（setup.exe）**：下载对应的 `*-setup.exe`，退出程序后由更新器**静默安装**新版本并重新启动；
 - **便携版（zip）**：下载对应的 `*-<full|slim>.zip`，由程序生成的 **PowerShell 更新器**等待主进程退出后解压覆盖程序目录（**保留 `history/` 与 `tmp/`**），随后重新启动新版本；
 - **源码运行**：不替换本地文件，直接打开 GitHub Release 页面，由用户自行 `git pull`；
-- 默认**自动下载**更新包，也可在关于界面关闭；下载缓存位于 `tmp/updates/`，更新完成后自动清理。
+- 默认**自动下载**更新包，也可在关于界面关闭；下载缓存位于 `tmp/updates/`，更新完成后自动清理；
+- **Linux / macOS**：程序内的自动更新（下载 + 静默安装 + 重启）依赖 PowerShell 更新器，**仅 Windows 实现**。
+  这两个平台上自动检查默认关闭且开关置灰，但仍可手动「检查更新」并跳转 **Release 页面**自行下载 AppImage / dmg / tar.gz。
 
 ### 🔍 FFmpeg 检测与自动安装
 
 程序启动时按以下优先级选择 FFmpeg（GUI 与 TUI 相同）：
 
 1. 环境变量 `FFMPEG_PATH`（最高优先级，支持目录或可执行文件）；
-2. **本机已安装**：`PATH`、WinGet（Links / 包目录）、Scoop、Chocolatey、`C:\ffmpeg\bin` 等常见位置；
-3. **随包内置**：程序目录 / `ffmpeg/` 子目录 / PyInstaller `_MEIPASS`；
-4. 以上都没有 → 首次启动**只询问一次**是否用 winget 自动安装（`Gyan.FFmpeg`）。
+2. **本机已安装**：
+   - Windows：`PATH`、WinGet（Links / 包目录）、Scoop、Chocolatey、`C:\ffmpeg\bin`；
+   - macOS：`/opt/homebrew/bin`（Apple Silicon Homebrew）、`/usr/local/bin`、MacPorts `/opt/local/bin`；
+   - Linux：`/usr/bin`、`/usr/local/bin`、`/snap/bin`、`~/.local/bin`；
+3. **随包内置**：程序目录 / `ffmpeg/` 子目录 / PyInstaller `_MEIPASS`（仅 Full 变体，且仅 Windows 发布包内置）；
+4. 以上都没有 → 首次启动**只提示一次**：
+   - **Windows**：询问是否用 `winget` 自动安装（`Gyan.FFmpeg`）；
+   - **Linux / macOS**：不代跑安装，直接给出可复制的包管理器命令
+     （`brew install ffmpeg` / `sudo apt-get install -y ffmpeg` / `sudo dnf install -y ffmpeg` / `sudo pacman -S --needed ffmpeg`）。
 
-- 选「自动安装」：后台执行 `winget install --id Gyan.FFmpeg -e`，输出实时写入日志，安装完成后无需重启即可重新检测；
-- 选「跳过」：不再提醒，可稍后手动安装或把 `ffmpeg.exe` 放到程序目录；
+- 选「自动安装」（仅 Windows）：后台执行 `winget install --id Gyan.FFmpeg -e`，输出实时写入日志，安装完成后无需重启即可重新检测；
+- 选「跳过」：不再提醒，可稍后手动安装，或把 `ffmpeg`（Windows 下为 `ffmpeg.exe`）放到程序目录；
 - 询问状态持久化在 `history/ffmpeg_setup.json`，删除该文件可恢复询问；
 - 自动安装需要系统可用 `winget`（Windows 10 1809+ 一般自带），否则程序会给出手动安装命令。
 
@@ -141,11 +176,18 @@ TUI 需要等宽终端（Windows Terminal 推荐）；中文字符需终端字�
 
 ### ⚡ GPU 硬件加速与驱动兼容
 
-启动时会先枚举 FFmpeg 的硬件编码器（NVENC / AMF / QSV），再用 1 帧实测确认可用，同时通过 `nvidia-smi` / WMI 识别**真实显卡型号与驱动版本**：
+启动时会先按平台枚举 FFmpeg 的硬件编码器，再用 1 帧实测确认可用，同时识别**真实显卡型号与驱动版本**：
 
-- 可用：状态栏显示 `GPU: NVIDIA GeForce RTX 4060`，**GPU 加速默认已开启**（GUI 视频页 / 批量转换对话框 / TUI 开关），需要时手动取消即可；
+| 平台 | 硬件编码 | 硬件解码 | 型号 / 驱动探测 |
+|------|----------|----------|------------------|
+| Windows | NVENC / AMF / QSV | `cuda` / `d3d11va` / `qsv` | `nvidia-smi`、WMI（`Win32_VideoController`） |
+| macOS | VideoToolbox（`h264_videotoolbox` / `hevc_videotoolbox`） | `videotoolbox` | `system_profiler SPDisplaysDataType` |
+| Linux | NVENC / VAAPI（`h264_vaapi` / `hevc_vaapi`）/ QSV | `cuda` / `vaapi` / `qsv` | `nvidia-smi`、`lspci -nn` |
+
+- 可用：状态栏显示 `GPU: NVIDIA GeForce RTX 4060`（macOS 为 `Apple M2`、Linux 为 VAAPI 设备名），**GPU 加速默认已开启**（GUI 视频页 / 批量转换对话框 / TUI 开关），需要时手动取消即可；
 - **识别到显卡但编码不可用**（例如内置 FFmpeg 9.1 的 NVENC 要求 NVIDIA 驱动 **≥ 610.00**，本机驱动较旧）：状态栏显示 `GPU: NVIDIA GeForce RTX 4060（未启用：驱动过旧）`，悬停可看完整原因与修复建议，日志面板也会给出同样的可执行提示；
-- 修复方式（任选其一）：**① 更新显卡驱动**（推荐，更新后重启程序）；② 使用 **7.x 及更早版本的 FFmpeg**（其 NVENC 兼容旧驱动），并把 `FFMPEG_PATH` 指向该 `ffmpeg.exe`；
+- 修复方式（任选其一）：**① 更新显卡驱动 / 系统**（推荐，更新后重启程序）；② 使用 **7.x 及更早版本的 FFmpeg**（其 NVENC 兼容旧驱动），并把 `FFMPEG_PATH` 指向该 `ffmpeg`；
+- Linux VAAPI 还需要可用的渲染节点（`/dev/dri/renderD*`）与 `libva` 驱动栈（`intel-media-va-driver` / `mesa-va-drivers`），程序会自动注入 `-vaapi_device` 与 `format=nv12,hwupload`；
 - 未修复前程序会自动用 CPU 编码；若 GPU 路径在实际转换中失败（如硬件解码与某个视频不兼容），会自动改用 CPU **重试一次**，不会白等一场；
 - 转换失败时 `history/converter.log` 会记录完整 FFmpeg 命令、返回码、输出文件大小和错误输出尾部，日志面板同时给出中文原因（磁盘空间不足 / 权限被占用 / 输入文件损坏 / 驱动过旧等）。
 
@@ -188,7 +230,7 @@ set MEDIACONVERTER_LANG=en   # English
 | 码率 | 1M / 2M / 5M / 10M / 20M | 如 5000k |
 | 编码器 | 自动 / H.264 / H.265 / VP9 / Xvid / WMV2 / GPU | 下拉选择 |
 | 编码预设 | 最快 / 较快 / 中等 / 较慢 / 最慢 | 下拉完整列表 |
-| GPU 加速 | 自动检测 NVIDIA / AMD / Intel | 勾选启用 |
+| GPU 加速 | 自动检测 NVIDIA / AMD / Intel / Apple / VAAPI | 勾选启用 |
 | 视频裁剪 | — | 起始时间 + 时长 |
 | 智能压缩 | — | 目标 MB 数（GUI） |
 | 流复制 | 无损改封装（视频 + 音频透传） | 勾选启用 |
@@ -202,15 +244,21 @@ set MEDIACONVERTER_LANG=en   # English
 MediaConverter/
 ├── main.py                       # GUI 入口（PyQt6）
 ├── tui.py                        # TUI 入口（先关日志闸门、定语言，再 import App）
-├── build.py                      # 打包脚本（--ui gui|tui|both × --variant slim|full）
-├── build_installer.py            # Inno Setup 安装包构建（四个变体 → setup.exe）
-├── pack_release.py               # 发布包打包（四个产物目录 → dist-release/*.zip，CI 发版同款）
+├── build.py                      # 打包脚本（--ui gui|tui|both × --variant slim|full，平台自适应）
+├── build_installer.py            # Inno Setup 安装包构建（仅 Windows；其它平台提示后退出）
+├── pack_release.py               # 发布包打包（Windows zip / Linux·macOS tar.gz，CI 发版同款）
+├── packaging/                    # 跨平台打包辅助脚本
+│   ├── gen_icon.py               # ico → 256×256 PNG + macOS icns
+│   ├── linux/build_appimage.sh   # onedir + AppDir → AppImage
+│   ├── linux/mediaconverter.desktop
+│   └── macos/make_dmg.sh         # .app → dmg（hdiutil）
 ├── LICENSE                       # GPLv3 许可全文（安装包 / 便携包都会附带）
 ├── core/                         # 业务逻辑层（无 Qt / Textual 依赖）
+│   ├── platform_compat.py        # 跨平台兼容层（子进程标志/文件管理器/包管理器/语言/字体）
 │   ├── converter.py              # 转换引擎（组合 Probe/CommandBuilder/ProgressParser）
-│   ├── ffmpeg.py                 # FFmpeg 路径查找 + GPU 检测 + SHA256 指纹校验
-│   ├── ffmpeg_setup.py           # FFmpeg 来源探测 + winget 自动安装 + 询问状态
-│   ├── updater.py                # 更新检查 / 下载 / 更新器脚本（版本比较、Release 解析、设置持久化）
+│   ├── ffmpeg.py                 # FFmpeg 路径查找 + GPU 检测（NVENC/AMF/QSV/VideoToolbox/VAAPI）
+│   ├── ffmpeg_setup.py           # FFmpeg 来源探测 + winget 自动安装（Windows）+ 安装提示
+│   ├── updater.py                # 更新检查 / 下载 / 更新器脚本（非 Windows 只提示手动下载）
 │   ├── probe.py                  # ffprobe 探测（JSON 解析 + 缓存）
 │   ├── command_builder.py        # FFmpeg 命令行构建（独立可测）
 │   ├── progress_parser.py        # 进度解析 + ETA
@@ -218,7 +266,7 @@ MediaConverter/
 │   ├── queue.py                  # 批量队列（ThreadPoolExecutor）
 │   ├── history.py                # 历史记录（原子写入）
 │   ├── validators.py             # 参数白名单 + 路径校验 + 尺寸解析
-│   └── paths.py                  # 运行时路径（frozen 适配，产物不出程序目录）
+│   └── paths.py                  # 运行时路径（frozen 适配；只读安装回落用户数据目录）
 ├── gui/                          # PyQt6 GUI 层
 │   ├── main_window.py            # 主窗口（侧边栏 + QStackedWidget + 状态栏）
 │   ├── pages/convert_page.py     # 自包含转换页（实例化 3 次：视频/图片/音频）
@@ -232,9 +280,9 @@ MediaConverter/
 │   ├── worker.py                 # 只做业务：探测 / 转换 / 批量 / 命令预览
 │   ├── log_bridge.py             # 控制台日志闸门 + logging → 日志面板桥接
 │   └── i18n.py                   # t('中文','English') 成对文案
-├── tests/                        # unittest（568 用例 / 25 文件）
-├── installer/                    # Inno Setup 脚本（common.iss + 四个变体）
-├── .github/workflows/            # CI（ci.yml）+ 发布（release.yml）
+├── tests/                        # unittest（852 用例 / 28 文件）
+├── installer/                    # Inno Setup 脚本（common.iss + 四个变体，仅 Windows）
+├── .github/workflows/            # CI（ci.yml）+ 发布（release.yml），三平台矩阵
 ├── docs/screenshots/             # README 截图
 ├── ffmpeg/                       # 打包用 FFmpeg 二进制（gitignore）
 ├── ruff.toml                     # 静态检查配置（本地与 CI 一致）
@@ -244,8 +292,10 @@ MediaConverter/
 ### 🧪 测试
 
 ```bash
-# 核心 + GUI + TUI 测试（568 用例）
+# 核心 + GUI + TUI 测试（852 用例）
 .venv\Scripts\python -m unittest discover tests -v
+# Linux / macOS：
+# .venv/bin/python -m unittest discover tests -v
 
 # 旧版 CLI 模块测试（19 用例）
 .venv\Scripts\python -m unittest backup.test_converter -v
@@ -258,25 +308,25 @@ MediaConverter/
 测试覆盖 `core/` 逻辑、GUI worker、TUI 分层/线程约束/布局回归（headless `App.run_test()`）、
 FFmpeg 探测与安装（mock，不真的调用 winget）、打包 / 发布命名以及安装包构建参数；GUI 测试使用 `QT_QPA_PLATFORM=offscreen`。
 
-### 📦 打包为 exe
+### 📦 打包为可执行程序
 
 每个 UI 支持两种变体，可任意组合 `--ui` 与 `--variant`：
 
 | 变体 | 说明 | 产物目录 |
 |------|------|----------|
-| `full`（默认） | 内置 `ffmpeg.exe` + `ffprobe.exe`，离线可用 | `MediaConverter/`、`MediaConverterTUI/` |
-| `slim` | 不内置 FFmpeg，运行时本机检测 / winget 安装 | `MediaConverter-slim/`、`MediaConverterTUI-slim/` |
+| `full`（Windows 默认） | 内置 `ffmpeg` + `ffprobe`，离线可用（**仅 Windows 发布包内置**） | `MediaConverter/`、`MediaConverterTUI/` |
+| `slim`（POSIX 默认） | 不内置 FFmpeg，运行时本机检测（Windows 另可 winget 安装） | `MediaConverter-slim/`、`MediaConverterTUI-slim/` |
 
 ```bash
-# 准备内置用的 FFmpeg（三选一）
+# 准备内置用的 FFmpeg（仅 Windows 的 full 变体需要，三选一）
 set FFMPEG_PATH=C:\ffmpeg\bin
 # 或手动把 ffmpeg.exe / ffprobe.exe 放入 ffmpeg/ 目录
-# 或让脚本自动下载官方 essentials 构建
+# 或让脚本自动下载官方 essentials 构建（仅 Windows 支持自动下载）
 set FFMPEG_AUTO_DOWNLOAD=true
 
 .venv\Scripts\pip install "pyinstaller>=5.0"
 
-# 默认：GUI Full（内置 FFmpeg，兼容旧用法）
+# 默认：Windows 上为 GUI Full；Linux / macOS 上为 GUI Slim
 .venv\Scripts\python build.py
 
 # 四种组合
@@ -292,19 +342,48 @@ set FFMPEG_AUTO_DOWNLOAD=true
 
 > 环境变量 `MC_UI`、`MC_VARIANT` 与对应参数等价。TUI 产物保留控制台窗口（否则界面无法显示），
 > 并用 `--collect-all=textual --collect-all=rich` 收集 Textual 的样式与数据文件；
-> PyInstaller 生成的 `.spec` 会在打包结束后自动清理。打包前请关闭正在运行的 MediaConverter.exe。
+> PyInstaller 生成的 `.spec` 会在打包结束后自动清理。打包前请关闭正在运行的 MediaConverter。
+>
+> **平台差异**：`--add-data/--add-binary` 的分隔符自动取 `os.pathsep`（Windows `;`、POSIX `:`）；
+> 图标 Windows 用 `icon.ico`、macOS 用 `build/icons/MediaConverter.icns`（先跑 `python packaging/gen_icon.py`）、
+> Linux 不传图标；GUI 在 macOS 上产出 `MediaConverter[-slim].app`（`--windowed`），可再打成 dmg。
 
-打完包可以再压成与 Release 页面一致的发布 zip（CI 发版用的就是同一个脚本）：
+打完包可以再压成与 Release 页面一致的发布包（CI 发版用的就是同一个脚本）：
 
 ```bash
 # 版本号默认取 core/constants.py 的 APP_VERSION，输出到 dist-release/
+# Windows → *.zip；Linux / macOS → *.tar.gz（保留可执行权限位）
 .venv\Scripts\python pack_release.py
-.venv\Scripts\python pack_release.py --dist dist-release --version 5.6.1
+.venv\Scripts\python pack_release.py --dist dist-release --version 5.6.2
 ```
 
-### 🧰 制作安装包（Inno Setup）
+#### Linux：AppImage
 
-便携版目录生成后，用 Inno Setup 的 `ISCC.exe` 编译四个安装包（需本机安装 Inno Setup 6/7）：
+```bash
+# 1) 先打包（onedir 目录）
+.venv/bin/python build.py --ui both --variant slim
+
+# 2) 生成 256×256 PNG 图标（AppImage 与 macOS .app 共用）
+.venv/bin/python packaging/gen_icon.py
+
+# 3) 打成 AppImage（需要 appimagetool；可用 APPIMAGETOOL 指定路径）
+.venv/bin/bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
+# → dist-release/MediaConverter-slim-v<版本>-<架构>.AppImage
+```
+
+#### macOS：.app + dmg
+
+```bash
+.venv/bin/python packaging/gen_icon.py                 # 生成 icns（打包时自动使用）
+.venv/bin/python build.py --ui gui --variant slim      # → MediaConverter-slim.app
+bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release
+# → dist-release/MediaConverter-slim-v<版本>-<arch>.dmg
+```
+
+### 🧰 制作安装包（Inno Setup，仅 Windows）
+
+便携版目录生成后，用 Inno Setup 的 `ISCC.exe` 编译四个安装包（需本机安装 Inno Setup 6/7；
+Linux / macOS 不支持，`build_installer.py` 会直接提示并退出）：
 
 ```bash
 # 自动查找 ISCC.exe，编译全部四个安装包
@@ -325,26 +404,28 @@ set FFMPEG_AUTO_DOWNLOAD=true
 
 ### 🤖 持续集成（GitHub Actions）
 
-仓库自带两条流水线，全部运行在 `windows-latest`（本项目仅支持 Windows）：
+仓库自带两条流水线，测试与打包均为 **Windows / Ubuntu / macOS 三平台矩阵**：
 
 | 工作流 | 触发 | 内容 |
 |--------|------|------|
-| [`ci.yml`](.github/workflows/ci.yml) | 推送到 `main`、任意 PR、手动 | `ruff check .` 静态检查 → 568 用例单元测试 + 19 用例 legacy 测试 → `build.py --dry-run` 参数自检；`main` 上有新提交时额外打包 GUI/TUI **Slim** 版验证打包链路 |
-| [`release.yml`](.github/workflows/release.yml) | 推送 `v*` 标签、手动 | 测试闸门 → 自动下载 FFmpeg 并打包 **GUI/TUI × Full/Slim** 四件套 → `pack_release.py` 压成 `MediaConverter-v<版本>-full.zip` 等 4 个包 → 定位 `ISCC.exe`（缺失时用 Chocolatey 自动安装 Inno Setup）并 `build_installer.py` 编译 4 个 setup.exe → 创建 GitHub Release 并同时上传 zip 与 setup.exe（已存在则补传更新） |
+| [`ci.yml`](.github/workflows/ci.yml) | 推送到 `main`、任意 PR、手动 | `lint`（Windows + Ubuntu）跑 `ruff check .` → `test` 三平台矩阵跑全量单元测试 + 19 用例 legacy 测试 + `build.py --dry-run` 参数自检 → `package`（仅 `main`）三平台各打一轮 Slim 并产出 Windows onedir / Linux AppImage / macOS dmg 验证打包链路 |
+| [`release.yml`](.github/workflows/release.yml) | 推送 `v*` 标签、手动 | 三平台测试闸门 → Windows 打包 **GUI/TUI × Full/Slim** 四件套并用 `FFMPEG_AUTO_DOWNLOAD=true` 下载 FFmpeg、`pack_release.py` 压 4 个 zip、Inno Setup 编译 setup.exe；Linux / macOS 打 Slim 并产出 `*.tar.gz` + AppImage / dmg → 汇总全部平台资产创建 GitHub Release（已存在则补传更新） |
 
 **发版流程**（版本号只改 `core/constants.py` 的 `APP_VERSION`）：
 
 ```bash
 # 1) 提交改动并更新版本号 / CHANGELOG
 # 2) 打标签推送，CI 自动打包并发布
-git tag v5.6.1
-git push origin v5.6.1
+git tag v5.6.2
+git push origin v5.6.2
 ```
 
 - 也可以在 Actions 页面手动运行 `Release`（勾选 `make_release` 才会创建 Release，否则只产出 14 天有效的 Actions 产物）；
-- CI 不依赖本机 FFmpeg：测试全部 mock，打包时由 `FFMPEG_AUTO_DOWNLOAD=true` 自动下载；
-- CI 产出便携版 zip 与安装版 setup.exe：`windows-latest` 默认没有 Inno Setup，流水线会先尝试用 Chocolatey 安装，失败才跳过安装包编译（不影响 zip 发版）；
-- 想验证打包但不想发版：手动运行 `Release`，到该次运行页面下载 `MediaConverter-v<版本>` 产物即可。
+- CI 不依赖本机 FFmpeg：测试全部 mock，Windows Full 包打包时由 `FFMPEG_AUTO_DOWNLOAD=true` 自动下载；
+- CI 产出：Windows 便携版 zip 与安装版 setup.exe、Linux `tar.gz` + `AppImage`、macOS `tar.gz` + `dmg`；
+  `windows-latest` 默认没有 Inno Setup，流水线会先尝试用 Chocolatey 安装，失败只跳过安装包编译（不影响 zip 发版）；
+- Linux / macOS 未做代码签名（不会触发苹果公证），用户首次打开需在系统设置里放行；
+- 想验证打包但不想发版：手动运行 `Release`，到该次运行页面下载对应平台产物即可。
 
 ### 🛡️ TUI 日志隔离
 
@@ -361,16 +442,18 @@ Textual 使用终端交替屏幕缓冲区，任何直接写 `sys.stdout` 的日�
 ### 🧠 技术细节
 
 - **架构**：`core/`（纯逻辑）← `gui/` / `tui/` 两个互不依赖的 UI 层；两套 UI 只共享 `core/`
+- **跨平台**：所有平台专有调用集中在 `core/platform_compat.py`（Windows / Linux / macOS），业务层只依赖它
 - **线程模型**：TUI 所有耗时任务走 `@work(thread=True)`，UI 更新统一经 `call_from_thread`；GUI 使用 QThread + 信号
 - **编码**：H.264 (`libx264`/GPU)、H.265 (`libx265`)、VP9 (`libvpx-vp9`)、Xvid、WMV2；音频 AAC / libopus / wmav2 / libmp3lame / FLAC / PCM / libvorbis
-- **硬件加速**：`-hwaccel cuda/d3d11va/qsv` 解码 + 对应 GPU 编码器（启动自动检测并实测）
+- **硬件加速**：Windows `-hwaccel cuda/d3d11va/qsv`、macOS `videotoolbox`、Linux `cuda/vaapi/qsv`，配对应硬件编码器（启动自动检测 + 1 帧实测；VAAPI 自动注入 `-vaapi_device` 与 `format=nv12,hwupload`）
 - **图片**：Lanczos 缩放、高质量压缩、GIF 调色板优化、旋转/翻转滤镜
 - **进度**：解析 `ffmpeg stderr` 的 `time=` 与 `speed=` 计算百分比与 ETA
 - **超时**：stdout 读取线程 + 队列轮询 + 截止时间检查，FFmpeg 挂起时自动终止
 - **安全**：extra_args 白名单 + 值黑名单、SHA256 指纹校验、输出目录穿越校验、覆盖确认
-- **批量模板**：`{原名}` `{格式}` `{序号}` `{日期}` `{原路径}`，变量单独清洗保证文件名合法
-- **拼接**：`-f concat` demuxer + 项目内临时文件列表，支持 `-c copy` 无损
-- **产物约束**：日志 / 历史 / 临时文件全部落在程序目录内（`history/`、`tmp/`），不写系统 `%TEMP%`
+- **批量模板**：`{原名}` `{格式}` `{序号}` `{日期}` `{原路径}`，变量单独清洗保证文件名合法（Windows 额外过滤保留名 `CON/NUL/COM1` 等）
+- **拼接**：`-f concat` demuxer + 项目内临时文件列表，支持 `-c copy` 无损（路径转义按平台区分）
+- **产物约束**：日志 / 历史 / 临时文件默认全部落在程序目录内（`history/`、`tmp/`），不写系统 `%TEMP%`；
+  程序目录不可写（只读安装、AppImage 只读挂载）时自动回落到用户数据目录
 
 ### 🛠️ 后续计划
 
@@ -379,7 +462,8 @@ Textual 使用终端交替屏幕缓冲区，任何直接写 `sys.stdout` 的日�
 - [ ] 参数预设方案保存 / 导入（GUI + TUI）
 - [ ] 队列暂停 / 恢复与任务重排
 - [ ] 更多 GPU 编码参数（码率控制模式、lookahead）
-- [ ] macOS / Linux 支持（当前仅 Windows）
+- [ ] Linux / macOS 发布包代码签名（当前未签名，首次运行需手动放行）
+- [ ] Linux Wayland 下的文件拖拽与 HiDPI 分数缩放细节打磨
 
 ### 🙏 致谢
 

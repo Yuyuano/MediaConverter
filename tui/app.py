@@ -12,6 +12,10 @@
 
 快捷键：c 转换、x 取消、b 批量、p 预览命令、i 读取信息、d 检测黑边、
 f 过滤、r 刷新历史、q 退出。
+
+跨平台：平台差异（FFmpeg 安装命令、自动更新、命令回显引用、可执行文件名）
+一律经 :mod:`core.platform_compat`；缺字终端可设 ``MEDIACONVERTER_ASCII=1``
+把日志前缀 ``✖/⚠`` 换成 ASCII 的 ``x/!``。
 """
 
 import logging
@@ -42,6 +46,7 @@ from textual.widgets import (
     TextArea,
 )
 
+from core import platform_compat as pc
 from core import updater
 from core.constants import (
     APP_AUTHOR,
@@ -71,19 +76,23 @@ from .worker import (
     ROTATE_CHOICES,
     ConvertRequest,
     Events,
+    auto_install_supported,
     batch_requests_from_text,
     bootstrap,
     command_preview,
     detect_crop,
     ffmpeg_source_label,
     gpu_advice_pairs,
+    gpu_display_label,
     gpu_status_message,
     history_rows,
     install_ffmpeg,
+    install_modal_command,
     is_core_gpu_log,
     is_core_gpu_noise,
     is_output_dir_valid,
     localize_core_gpu_log,
+    manual_install_hint,
     mark_install_prompted,
     media_type_of,
     output_path,
@@ -94,14 +103,58 @@ from .worker import (
     should_prompt_install,
     summary_lines,
     unique_path,
-    winget_available,
-    winget_install_hint,
 )
 
 logger = logging.getLogger('MediaConverter')
 
 # 结果表列数（时间 / 文件 / 格式 / 输出或状态）
 _RESULT_COLUMNS = 4
+
+# 缺字终端（未配置 UTF-8 字体的控制台、LANG=C 的 SSH 会话等）会把 ✖ / ⚠
+# 画成豆腐块；设置该环境变量后日志前缀切换为 ASCII 的 x / !。
+ASCII_SYMBOLS_ENV = 'MEDIACONVERTER_ASCII'
+
+# 视为「开启」的布尔文本
+_TRUE_VALUES = ('1', 'true', 'yes', 'on')
+
+
+def _use_ascii_symbols() -> bool:
+    """
+    是否使用 ASCII 符号代替 ✖ / ⚠（缺字终端兜底）
+
+    Returns:
+        bool: True 表示 ``MEDIACONVERTER_ASCII`` 已开启
+    """
+    return os.environ.get(ASCII_SYMBOLS_ENV, '').strip().lower() in _TRUE_VALUES
+
+
+def _level_prefix(level: str) -> str:
+    """
+    日志级别前缀（默认 ✖ / ⚠；ASCII 模式下为 x / !）
+
+    Args:
+        level: info / warning / error
+
+    Returns:
+        str: 前缀文本（info 为空串）
+    """
+    if _use_ascii_symbols():
+        return {'error': 'x ', 'warning': '! ', 'info': ''}.get(str(level), '')
+    return {'error': '✖ ', 'warning': '⚠ ', 'info': ''}.get(str(level), '')
+
+
+def _auto_update_supported() -> bool:
+    """
+    当前平台是否支持应用内自动更新
+
+    更新器是 PowerShell 脚本，仅 Windows 可用；Linux / macOS 只提示用户
+    打开 Release 页面手动下载。这里同时校验 ``platform_compat`` 的 Windows
+    标志，便于测试通过 patch ``core.platform_compat.IS_WINDOWS`` 模拟非 Windows。
+
+    Returns:
+        bool: True 表示可下载更新包并交给应用内更新器
+    """
+    return bool(updater.auto_update_supported() and pc.IS_WINDOWS)
 
 
 def _select_options(choices: Sequence[Tuple[str, str, str]]) -> List[Tuple[str, str]]:
@@ -148,7 +201,9 @@ def _build_kind_text(build_info: updater.BuildInfo) -> str:
     """
     if build_info.is_source:
         return t('源码运行', 'Source run')
-    kind = t('安装版', 'Installed') if build_info.installed else t('便携版', 'Portable')
+    # 安装版判定依赖 Inno Setup 的 unins*.exe（Windows 专有）；其它平台一律按便携版展示
+    installed = bool(build_info.installed and pc.is_windows())
+    kind = t('安装版', 'Installed') if installed else t('便携版', 'Portable')
     if build_info.variant == 'full':
         return t('{kind} · Full（内置 FFmpeg）', '{kind} · Full (bundled FFmpeg)', kind=kind)
     return t('{kind} · Slim（使用本机 FFmpeg）', '{kind} · Slim (system FFmpeg)', kind=kind)
@@ -272,7 +327,12 @@ class CommandModal(ModalScreen[None]):
 
 
 class InstallFFmpegModal(ModalScreen[str]):
-    """未检测到 FFmpeg：询问是否用 winget 自动安装（只询问一次）
+    """未检测到 FFmpeg：询问是否自动安装（只询问一次）
+
+    - **Windows**：提供「自动安装 (winget)」按钮（行为与旧版一致）；
+    - **Linux / macOS**：不提供应用内自动安装（包管理器需要用户自己的终端与
+      sudo 交互），只展示可复制的 ``brew`` / ``sudo apt-get`` / ``dnf`` /
+      ``pacman`` 命令，并说明可用 ``FFMPEG_PATH`` 指定已有 FFmpeg。
 
     返回 ``'install'`` 或 ``'skip'``；Esc 等同跳过。
     """
@@ -290,23 +350,43 @@ class InstallFFmpegModal(ModalScreen[str]):
     BINDINGS = [('escape', 'skip', t('跳过', 'Skip'))]
 
     def compose(self) -> ComposeResult:
-        with Vertical(id='install-box'):
-            yield Static(t('未检测到 FFmpeg', 'FFmpeg not found'), classes='title')
-            yield Static(t(
+        """按平台渲染安装询问内容（Windows 可自动安装，其它平台只给命令）"""
+        can_install = auto_install_supported()
+        if can_install:
+            body = t(
                 '本机与程序内置都没有找到 FFmpeg。\n'
                 '是否使用 winget 自动安装？（只询问一次）',
                 'No FFmpeg was found on this PC or bundled with the app.\n'
                 'Install it automatically via winget? (asked only once)',
-            ))
-            yield Static(
-                t('也可以手动安装，或把 ffmpeg.exe 放到程序目录：',
-                  'You can also install it manually, or place ffmpeg.exe next to the app:'),
-                id='install-hint',
             )
-            yield Static(winget_install_hint(), id='install-cmd')
+            hint = t(
+                '也可以手动安装，或把 {exe} 放到程序目录：',
+                'You can also install it manually, or place {exe} next to the app:',
+                exe=pc.FFMPEG_EXE,
+            )
+        else:
+            body = t(
+                '本机与程序内置都没有找到 FFmpeg。\n'
+                '请在终端执行下面的命令安装，然后重新启动程序。',
+                'No FFmpeg was found on this PC or bundled with the app.\n'
+                'Run the command below in a terminal, then restart the app.',
+            )
+            hint = t(
+                '也可以把 {exe} 放到程序目录，或设置 FFMPEG_PATH 指向它：',
+                'You can also place {exe} next to the app, or point FFMPEG_PATH at it:',
+                exe=pc.FFMPEG_EXE,
+            )
+        command = install_modal_command()
+        with Vertical(id='install-box'):
+            yield Static(t('未检测到 FFmpeg', 'FFmpeg not found'), classes='title')
+            yield Static(body)
+            yield Static(hint, id='install-hint')
+            if command:
+                yield Static(command, id='install-cmd')
             with Horizontal(classes='button-row'):
-                yield Button(t('自动安装 (winget)', 'Auto-install (winget)'),
-                             variant='primary', id='install')
+                if can_install:
+                    yield Button(t('自动安装 (winget)', 'Auto-install (winget)'),
+                                 variant='primary', id='install')
                 yield Button(t('跳过', 'Skip'), id='skip')
 
     def action_skip(self) -> None:
@@ -602,7 +682,8 @@ class UpdateModal(ModalScreen[None]):
     --------
     * **立即更新**：安装版 / 便携版下载更新包后交给 ``core.updater.apply_update``，
       随后退出 App 由更新脚本完成替换并重启；浏览器模式 / 源码运行 / 无匹配
-      更新包时改为打开 Release 页面。
+      更新包 / **Linux、macOS**（更新器是 PowerShell 脚本）时改为打开 Release
+      页面手动下载。
     * **下次再说**：本次会话不再提醒（不写盘）；Esc 等同此动作。
     * **不再提醒**：永久忽略该版本（``UpdateSettings.ignore_version``）。
     """
@@ -728,16 +809,24 @@ class UpdateModal(ModalScreen[None]):
             button.disabled = False
 
     def _browser_mode(self) -> bool:
-        """是否只能通过浏览器手动更新（浏览器模式 / 源码运行 / 无匹配包）"""
+        """是否只能通过浏览器手动更新（浏览器模式 / 源码运行 / 无匹配包 / 非 Windows）"""
         return bool(
             self._settings.browser_on_update
             or self._build_info.is_source
             or self._asset is None
+            or not _auto_update_supported()
         )
 
     def _maybe_auto_download(self) -> None:
         """默认设置下打开即后台下载；已有下载包直接复用"""
         if self._applying or self._decided:
+            return
+        if not _auto_update_supported():
+            self._set_status(t(
+                '当前平台不支持应用内自动更新：请打开下载页手动下载最新版本。',
+                'In-app updates are not supported on this platform: '
+                'download the latest version from the release page.',
+            ))
             return
         if self._build_info.is_source:
             self._set_status(t(
@@ -945,8 +1034,34 @@ class UpdateModal(ModalScreen[None]):
         self._start_download()
 
     def _apply_now(self) -> None:
-        """启动更新器并退出 App（脚本会等待本进程退出后替换并重启）"""
+        """启动更新器并退出 App（脚本会等待本进程退出后替换并重启）
+
+        非 Windows 平台没有可用的更新器（脚本依赖 PowerShell）：这里不调用
+        ``updater.apply_update``（它也会抛 ``UpdateError``），改为打开 Release
+        页面并提示手动下载。
+        """
         if self._applying or self._package_path is None:
+            return
+        if not _auto_update_supported():
+            self._set_status(t(
+                '当前平台不支持应用内自动更新，请打开下载页手动下载最新版本。',
+                'In-app updates are not supported on this platform; '
+                'download the latest version from the release page.',
+            ))
+            if self._open_page():
+                self.notify(
+                    t('已打开下载页，请手动下载并安装更新',
+                      'Download page opened; please download and update manually'),
+                    title=t('更新', 'Updates'),
+                )
+            else:
+                self.notify(
+                    t('当前平台不支持应用内自动更新，请手动下载最新版本',
+                      'In-app updates are not supported on this platform; '
+                      'download the latest version manually'),
+                    severity='warning',
+                    title=t('更新', 'Updates'),
+                )
             return
         self._applying = True
         self._decided = True
@@ -1509,9 +1624,7 @@ class MediaConverterTUI(App):
             self._maybe_auto_check_update()
             return
 
-        self._set_text('#phase', t(
-            '未找到 FFmpeg — 可自动安装或手动放置 ffmpeg.exe',
-            'FFmpeg not found — auto-install or place ffmpeg.exe next to the app'))
+        self._set_text('#phase', self._ffmpeg_missing_text())
         self.notify(
             t('未找到 FFmpeg，转换不可用', 'FFmpeg not found; conversion unavailable'),
             severity='error',
@@ -1519,6 +1632,24 @@ class MediaConverterTUI(App):
         )
         self._maybe_prompt_install()
         self._maybe_auto_check_update()
+
+    def _ffmpeg_missing_text(self) -> str:
+        """
+        「未找到 FFmpeg」的阶段文案（Windows 提示可自动安装，其它平台提示先安装）
+
+        Returns:
+            str: 当前语言的阶段文案
+        """
+        if auto_install_supported():
+            return t(
+                '未找到 FFmpeg — 可自动安装或手动放置 {exe}',
+                'FFmpeg not found — auto-install or place {exe} next to the app',
+                exe=pc.FFMPEG_EXE,
+            )
+        return t(
+            '未找到 FFmpeg — 请先安装（见日志中的命令）',
+            'FFmpeg not found — install it first (see the command in the log)',
+        )
 
     # ---------------- 自动检查更新 ----------------
 
@@ -1615,7 +1746,14 @@ class MediaConverterTUI(App):
             name = str(result.get('gpu_name') or '').strip()
         usable = bool(data.get('usable')) or bool(result.get('gpu_type'))
         if not name and usable:
-            name = str(result.get('gpu_type') or '').strip().upper()
+            hardware_type = str(
+                data.get('hardware_type') or result.get('gpu_type') or '').strip()
+            if hardware_type.lower() in ('apple', 'videotoolbox', 'vaapi'):
+                # 新平台（macOS VideoToolbox / Linux VAAPI）：按厂商 + 编码器家族
+                # 给出可读标签（如 Apple (VideoToolbox)），encoder 未知时兜底 GPU
+                name = gpu_display_label(data)
+            else:
+                name = hardware_type.upper()
         return name, usable
 
     def _write_gpu_report(self, result: Dict) -> None:
@@ -1637,19 +1775,31 @@ class MediaConverterTUI(App):
         if not isinstance(status, dict) or not status:
             return
         message_zh, message_en = gpu_status_message(status)
-        if bool(status.get('usable')) or not str(
-                status.get('hardware_type') or '').strip():
+        hardware_type = str(status.get('hardware_type') or '').strip().lower()
+        encoder = str(status.get('encoder') or '').strip()
+        if bool(status.get('usable')) or not hardware_type:
             # 可用 / 无硬件：一行 INFO 即可（无硬件属正常回退 CPU，不吓用户）
             self._write_log_level('info', t(message_zh, message_en))
+            # 新平台（macOS VideoToolbox / Linux VAAPI）额外显示实际编码器，
+            # 便于对照 FFmpeg 选择；Windows 不追加，保持既有日志逐字不变。
+            if encoder and hardware_type in ('apple', 'videotoolbox', 'vaapi'):
+                self._write_log(t(
+                    '硬件编码器: {encoder}', 'Hardware encoder: {encoder}',
+                    encoder=encoder,
+                ))
             return
         self._write_log_level('warning', t(message_zh, message_en))
         for advice_zh, advice_en in gpu_advice_pairs(status):
             self._write_log(f'  · {t(advice_zh, advice_en)}')
 
     def _maybe_prompt_install(self) -> None:
-        """缺 FFmpeg 时询问是否用 winget 安装（本机 + 内置都没有、且从未问过）"""
+        """缺 FFmpeg 时询问是否安装（本机 + 内置都没有、且从未问过）
+
+        询问窗按平台渲染：Windows 提供 winget 自动安装；Linux / macOS 只展示
+        包管理器命令。已经问过时只把可复制命令写进日志面板，不再打扰用户。
+        """
         if not should_prompt_install():
-            hint = winget_install_hint() if winget_available() else ''
+            hint = manual_install_hint()
             if hint:
                 self._write_log(t('可手动安装: {cmd}', 'Install manually: {cmd}', cmd=hint))
             return
@@ -1664,13 +1814,40 @@ class MediaConverterTUI(App):
             self._start_ffmpeg_install()
             return
         mark_install_prompted('skipped')
+        # Windows 保持原有提示文案；Linux / macOS 额外给出可复制的安装命令
         self._write_log(t(
-            '已跳过自动安装；可稍后手动安装或把 ffmpeg.exe 放到程序目录',
-            'Auto-install skipped; install FFmpeg manually or put ffmpeg.exe next to the app',
+            '已跳过自动安装；可稍后手动安装或把 {exe} 放到程序目录',
+            'Auto-install skipped; install FFmpeg manually or put {exe} next to the app',
+            exe=pc.FFMPEG_EXE,
         ))
+        if not pc.IS_WINDOWS:
+            hint = manual_install_hint()
+            if hint:
+                self._write_log(t('可手动安装: {cmd}', 'Install manually: {cmd}', cmd=hint))
 
     def _start_ffmpeg_install(self) -> None:
-        """启动 winget 安装（UI 线程只置状态并派发后台任务）"""
+        """启动应用内安装（UI 线程只置状态并派发后台任务）
+
+        Windows 通过 winget 后台安装；其它平台不支持应用内自动安装，这里
+        拒绝启动并给出可复制的包管理器命令（绝不代跑 sudo）。
+        """
+        if not auto_install_supported():
+            hint = manual_install_hint()
+            self._write_log(t(
+                '当前平台不支持应用内自动安装 FFmpeg，请用系统包管理器安装',
+                'In-app FFmpeg installation is not supported on this platform; '
+                'use your system package manager',
+            ))
+            if hint:
+                self._write_log(t('可手动安装: {cmd}', 'Install manually: {cmd}', cmd=hint))
+            self.notify(
+                t('当前平台不支持应用内自动安装，请手动安装 FFmpeg',
+                  'In-app installation is not supported on this platform; '
+                  'install FFmpeg manually'),
+                severity='warning',
+                title=t('提示', 'Notice'),
+            )
+            return
         if self._installing_ffmpeg:
             self._warn(t('FFmpeg 正在安装中，请稍候', 'FFmpeg installation is already running'))
             return
@@ -1704,12 +1881,12 @@ class MediaConverterTUI(App):
             message = t('FFmpeg 已安装但仍无法初始化，详见日志',
                         'FFmpeg was installed but failed to initialize; see the log')
         else:
-            message = t('自动安装失败，请手动安装或把 ffmpeg.exe 放到程序目录',
-                        'Auto-install failed; install manually or put ffmpeg.exe next to the app')
-        self._set_text('#phase', t('未找到 FFmpeg — 可自动安装或手动放置 ffmpeg.exe',
-                                   'FFmpeg not found — auto-install or place ffmpeg.exe next to the app'))
+            message = t('自动安装失败，请手动安装或把 {exe} 放到程序目录',
+                        'Auto-install failed; install manually or put {exe} next to the app',
+                        exe=pc.FFMPEG_EXE)
+        self._set_text('#phase', self._ffmpeg_missing_text())
         self.notify(message, severity='error', title=t('安装失败', 'Install failed'))
-        hint = winget_install_hint() if winget_available() else ''
+        hint = manual_install_hint()
         if hint:
             self._write_log(t('可手动安装: {cmd}', 'Install manually: {cmd}', cmd=hint))
 
@@ -1722,8 +1899,9 @@ class MediaConverterTUI(App):
                 self._warn(t('FFmpeg 正在安装，请稍候再读取文件信息',
                              'FFmpeg is being installed, please retry in a moment'))
             else:
-                self._warn(t('FFmpeg 不可用，请先安装或把 ffmpeg.exe 放到程序目录',
-                             'FFmpeg is unavailable; install it or put ffmpeg.exe next to the app'))
+                self._warn(t('FFmpeg 不可用，请先安装或把 {exe} 放到程序目录',
+                             'FFmpeg is unavailable; install it or put {exe} next to the app',
+                             exe=pc.FFMPEG_EXE))
             return
         path = self._input_path()
         if not path:
@@ -1833,7 +2011,7 @@ class MediaConverterTUI(App):
             self.notify(t('无法构建命令，请检查参数', 'Cannot build the command; check the options'),
                         severity='error', title=t('预览失败', 'Preview failed'))
             return
-        text = ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in command)
+        text = pc.shell_join(command)
         self.push_screen(CommandModal(text))
 
     def action_detect_crop(self) -> None:
@@ -2340,7 +2518,7 @@ class MediaConverterTUI(App):
             level: info / warning / error
             message: 日志文本（已按当前语言本地化）
         """
-        prefix = {'error': '✖ ', 'warning': '⚠ ', 'info': ''}.get(str(level), '')
+        prefix = _level_prefix(level)
         self._write_log(f'{prefix}{message}')
 
     def _apply_log_message(self, level: str, message: str) -> None:
@@ -2372,7 +2550,7 @@ class MediaConverterTUI(App):
         Args:
             message: 文案
         """
-        self._write_log(f'⚠ {message}')
+        self._write_log(f'{_level_prefix("warning")}{message}')
         self.notify(message, severity='warning', title=t('提示', 'Notice'))
 
     def _format_file_info(self, info: Dict) -> str:

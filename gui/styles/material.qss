@@ -23,8 +23,8 @@ QWidget#centralWidget {{
 QWidget {{
     background-color: transparent;
     color: {text};
-    font-family: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI",
-                 "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
+    /* 字体栈由 ThemeManager 按平台注入：Windows 前缀不变，Linux/macOS 追加 CJK 回退 */
+    font-family: {font_family};
     font-size: 14px;
 }}
 
@@ -232,7 +232,7 @@ QPushButton {{
     padding: 0 11px;
     color: {text};
     font-size: 14px;
-    min-height: 28px;
+    min-height: {minh_control}px;
 }}
 QPushButton:hover {{
     background-color: {control_secondary};
@@ -262,7 +262,7 @@ QPushButton#primaryBtn, QPushButton#convertBtn {{
     font-size: 14px;
     font-weight: 600;
     min-width: 120px;
-    min-height: 28px;
+    min-height: {minh_control}px;
 }}
 QPushButton#primaryBtn:hover, QPushButton#convertBtn:hover {{
     background-color: {accent_fill_secondary};
@@ -319,7 +319,7 @@ QPushButton#iconBtn {{
     border: 1px solid transparent;
     border-radius: 4px;
     padding: 0;
-    min-height: 28px;
+    min-height: {minh_control}px;
     min-width: 28px;
 }}
 QPushButton#iconBtn:hover {{
@@ -340,7 +340,7 @@ QPushButton[checkable="true"] {{
     border-radius: 4px;
     padding: 0 12px;
     color: {text};
-    min-height: 28px;
+    min-height: {minh_control}px;
 }}
 QPushButton[checkable="true"]:hover {{
     background-color: {control_secondary};
@@ -370,7 +370,7 @@ QPushButton#formatChip {{
     font-size: 14px;
     color: {text};
     min-width: 60px;
-    min-height: 28px;
+    min-height: {minh_control}px;
 }}
 QPushButton#formatChip:hover {{
     background-color: {control_secondary};
@@ -394,7 +394,7 @@ QPushButton#presetBtn {{
     padding: 0 10px;
     font-size: 12px;
     color: {text};
-    min-height: 26px;
+    min-height: {minh_preset}px;
 }}
 QPushButton#presetBtn:hover {{
     background-color: {control_secondary};
@@ -438,7 +438,7 @@ QLineEdit, QSpinBox, QDoubleSpinBox {{
     color: {text};
     selection-background-color: {accent_fill};
     selection-color: {text_on_accent};
-    min-height: 28px;
+    min-height: {minh_control}px;
 }}
 QLineEdit:hover:!focus, QSpinBox:hover:!focus, QDoubleSpinBox:hover:!focus {{
     background-color: {control_secondary};
@@ -485,7 +485,7 @@ QComboBox {{
     border-radius: 4px;
     padding: 0 8px;
     color: {text};
-    min-height: 28px;
+    min-height: {minh_control}px;
 }}
 QComboBox:hover:!focus {{
     background-color: {control_secondary};
@@ -632,7 +632,7 @@ QPlainTextEdit, QTextEdit {{
     border: 1px solid {stroke};
     border-radius: 4px;
     color: {text_secondary};
-    font-family: "Cascadia Mono", "Consolas", "Courier New", monospace;
+    font-family: {font_mono};
     font-size: 12px;
     padding: 8px 10px;
     selection-background-color: {accent_fill};
@@ -744,7 +744,7 @@ QPushButton#sidebarBtn {{
     color: {text_secondary};
     font-size: 14px;
     font-weight: 400;
-    min-height: 32px;
+    min-height: {minh_nav}px;
     icon-size: 16px;
 }}
 QPushButton#sidebarBtn:hover {{
@@ -878,7 +878,7 @@ QPushButton#sectionToggle {{
     font-weight: 600;
     font-size: 14px;
     color: {text};
-    min-height: 32px;
+    min-height: {minh_nav}px;
     icon-size: 16px;
 }}
 QPushButton#sectionToggle:hover {{

@@ -49,9 +49,15 @@ def validate_extra_args(extra_args: Optional[List[str]]) -> List[str]:
 
 
 def validate_output_dir(output_dir: Optional[str]) -> Optional[str]:
+    """校验并规范化输出目录
+
+    拒绝包含 ``..`` 的路径（防目录穿越）。Windows 上先归一化分隔符再按段检查；
+    POSIX 上反斜杠是合法文件名字符，不能反向归一。
+    """
     if not output_dir:
         return None
     try:
+        # Windows 上 '/' 与 '\\' 等价，先统一再按段检查 '..'；POSIX 只按原生分隔符切分
         normalized = output_dir.replace('/', os.sep)
         if '..' in normalized.split(os.sep):
             logger.warning(f"路径包含 '..'，已拒绝: {output_dir}")
@@ -59,6 +65,7 @@ def validate_output_dir(output_dir: Optional[str]) -> Optional[str]:
         resolved = Path(output_dir).resolve()
         resolved_str = str(resolved)
         if os.path.exists(resolved_str):
+            # realpath 展开符号链接（Windows 上同时展开 8.3 短名）
             real_path = os.path.realpath(resolved_str)
             if os.path.exists(real_path):
                 resolved = Path(real_path)

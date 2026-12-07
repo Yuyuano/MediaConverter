@@ -247,6 +247,96 @@ class TestUpdateDialog(_GuiTestBase):
         self.assertTrue(dialog.btn_later.isEnabled())
 
 
+class TestNonWindowsDialogs(_GuiTestBase):
+    """非 Windows 平台 UI 降级：自动项置灰、隐藏「立即更新」、保留手动入口。"""
+
+    @staticmethod
+    def _unsupported():
+        return patch.object(updater, 'auto_update_supported', return_value=False)
+
+    def _about(self):
+        dialog = AboutDialog(settings=self.settings, build_info=self.build)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def _update(self, result=None):
+        self.settings.auto_download = False
+        dialog = UpdateDialog(result or _result(), settings=self.settings,
+                              build_info=self.build)
+        self.addCleanup(dialog.deleteLater)
+        return dialog
+
+    def test_about_dialog_disables_auto_update_settings(self):
+        with self._unsupported(), \
+                patch('core.platform_compat.current_platform', return_value='linux'):
+            dialog = self._about()
+            checkboxes = (dialog.chk_auto_check, dialog.chk_auto_download,
+                          dialog.chk_browser)
+            for chk in checkboxes:
+                self.assertFalse(chk.isEnabled())
+                self.assertIn('手动下载更新包', chk.toolTip())
+            self.assertFalse(dialog.platform_hint.isHidden())
+            self.assertIn('手动下载', dialog.platform_hint.text())
+            self.assertIn('Linux', dialog.platform_hint.text())
+            # 手动入口必须保留
+            self.assertTrue(dialog.btn_check.isEnabled())
+            self.assertTrue(dialog.btn_releases.isEnabled())
+            self.assertEqual(dialog.btn_releases.text(), '打开下载页')
+
+    def test_about_dialog_build_text_includes_platform(self):
+        with self._unsupported(), \
+                patch('core.platform_compat.current_platform', return_value='macos'):
+            dialog = self._about()
+            self.assertIn('便携版', dialog.subtitle_label.text())
+            self.assertIn('macOS', dialog.subtitle_label.text())
+
+    def test_about_dialog_degrade_does_not_touch_settings_file(self):
+        with self._unsupported(), \
+                patch('core.platform_compat.current_platform', return_value='linux'):
+            self._about()
+        # 降级只改控件，不把 auto_check / auto_download 写进设置文件
+        self.assertFalse((self.dir / 'update.json').exists())
+
+    def test_about_dialog_manual_check_still_works(self):
+        with self._unsupported():
+            dialog = self._about()
+        dialog._on_checked(_result())
+        self.assertIn('发现新版本 v5.7.0', dialog.status_label.text())
+        self.assertFalse(dialog.btn_view_update.isHidden())
+        captured = []
+        dialog.update_details_requested.connect(captured.append)
+        dialog.btn_view_update.click()
+        self.assertEqual(len(captured), 1)
+        self.assertTrue(captured[0].update_available)
+
+    def test_update_dialog_only_page_and_close(self):
+        with self._unsupported(), \
+                patch('core.platform_compat.current_platform', return_value='linux'):
+            dialog = self._update()
+            self.assertIsNone(dialog._asset)
+            self.assertTrue(dialog.btn_apply.isHidden())
+            self.assertTrue(dialog.btn_never.isHidden())
+            self.assertFalse(dialog.btn_page.isHidden())
+            self.assertEqual(dialog.btn_page.text(), '打开 Release 页面')
+            self.assertEqual(dialog.btn_later.text(), '关闭')
+            self.assertIn('手动下载', dialog.status_label.text())
+
+    def test_update_dialog_never_auto_downloads(self):
+        with self._unsupported():
+            dialog = self._update()
+            dialog._maybe_auto_download()
+        self.assertIsNone(dialog._download_worker)
+        self.assertIn('手动下载', dialog.status_label.text())
+
+    def test_update_dialog_apply_opens_page_instead(self):
+        with self._unsupported(), \
+                patch.object(updater, 'open_url', return_value=True) as opened:
+            dialog = self._update()
+            dialog._on_apply()
+        opened.assert_called_once()
+        self.assertTrue(dialog.btn_apply.isHidden())
+
+
 class TestUpdateWorkers(unittest.TestCase):
     def test_check_worker_emits_result(self):
         result = _result()
@@ -286,6 +376,17 @@ class TestUpdateWorkers(unittest.TestCase):
                           side_effect=updater.UpdateCancelled()):
             worker.run()
         self.assertEqual(captured, [True])
+        worker.deleteLater()
+
+    def test_download_worker_refuses_non_windows(self):
+        worker = UpdateDownloadWorker(_asset())
+        captured = []
+        worker.failed.connect(captured.append)
+        with patch.object(updater, 'auto_update_supported', return_value=False), \
+                patch.object(updater, 'download_update') as download:
+            worker.run()
+        self.assertEqual(captured, [updater.AUTO_UPDATE_UNSUPPORTED_MESSAGE])
+        download.assert_not_called()
         worker.deleteLater()
 
 

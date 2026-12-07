@@ -30,6 +30,7 @@ sys.path.insert(0, str(ROOT))
 
 from textual.widgets import Button, Static  # noqa: E402
 
+from core import platform_compat as pc  # noqa: E402
 from core import updater  # noqa: E402
 from core.constants import APP_REPO_URL, APP_VERSION  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
@@ -37,6 +38,17 @@ from tui.app import AboutModal, MediaConverterTUI, UpdateModal  # noqa: E402
 from tui.i18n import configure_language, reset_language  # noqa: E402
 
 UPDATE_ENV = 'MEDIACONVERTER_NO_UPDATE_CHECK'
+
+
+def _posix(macos: bool = False):
+    """模拟非 Windows 平台（应用内自动更新不可用）"""
+    return patch.multiple(
+        pc,
+        IS_WINDOWS=False,
+        IS_MACOS=macos,
+        IS_LINUX=not macos,
+        AUTO_UPDATE_SUPPORTED=False,
+    )
 BOOTSTRAP_OK = {'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
                 'gpu_type': None, 'gpu_name': ''}
 
@@ -554,6 +566,92 @@ class TestAutoUpdateCheck(_UpdateCase):
             self.assertFalse(notify.called)
             self.assertEqual(settings.last_check, 0.0)
             self.assertNotIsInstance(app.screen, UpdateModal)
+
+
+class TestUpdatePlatformFallback(_UpdateCase):
+    """非 Windows：应用内自动更新降级为「打开下载页」"""
+
+    def _modal(self, settings: updater.UpdateSettings) -> UpdateModal:
+        """构造便携版更新窗（非 Windows 下应只提供手动下载）"""
+        return UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+
+    async def test_posix_apply_now_opens_page_without_applying(self):
+        """_apply_now 在非 Windows 不调用 apply_update，只打开 Release 页面"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=False)
+        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package.write_bytes(b'zip')
+        async with _app(settings) as (app, pilot):
+            modal = self._modal(settings)
+            app.push_screen(modal)
+            await pilot.pause()
+            with _posix(), \
+                    patch('core.updater.open_url', return_value=True) as opened, \
+                    patch('core.updater.apply_update') as apply_mock, \
+                    patch.object(app, 'exit') as quit_mock:
+                modal._package_path = package
+                modal._apply_now()
+                await pilot.pause()
+            opened.assert_called_once_with(modal._result.page_url)
+            self.assertFalse(apply_mock.called, '非 Windows 平台不得调用 apply_update')
+            self.assertFalse(quit_mock.called, '非 Windows 平台不退出程序')
+            self.assertIsInstance(app.screen, UpdateModal)
+
+    async def test_posix_apply_now_open_failure_warns(self):
+        """浏览器打不开时给出可复制地址，仍不调用 apply_update"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=False)
+        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package.write_bytes(b'zip')
+        async with _app(settings) as (app, pilot):
+            modal = self._modal(settings)
+            app.push_screen(modal)
+            await pilot.pause()
+            with _posix(), \
+                    patch('core.updater.open_url', return_value=False), \
+                    patch('core.updater.apply_update') as apply_mock, \
+                    patch.object(app, 'notify') as notify:
+                modal._package_path = package
+                modal._apply_now()
+                await pilot.pause()
+            self.assertFalse(apply_mock.called)
+            self.assertTrue(notify.called)
+            status = str(modal.query_one('#update-package', Static).content)
+            self.assertIn(modal._result.page_url, status)
+
+    async def test_posix_modal_is_browser_mode_and_no_asset(self):
+        """非 Windows 更新窗：不挑更新包、按钮为「打开下载页」、不自动下载"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=True)
+        with _posix():
+            async with _app(settings) as (app, pilot):
+                modal = self._modal(settings)
+                with patch('core.updater.download_update') as download:
+                    app.push_screen(modal)
+                    await pilot.pause()
+                self.assertIsNone(modal._asset, '非 Windows 不应选中任何更新包')
+                self.assertFalse(download.called)
+                self.assertEqual(
+                    str(modal.query_one('#update-apply', Button).label),
+                    '打开下载页',
+                )
+                self.assertIn('下载页', str(modal.query_one('#update-package', Static).content))
+
+    async def test_posix_apply_click_opens_page_not_download(self):
+        """非 Windows 点「立即更新」只打开下载页，不下载、不退出"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=False)
+        with _posix():
+            async with _app(settings) as (app, pilot):
+                modal = self._modal(settings)
+                app.push_screen(modal)
+                await pilot.pause()
+                with patch('core.updater.open_url', return_value=True) as opened, \
+                        patch('core.updater.download_update') as download, \
+                        patch('core.updater.apply_update') as apply_mock, \
+                        patch.object(app, 'exit') as quit_mock:
+                    await pilot.click('#update-apply')
+                    await pilot.pause()
+                opened.assert_called_once_with(modal._result.page_url)
+                self.assertFalse(download.called)
+                self.assertFalse(apply_mock.called)
+                self.assertFalse(quit_mock.called)
 
 
 if __name__ == '__main__':

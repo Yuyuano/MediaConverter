@@ -643,6 +643,32 @@ class TestBuildCommand(unittest.TestCase):
         cmd = self.conv.build_command('in.mp4', 'out.mp4', opts)
         self.assertIsNone(cmd)
 
+    @patch('os.path.exists', return_value=True)
+    def test_build_command_vaapi_injects_device(self, mock_exists):
+        """Linux VAAPI：必须在 -i 之前注入 -vaapi_device，否则 FFmpeg 报无法打开设备"""
+        self.conv._ffmpeg_mgr._hwaccel = 'vaapi'
+        with patch('core.converter.vaapi_devices', return_value=['/dev/dri/renderD128']):
+            cmd = self.conv.build_command('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        self.assertIn('-vaapi_device', cmd)
+        self.assertEqual(cmd[cmd.index('-vaapi_device') + 1], '/dev/dri/renderD128')
+        self.assertLess(cmd.index('-vaapi_device'), cmd.index('-i'))
+
+    @patch('os.path.exists', return_value=True)
+    def test_build_command_vaapi_without_render_node(self, mock_exists):
+        """没有渲染节点时不注入设备参数（让 FFmpeg 报错并走 CPU 回退）"""
+        self.conv._ffmpeg_mgr._hwaccel = 'vaapi'
+        with patch('core.converter.vaapi_devices', return_value=[]):
+            cmd = self.conv.build_command('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        self.assertNotIn('-vaapi_device', cmd)
+
+    @patch('os.path.exists', return_value=True)
+    def test_build_command_cuda_has_no_vaapi_device(self, mock_exists):
+        """Windows / NVIDIA 路径不允许出现 VAAPI 专有参数"""
+        self.conv._ffmpeg_mgr._hwaccel = 'cuda'
+        cmd = self.conv.build_command('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        self.assertNotIn('-vaapi_device', cmd)
+        self.assertIn('-hwaccel', cmd)
+
 
 class TestRunFfmpegCompletionDetection(unittest.TestCase):
     """回归：FFmpeg 已成功完成却报"转换失败，返回码: None"。

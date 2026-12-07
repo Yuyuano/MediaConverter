@@ -35,8 +35,31 @@ _GPU_REASON_LABELS = {
     'verify_failed': '硬件编码实测失败',
 }
 
-# 识别不到具体型号时的厂商展示名
-_GPU_VENDOR_LABELS = {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}
+# 识别不到具体型号时的厂商展示名（Windows 三厂商文案保持不变）
+_GPU_VENDOR_LABELS = {
+    'nvidia': 'NVIDIA',
+    'amd': 'AMD',
+    'intel': 'Intel',
+    'apple': 'Apple (VideoToolbox)',
+    'vaapi': 'Intel/AMD (VAAPI)',
+}
+
+# 厂商 → GPU 编码器下拉项 [(codec_id, 显示文案)]；第一项为默认选中项。
+# Windows 三厂商保持原有单条文案（零回归）；macOS 用 VideoToolbox、
+# Linux 用 VAAPI，core.ffmpeg.GPUStatus.encoder 会覆盖默认选中项。
+_GPU_CODEC_ITEMS = {
+    'nvidia': [('h264_nvenc', 'H.264 NVENC (GPU)')],
+    'amd': [('h264_amf', 'H.264 AMF (GPU)')],
+    'intel': [('h264_qsv', 'H.264 QSV (GPU)')],
+    'apple': [('h264_videotoolbox', 'H.264 VideoToolbox (GPU)'),
+              ('hevc_videotoolbox', 'H.265 VideoToolbox (GPU)')],
+    'vaapi': [('h264_vaapi', 'H.264 VAAPI (GPU)'),
+              ('hevc_vaapi', 'H.265 VAAPI (GPU)')],
+}
+
+#: 需要从编码器下拉里清理的全部硬件编码器 id
+_GPU_CODEC_IDS = frozenset(
+    codec_id for items in _GPU_CODEC_ITEMS.values() for codec_id, _label in items)
 
 
 def _as_text(value) -> str:
@@ -63,7 +86,7 @@ def _make_btn_grid(buttons: list, columns: int = 3) -> QGridLayout:
 def _preset_btn(text: str, tooltip: str = "") -> QPushButton:
     btn = QPushButton(text)
     btn.setCheckable(True)
-    btn.setFixedHeight(D.H_CHIP)
+    D.apply_control_height(btn, D.H_CHIP)
     btn.setMinimumWidth(48)
     btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
     btn.setObjectName("presetBtn")
@@ -105,7 +128,7 @@ class CollapsibleSection(QWidget):
 
         self.toggle_btn = QPushButton(title)
         self.toggle_btn.setObjectName("sectionToggle")
-        self.toggle_btn.setFixedHeight(36)
+        D.apply_control_height(self.toggle_btn, D.H_NAV_ITEM)
         self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.toggle_btn.clicked.connect(lambda: self._toggle())
         layout.addWidget(self.toggle_btn)
@@ -285,7 +308,7 @@ class ParamPanel(QWidget):
         res_custom.addWidget(_field_label("自定义"))
         self.input_resolution = QLineEdit()
         self.input_resolution.setPlaceholderText("如 1600x900")
-        self.input_resolution.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_resolution, D.H_INPUT)
         self.input_resolution.textChanged.connect(lambda _: self._clear_res_btns())
         res_custom.addWidget(self.input_resolution, 1)
         res_vl.addLayout(res_grid)
@@ -309,7 +332,7 @@ class ParamPanel(QWidget):
         fps_custom.addWidget(_field_label("自定义"))
         self.input_fps = QLineEdit()
         self.input_fps.setPlaceholderText("如 48")
-        self.input_fps.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_fps, D.H_INPUT)
         self.input_fps.textChanged.connect(lambda _: self._clear_fps_btns())
         fps_custom.addWidget(self.input_fps, 1)
         fps_vl.addLayout(fps_grid)
@@ -339,7 +362,7 @@ class ParamPanel(QWidget):
         self.spin_quality = QSpinBox()
         self.spin_quality.setRange(0, 51)
         self.spin_quality.setValue(23)
-        self.spin_quality.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_quality, D.H_INPUT)
         self.spin_quality.setMinimumWidth(64)
         self.slider_quality.valueChanged.connect(self._on_quality_slider)
         self.spin_quality.valueChanged.connect(self._on_quality_spin)
@@ -364,7 +387,7 @@ class ParamPanel(QWidget):
         br_custom.addWidget(_field_label("自定义"))
         self.input_bitrate = QLineEdit()
         self.input_bitrate.setPlaceholderText("如 5000k、2M")
-        self.input_bitrate.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_bitrate, D.H_INPUT)
         self.input_bitrate.textChanged.connect(lambda _: self._clear_bitrate_btns())
         br_custom.addWidget(self.input_bitrate, 1)
         bitrate_vl.addLayout(bitrate_grid)
@@ -383,7 +406,7 @@ class ParamPanel(QWidget):
         codec_layout.setSpacing(D.SPACE_SM)
         codec_layout.addWidget(_field_label("编码器"))
         self.combo_codec = QComboBox()
-        self.combo_codec.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_codec, D.H_INPUT)
         self.combo_codec.addItem("自动（推荐）", "")
         self.combo_codec.addItem("H.264 (libx264)", "libx264")
         self.combo_codec.addItem("H.265 (libx265)", "libx265")
@@ -417,7 +440,7 @@ class ParamPanel(QWidget):
             "默认", "ultrafast", "superfast", "veryfast", "faster",
             "fast", "medium", "slow", "slower", "veryslow"
         ])
-        self.combo_preset.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_preset, D.H_INPUT)
         self.combo_preset.currentTextChanged.connect(self._on_preset_combo)
         pr_custom.addWidget(self.combo_preset, 1)
         preset_vl.addLayout(preset_grid)
@@ -455,7 +478,7 @@ class ParamPanel(QWidget):
         via_layout.setSpacing(D.SPACE_SM)
         via_layout.addWidget(_field_label("音频编码器"))
         self.combo_audio_codec = QComboBox()
-        self.combo_audio_codec.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_audio_codec, D.H_INPUT)
         self.combo_audio_codec.addItem("自动（根据容器选择）", "")
         self.combo_audio_codec.addItem("AAC", "aac")
         self.combo_audio_codec.addItem("MP3 (libmp3lame)", "libmp3lame")
@@ -465,7 +488,7 @@ class ParamPanel(QWidget):
         via_layout.addWidget(self.combo_audio_codec, 1)
         via_layout.addWidget(_field_label("码率"))
         self.combo_audio_bitrate = QComboBox()
-        self.combo_audio_bitrate.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_audio_bitrate, D.H_INPUT)
         self.combo_audio_bitrate.addItems(["自动", "128k", "192k", "256k", "320k", "64k", "96k"])
         self.combo_audio_bitrate.setCurrentText("192k")
         self.combo_audio_bitrate.setMinimumWidth(96)
@@ -477,7 +500,7 @@ class ParamPanel(QWidget):
         audio_action_layout.setSpacing(D.SPACE_SM)
         self.check_remove_audio = QCheckBox("移除音频")
         self.btn_replace_audio = QPushButton("替换音频…")
-        self.btn_replace_audio.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_replace_audio, D.H_BUTTON)
         self.btn_replace_audio.clicked.connect(self._select_replace_audio)
         self.label_replace_audio = QLabel("")
         self.label_replace_audio.setObjectName("dialogHint")
@@ -494,7 +517,7 @@ class ParamPanel(QWidget):
         self.spin_crop_w.setRange(0, 10000)
         self.spin_crop_w.setValue(0)
         self.spin_crop_w.setSuffix(" px")
-        self.spin_crop_w.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_crop_w, D.H_INPUT)
         self.spin_crop_w.setMinimumWidth(96)
         self.spin_crop_w.setToolTip("0 = 不裁剪")
         crop_layout.addWidget(self.spin_crop_w)
@@ -503,26 +526,26 @@ class ParamPanel(QWidget):
         self.spin_crop_h.setRange(0, 10000)
         self.spin_crop_h.setValue(0)
         self.spin_crop_h.setSuffix(" px")
-        self.spin_crop_h.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_crop_h, D.H_INPUT)
         self.spin_crop_h.setMinimumWidth(96)
         crop_layout.addWidget(self.spin_crop_h)
         crop_layout.addWidget(_field_label("X"))
         self.spin_crop_x = QSpinBox()
         self.spin_crop_x.setRange(0, 10000)
         self.spin_crop_x.setValue(0)
-        self.spin_crop_x.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_crop_x, D.H_INPUT)
         self.spin_crop_x.setMinimumWidth(72)
         crop_layout.addWidget(self.spin_crop_x)
         crop_layout.addWidget(_field_label("Y"))
         self.spin_crop_y = QSpinBox()
         self.spin_crop_y.setRange(0, 10000)
         self.spin_crop_y.setValue(0)
-        self.spin_crop_y.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_crop_y, D.H_INPUT)
         self.spin_crop_y.setMinimumWidth(72)
         crop_layout.addWidget(self.spin_crop_y)
         crop_layout.addStretch()
         self.btn_auto_crop = QPushButton("自动检测黑边")
-        self.btn_auto_crop.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_auto_crop, D.H_BUTTON)
         self.btn_auto_crop.clicked.connect(self._on_auto_crop)
         crop_layout.addWidget(self.btn_auto_crop)
         al.addWidget(crop_group)
@@ -532,16 +555,16 @@ class ParamPanel(QWidget):
         rotate_layout.setSpacing(D.SPACE_SM)
         self.btn_rot90 = QPushButton("↻ 旋转 90°")
         self.btn_rot90.setCheckable(True)
-        self.btn_rot90.setFixedHeight(D.H_CHIP)
+        D.apply_control_height(self.btn_rot90, D.H_CHIP)
         self.btn_rot270 = QPushButton("↺ 旋转 270°")
         self.btn_rot270.setCheckable(True)
-        self.btn_rot270.setFixedHeight(D.H_CHIP)
+        D.apply_control_height(self.btn_rot270, D.H_CHIP)
         self.btn_flip_h = QPushButton("⇄ 水平翻转")
         self.btn_flip_h.setCheckable(True)
-        self.btn_flip_h.setFixedHeight(D.H_CHIP)
+        D.apply_control_height(self.btn_flip_h, D.H_CHIP)
         self.btn_flip_v = QPushButton("⇅ 垂直翻转")
         self.btn_flip_v.setCheckable(True)
-        self.btn_flip_v.setFixedHeight(D.H_CHIP)
+        D.apply_control_height(self.btn_flip_v, D.H_CHIP)
         rotate_layout.addWidget(self.btn_rot90)
         rotate_layout.addWidget(self.btn_rot270)
         rotate_layout.addWidget(self.btn_flip_h)
@@ -563,13 +586,13 @@ class ParamPanel(QWidget):
         self.input_start = QLineEdit()
         self.input_start.setPlaceholderText("00:01:30 或 90 秒")
         self.input_start.setEnabled(False)
-        self.input_start.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_start, D.H_INPUT)
         trim_layout.addWidget(self.input_start, 1)
         trim_layout.addWidget(_field_label("时长"))
         self.input_duration = QLineEdit()
         self.input_duration.setPlaceholderText("00:00:30 或 30 秒")
         self.input_duration.setEnabled(False)
-        self.input_duration.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_duration, D.H_INPUT)
         trim_layout.addWidget(self.input_duration, 1)
         trim_vl.addLayout(trim_layout)
         al.addWidget(trim_group)
@@ -588,7 +611,7 @@ class ParamPanel(QWidget):
         self.spin_compress.setValue(50)
         self.spin_compress.setSuffix(" MB")
         self.spin_compress.setEnabled(False)
-        self.spin_compress.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_compress, D.H_INPUT)
         self.spin_compress.setMinimumWidth(110)
         compress_layout.addWidget(self.spin_compress)
         self.label_estimate = QLabel("")
@@ -615,7 +638,7 @@ class ParamPanel(QWidget):
         self.spin_img_quality = QSpinBox()
         self.spin_img_quality.setRange(1, 100)
         self.spin_img_quality.setValue(85)
-        self.spin_img_quality.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_img_quality, D.H_INPUT)
         self.spin_img_quality.setMinimumWidth(80)
         img_quality_label_row.addWidget(self.spin_img_quality)
         img_quality_label_row.addStretch()
@@ -631,7 +654,7 @@ class ParamPanel(QWidget):
         self.spin_img_width.setRange(0, 10000)
         self.spin_img_width.setValue(0)
         self.spin_img_width.setSuffix(" px")
-        self.spin_img_width.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_img_width, D.H_INPUT)
         self.spin_img_width.setMinimumWidth(110)
         self.spin_img_width.setToolTip("0 = 保持原宽")
         img_resize_layout.addWidget(self.spin_img_width)
@@ -640,7 +663,7 @@ class ParamPanel(QWidget):
         self.spin_img_height.setRange(0, 10000)
         self.spin_img_height.setValue(0)
         self.spin_img_height.setSuffix(" px")
-        self.spin_img_height.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_img_height, D.H_INPUT)
         self.spin_img_height.setMinimumWidth(110)
         self.spin_img_height.setToolTip("0 = 保持原高")
         img_resize_layout.addWidget(self.spin_img_height)
@@ -659,7 +682,7 @@ class ParamPanel(QWidget):
         audio_codec_layout.setSpacing(D.SPACE_SM)
         audio_codec_layout.addWidget(_field_label("编码器"))
         self.combo_audio_only_codec = QComboBox()
-        self.combo_audio_only_codec.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_audio_only_codec, D.H_INPUT)
         self.combo_audio_only_codec.addItem("自动（推荐）", "")
         self.combo_audio_only_codec.addItem("AAC", "aac")
         self.combo_audio_only_codec.addItem("MP3 (libmp3lame)", "libmp3lame")
@@ -678,7 +701,7 @@ class ParamPanel(QWidget):
         audio_bitrate_layout.setSpacing(D.SPACE_SM)
         audio_bitrate_layout.addWidget(_field_label("码率"))
         self.combo_audio_only_bitrate = QComboBox()
-        self.combo_audio_only_bitrate.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_audio_only_bitrate, D.H_INPUT)
         self.combo_audio_only_bitrate.addItems(["自动", "64k", "96k", "128k", "192k", "256k", "320k"])
         self.combo_audio_only_bitrate.setCurrentText("192k")
         self.combo_audio_only_bitrate.setMinimumWidth(120)
@@ -888,7 +911,7 @@ class ParamPanel(QWidget):
     # ═══════ 音频替换/移除 ═══════
     def _select_replace_audio(self):
         path, _ = QFileDialog.getOpenFileName(self, "选择替换音频文件",
-            filter="音频文件 (*.mp3 *.wav *.aac *.flac *.ogg *.m4a *.wma);;所有文件 (*.*)")
+            filter="音频文件 (*.mp3 *.wav *.aac *.flac *.ogg *.m4a *.wma);;所有文件 (*)")
         if path:
             self._replace_audio_path = path
             self.label_replace_audio.setText(Path(path).name)
@@ -923,11 +946,23 @@ class ParamPanel(QWidget):
     # ═══════ 公开接口 ═══════
     def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = '',
                           hardware_name: str = '', reason: str = '',
-                          required_version: str = '', advice: str = ''):
+                          required_version: str = '', advice: str = '',
+                          encoder: str = ''):
         """刷新 GPU 复选框与 GPU 编码器条目。
 
         `available=False` 时控件保持禁用，并可通过 hardware_name/reason/advice
         说明「有显卡但硬件编码不可用」的确切原因（驱动过旧等）。
+
+        Args:
+            available: 硬件编码是否可用
+            gpu_name: 兼容旧调用的通用显示名
+            gpu_type: 厂商类型（nvidia / amd / intel / apple / vaapi）
+            hardware_name: 显卡真实型号
+            reason: 不可用原因（GPUStatus.reason）
+            required_version: 所需驱动版本
+            advice: 多行可执行建议
+            encoder: ``core.ffmpeg.GPUStatus.encoder``，真实编码器名；用于把
+                下拉项默认选中到系统实际支持的编码器（如 hevc_videotoolbox）
         """
         self._gpu_available = available
         self._gpu_type = gpu_type
@@ -946,16 +981,23 @@ class ParamPanel(QWidget):
             self.check_gpu.setChecked(False)
             self._gpu_hint.setText(tip.splitlines()[0] if tip else "当前只能使用 CPU 编码。")
 
-        gpu_items = {'nvidia': ('h264_nvenc', 'H.264 NVENC (GPU)'),
-                     'amd': ('h264_amf', 'H.264 AMF (GPU)'),
-                     'intel': ('h264_qsv', 'H.264 QSV (GPU)')}
         for i in range(self.combo_codec.count() - 1, -1, -1):
-            data = self.combo_codec.itemData(i)
-            if data in ('h264_nvenc', 'h264_amf', 'h264_qsv'):
+            if self.combo_codec.itemData(i) in _GPU_CODEC_IDS:
                 self.combo_codec.removeItem(i)
-        if available and gpu_type in gpu_items:
-            codec_id, label = gpu_items[gpu_type]
-            self.combo_codec.addItem(label, codec_id)
+        items = _GPU_CODEC_ITEMS.get(gpu_type, [])
+        if available and items:
+            for codec_id, label in items:
+                self.combo_codec.addItem(label, codec_id)
+            # GPUStatus.encoder 优先：选中系统实测可用的那个硬件编码器；
+            # macOS / Linux 没有 encoder 提示时默认选第一项（h264_videotoolbox
+            # / h264_vaapi）。Windows 三厂商保持原有行为（不强制切换下拉项）。
+            target = encoder
+            if not target and gpu_type in ('apple', 'vaapi'):
+                target = items[0][0]
+            if target:
+                index = self.combo_codec.findData(target)
+                if index >= 0:
+                    self.combo_codec.setCurrentIndex(index)
 
     def _gpu_unavailable_tooltip(self, hardware_name: str, reason: str,
                                  required_version: str, advice: str) -> str:
@@ -982,17 +1024,19 @@ class ParamPanel(QWidget):
         if not isinstance(usable, bool):
             return  # 非 GPUStatus 对象，忽略（避免测试替身/MagicMock 误改控件）
         hardware_name = _as_text(getattr(status, 'hardware_name', ''))
-        hardware_type = _as_text(getattr(status, 'hardware_type', ''))
+        hardware_type = _as_text(getattr(status, 'hardware_type', '')).lower()
         reason = _as_text(getattr(status, 'reason', ''))
         required_version = _as_text(getattr(status, 'required_version', ''))
         advice = _as_text(getattr(status, 'advice', ''))
-        # 硬件名优先真实型号，识别不到时退回厂商名（NVIDIA / AMD / Intel）
+        encoder = _as_text(getattr(status, 'encoder', ''))
+        # 硬件名优先真实型号，识别不到时退回厂商名（NVIDIA / AMD / Intel /
+        # Apple (VideoToolbox) / Intel/AMD (VAAPI)）
         display_name = hardware_name or _GPU_VENDOR_LABELS.get(
             hardware_type, hardware_type.upper())
         self.set_gpu_available(
             usable, display_name, hardware_type,
             hardware_name=display_name, reason=reason,
-            required_version=required_version, advice=advice,
+            required_version=required_version, advice=advice, encoder=encoder,
         )
 
     def is_trim_enabled(self) -> bool:

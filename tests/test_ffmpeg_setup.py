@@ -19,6 +19,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core import ffmpeg_setup  # noqa: E402
+from core import platform_compat as pc  # noqa: E402
 
 
 class TestCandidates(unittest.TestCase):
@@ -59,11 +60,30 @@ class TestCandidates(unittest.TestCase):
         self.assertIn(str(Path('C:/app') / 'ffmpeg' / ffmpeg_setup.FFMPEG_EXE), candidates)
 
     def test_system_candidates_include_winget_links(self):
-        """WinGet Links 是安装后无需刷新 PATH 也能找到的关键位置"""
+        """WinGet Links 是安装后无需刷新 PATH 也能找到的关键位置（仅 Windows）"""
         with tempfile.TemporaryDirectory() as tmp:
-            with patch.dict(os.environ, {'LOCALAPPDATA': tmp}, clear=False):
+            with patch.dict(os.environ, {'LOCALAPPDATA': tmp, 'ProgramFiles': tmp}, clear=False), \
+                    patch.object(pc, 'IS_WINDOWS', True):
                 candidates = ffmpeg_setup.system_candidates()
         self.assertTrue(any('WinGet' in c and 'Links' in c for c in candidates))
+
+    def test_system_candidates_macos_homebrew(self):
+        """macOS 上 Homebrew 目录必须在候选里（PATH 未刷新也能找到）"""
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', True), \
+                patch.object(pc.shutil, 'which', return_value=None):
+            candidates = [c.replace('\\', '/') for c in ffmpeg_setup.system_candidates()]
+        self.assertTrue(any('/opt/homebrew/bin' in c for c in candidates))
+        self.assertTrue(any('/usr/local/bin' in c for c in candidates))
+
+    def test_system_candidates_linux_dirs(self):
+        """Linux 上 /usr/bin、/snap/bin 等目录必须在候选里"""
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', False), \
+                patch.object(pc.shutil, 'which', return_value=None):
+            candidates = [c.replace('\\', '/') for c in ffmpeg_setup.system_candidates()]
+        self.assertTrue(any(c.startswith('/usr/bin/') for c in candidates))
+        self.assertTrue(any(c.startswith('/snap/bin/') for c in candidates))
 
     def test_find_ffprobe_near_sibling(self):
         """优先取与 ffmpeg 同目录的 ffprobe"""
@@ -134,9 +154,16 @@ class TestWinget(unittest.TestCase):
             self.assertIn(flag, command)
 
     def test_winget_available(self):
-        with patch('shutil.which', return_value='C:/winget.exe'):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch('shutil.which', return_value='C:/winget.exe'):
             self.assertTrue(ffmpeg_setup.winget_available())
         with patch('shutil.which', return_value=None):
+            self.assertFalse(ffmpeg_setup.winget_available())
+
+    def test_winget_available_false_on_posix(self):
+        """非 Windows 平台即便 PATH 里有个叫 winget 的东西也不该认（仅 Windows 语义）"""
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch('shutil.which', return_value='/usr/bin/winget'):
             self.assertFalse(ffmpeg_setup.winget_available())
 
     @patch('subprocess.Popen')
@@ -235,14 +262,85 @@ class TestDescribe(unittest.TestCase):
     """缺少 FFmpeg 时的提示文案"""
 
     def test_describe_mentions_winget_when_available(self):
-        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, 'winget_available', return_value=True):
             text = ffmpeg_setup.describe_unavailable()
         self.assertIn('winget', text)
 
     def test_describe_without_winget(self):
-        with patch.object(ffmpeg_setup, 'winget_available', return_value=False):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, 'winget_available', return_value=False):
             text = ffmpeg_setup.describe_unavailable()
         self.assertIn('ffmpeg.exe', text)
+
+    def test_describe_macos_brew(self):
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', True), \
+                patch.object(pc, 'package_manager', return_value='brew'):
+            text = ffmpeg_setup.describe_unavailable()
+        self.assertIn('brew install ffmpeg', text)
+
+    def test_describe_linux_apt(self):
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', False), \
+                patch.object(pc, 'package_manager', return_value='apt'):
+            text = ffmpeg_setup.describe_unavailable()
+        self.assertIn('apt-get install', text)
+        self.assertIn('FFMPEG_PATH', text)
+
+
+class TestPlatformInstallHelpers(unittest.TestCase):
+    """跨平台安装辅助：自动安装仅在 Windows 提供，其它平台给命令提示"""
+
+    def test_install_supported_windows_with_winget(self):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+            self.assertTrue(ffmpeg_setup.install_supported())
+
+    def test_install_supported_false_on_posix(self):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(pc, 'IS_WINDOWS', False):
+            self.assertFalse(ffmpeg_setup.install_supported())
+
+    def test_install_hint_available_posix_always(self):
+        with patch.object(pc, 'IS_WINDOWS', False):
+            self.assertTrue(ffmpeg_setup.install_hint_available())
+
+    def test_install_hint_available_windows_needs_winget(self):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, 'winget_available', return_value=False):
+            self.assertFalse(ffmpeg_setup.install_hint_available())
+
+    def test_install_command_text_macos(self):
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', True), \
+                patch.object(pc, 'package_manager', return_value='brew'):
+            self.assertEqual(ffmpeg_setup.install_command_text(), 'brew install ffmpeg')
+
+    def test_install_command_text_without_manager(self):
+        with patch.object(pc, 'package_manager', return_value=None):
+            self.assertEqual(ffmpeg_setup.install_command_text(), '')
+
+    def test_detect_result_exposes_install_hint(self):
+        """探测结果要给 UI 提供 install_hint 标记（决定是否弹一次提示）"""
+        with patch.object(ffmpeg_setup, 'env_candidate', return_value=None), \
+                patch.object(ffmpeg_setup, 'system_candidates', return_value=[]), \
+                patch.object(ffmpeg_setup, 'bundled_candidates', return_value=[]), \
+                patch.object(pc, 'IS_WINDOWS', False):
+            result = ffmpeg_setup.detect_ffmpeg()
+        self.assertIn('install_hint', result)
+        self.assertTrue(result['install_hint'])
+
+    def test_should_prompt_on_linux_without_winget(self):
+        """Linux/macOS 没有 winget 也应该弹一次「怎么装 FFmpeg」的提示"""
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(ffmpeg_setup, 'state_file',
+                              return_value=Path(tmp) / 'state.json'):
+                with patch.object(ffmpeg_setup, 'detect_ffmpeg',
+                                  return_value={'path': None, 'winget': False,
+                                                'install_hint': True}):
+                    self.assertTrue(ffmpeg_setup.should_prompt_install())
+                    ffmpeg_setup.mark_prompted('skipped')
+                    self.assertFalse(ffmpeg_setup.should_prompt_install())
 
 
 if __name__ == '__main__':

@@ -9,7 +9,8 @@
 
 1. 环境变量 ``MEDIACONVERTER_LANG``（``zh`` / ``en``）；
 2. 调用方显式传入的配置值（``zh`` / ``en`` / ``auto``）；
-3. 操作系统界面语言（Windows 取主语言 ID，其他平台读 locale 环境变量）；
+3. 操作系统界面语言（统一走 :func:`core.platform_compat.user_language`：
+   Windows API / macOS ``defaults`` / POSIX 环境变量）；
 4. 兜底英文。
 
 用法::
@@ -20,7 +21,6 @@
     t('已转换 {n} 个文件', '{n} file(s) converted', n=3)
 """
 
-import ctypes
 import locale
 import os
 from typing import Optional
@@ -73,17 +73,42 @@ def _detect_windows_language() -> Optional[str]:
     """
     读取 Windows 系统界面语言的主语言 ID
 
+    ``ctypes`` 在函数内局部 import：冻结打包时不必让分析器处理
+    ``ctypes.windll``（非 Windows 上也没有 ``windll`` 属性），同时避免模块
+    顶层把 ``ctypes`` 误判成依赖。
+
     Returns:
         Optional[str]: ``'zh'`` / ``'en'``；接口不可用时返回 None
     """
     try:
-        langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()
-    except (AttributeError, OSError):
+        import ctypes
+
+        langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()  # type: ignore[attr-defined]
+    except (AttributeError, OSError, ImportError):
         return None
 
     # LANGID 低 10 位为主语言 ID，0x04 表示中文（简繁均为 0x04）
     primary = langid & 0x3FF
     return 'zh' if primary == 0x04 else 'en'
+
+
+def _detect_platform_language() -> Optional[str]:
+    """
+    用 :mod:`core.platform_compat` 探测系统界面语言（三平台统一入口）
+
+    ``user_language()`` 已封装 Windows ``GetUserDefaultUILanguage``、macOS
+    ``defaults read -g AppleLocale`` 与 POSIX 的 ``LANG`` / ``LC_ALL`` 等环境
+    变量，因此 TUI 不必自己判断平台。
+
+    Returns:
+        Optional[str]: ``'zh'`` / ``'en'``；不可用时返回 None
+    """
+    try:
+        from core.platform_compat import user_language
+
+        return _normalize_language(user_language())
+    except (ImportError, AttributeError, OSError, ValueError):
+        return None
 
 
 def _detect_locale_environment() -> Optional[str]:
@@ -114,9 +139,17 @@ def detect_system_language() -> str:
     """
     检测操作系统界面语言
 
+    优先用 :func:`core.platform_compat.user_language`（Windows API / macOS
+    ``defaults`` / POSIX 环境变量）；探测失败时退回本模块的 locale 解析，
+    最后兜底 :data:`DEFAULT_LANGUAGE`。
+
     Returns:
         str: ``'zh'`` 或 ``'en'``（无法识别时返回 :data:`DEFAULT_LANGUAGE`）
     """
+    detected = _detect_platform_language()
+    if detected:
+        return detected
+
     if os.name == 'nt':
         detected = _detect_windows_language()
         if detected:

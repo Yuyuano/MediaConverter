@@ -3,6 +3,10 @@
 布局遵循 WinUI 3 / Fluent 规范：24px 页面边距、16px 卡片间距、
 1px 描边卡片（``Card``）、32epx 控件高度、强调色只用于主操作；
 所有颜色来自 QSS token，不在控件里写死颜色。
+
+平台降级：应用内自动更新只在 Windows 可用。Linux / macOS 上三个自动更新
+开关置灰并给出「当前平台请手动下载更新包」提示，只保留「检查更新」与
+「打开下载页」两个手动入口。
 """
 import logging
 from pathlib import Path
@@ -46,6 +50,7 @@ class AboutDialog(QDialog):
         self._current_version = current_version
         self._build_info = build_info or updater.detect_build_info('gui')
         self._settings = settings or updater.UpdateSettings.load()
+        self._auto_update_supported = updater.auto_update_supported()
         self._check_worker = None
         self._latest_result = None
         self._init_ui()
@@ -133,6 +138,13 @@ class AboutDialog(QDialog):
             chk.setCursor(Qt.CursorShape.PointingHandCursor)
             update_card.add(chk)
 
+        # 非 Windows 平台的降级提示（只有该平台可见）
+        self.platform_hint = QLabel()
+        self.platform_hint.setObjectName("dialogHint")
+        self.platform_hint.setWordWrap(True)
+        update_card.add(self.platform_hint)
+        self.platform_hint.setVisible(False)
+
         self.ignored_row = QWidget()
         ignored_layout = QHBoxLayout(self.ignored_row)
         ignored_layout.setContentsMargins(0, 0, 0, 0)
@@ -182,7 +194,12 @@ class AboutDialog(QDialog):
         self.chk_auto_check.setChecked(self._settings.auto_check)
         self.chk_auto_download.setChecked(self._settings.auto_download)
         self.chk_browser.setChecked(self._settings.browser_on_update)
-        self.chk_auto_download.setEnabled(not self._settings.browser_on_update)
+        self.chk_auto_download.setEnabled(
+            self._auto_update_supported and not self._settings.browser_on_update)
+        if not self._auto_update_supported:
+            # 非 Windows：自动检查 / 自动下载 / 浏览器模式均不可用，只保留
+            # 「检查更新」与「打开下载页」；这里只改 UI，不写设置文件。
+            self._apply_platform_degradation()
         self.chk_auto_check.toggled.connect(self._on_setting_changed)
         self.chk_auto_download.toggled.connect(self._on_setting_changed)
         self.chk_browser.toggled.connect(self._on_setting_changed)
@@ -207,12 +224,32 @@ class AboutDialog(QDialog):
         return val
 
     def _build_kind_text(self) -> str:
+        """构建类型文案：安装版/便携版 · Full/Slim；非 Windows 再追加平台名。"""
         if self._build_info.is_source:
-            return "源码运行"
-        kind = "安装版" if self._build_info.installed else "便携版"
-        variant = "Full（内置 FFmpeg）" if self._build_info.variant == "full" \
-            else "Slim（本机 FFmpeg）"
-        return f"{kind} · {variant}"
+            text = "源码运行"
+        else:
+            kind = "安装版" if self._build_info.installed else "便携版"
+            variant = "Full（内置 FFmpeg）" if self._build_info.variant == "full" \
+                else "Slim（本机 FFmpeg）"
+            text = f"{kind} · {variant}"
+        if not self._auto_update_supported:
+            # 让用户明确当前系统与对应平台的下载包，而不是 Windows 安装包
+            text = f"{text} · {updater.platform_display_name()}"
+        return text
+
+    def _apply_platform_degradation(self):
+        """非 Windows 平台：禁用自动更新设置，只提示手动下载更新包。"""
+        hint = (f"{updater.MANUAL_UPDATE_HINT}（当前系统："
+                f"{updater.platform_display_name()}，程序内自动更新仅支持 Windows）")
+        for chk in (self.chk_auto_check, self.chk_auto_download, self.chk_browser):
+            chk.blockSignals(True)
+            chk.setChecked(False)
+            chk.blockSignals(False)
+            chk.setEnabled(False)
+            chk.setToolTip(hint)
+            chk.setStatusTip(hint)
+        self.platform_hint.setText(hint)
+        self.platform_hint.setVisible(True)
 
     # ══════════════════════════════════════════════════════
     #  设置
@@ -221,8 +258,9 @@ class AboutDialog(QDialog):
         self._settings.auto_check = self.chk_auto_check.isChecked()
         self._settings.auto_download = self.chk_auto_download.isChecked()
         self._settings.browser_on_update = self.chk_browser.isChecked()
-        # 浏览器模式不自动下载；保留用户原来的自动下载勾选值
-        self.chk_auto_download.setEnabled(not self._settings.browser_on_update)
+        # 浏览器模式不自动下载；非 Windows 平台自动下载永远不可用
+        self.chk_auto_download.setEnabled(
+            self._auto_update_supported and not self._settings.browser_on_update)
         self._settings.save()
 
     def _on_restore_ignored(self):

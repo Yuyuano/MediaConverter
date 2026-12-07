@@ -6,6 +6,20 @@ from .constants import DEFAULT_AUDIO_BITRATE, DEFAULT_IMAGE_QUALITY
 
 _JPEG_EXT_SET = ('.jpg', '.jpeg')
 
+# 支持硬件编码的容器（其它容器保持软件编码）
+_GPU_VIDEO_EXT_SET = ('.mp4', '.mov', '.mkv', '.m4v', '.flv', '.avi')
+
+# 旧版「厂商 → H.264 编码器」映射：仅在 manager 没有可用 GPUStatus 时兜底
+_LEGACY_GPU_ENCODERS = {
+    'nvidia': 'h264_nvenc',
+    'amd': 'h264_amf',
+    'intel': 'h264_qsv',
+}
+
+# 没有 x264 preset 语义的硬件编码家族：VideoToolbox / VAAPI
+# （给它们传 -preset 会被 FFmpeg 忽略或直接报“option not found”）
+_PRESETLESS_GPU_TYPES = ('apple', 'vaapi')
+
 
 class CommandBuilder:
     """构建 FFmpeg 命令行参数（无状态，从 FFmpegManager 读取 GPU 状态）"""
@@ -37,7 +51,31 @@ class CommandBuilder:
             filters.append(f"crop={opts.crop_w}:{opts.crop_h}:{x}:{y}")
         return filters
 
-    def build_filter(self, opts: ConvertOptions) -> List[str]:
+    def _vaapi_upload_filters(self) -> List[str]:
+        """
+        VAAPI 编码所需的帧上传滤镜
+
+        VAAPI 编码器只接受显存帧，滤镜链末尾必须 ``format=nv12,hwupload``
+        （其它硬件编码器不需要，返回空列表）。
+
+        Returns:
+            List[str]: 需要追加的滤镜片段
+        """
+        if self._gpu_type == 'vaapi':
+            return ['format=nv12,hwupload']
+        return []
+
+    def _filter_args(self, opts: ConvertOptions, upload: bool = False) -> List[str]:
+        """
+        构建 ``-vf`` 参数（可选追加 VAAPI 帧上传）
+
+        Args:
+            opts: 转换选项
+            upload: True 表示本次编码使用 VAAPI（需要 hwupload）
+
+        Returns:
+            List[str]: ``['-vf', ...]`` 或空列表
+        """
         filters = self._build_transform_filters(opts)
         if opts.width or opts.height:
             w = opts.width or -1
@@ -50,27 +88,82 @@ class CommandBuilder:
                 filters.append(f"scale={w}:{h}")
         if opts.fps:
             filters.append(f"fps={opts.fps}")
+        if upload:
+            filters.extend(self._vaapi_upload_filters())
         if filters:
             return ['-vf', ','.join(filters)]
         return []
 
-    def get_gpu_encoder(self, ext: str) -> Optional[str]:
-        gpu_encoders = {'nvidia': 'h264_nvenc', 'amd': 'h264_amf', 'intel': 'h264_qsv'}
-        gpu_codec = gpu_encoders.get(self._gpu_type)
-        if gpu_codec and ext in ('.mp4', '.mov', '.mkv', '.m4v', '.flv', '.avi'):
-            return gpu_codec
+    def build_filter(self, opts: ConvertOptions) -> List[str]:
+        return self._filter_args(opts)
+
+    def _detected_encoder(self) -> Optional[str]:
+        """从显卡检测结论里取实际可用的硬件编码器
+
+        真实 :class:`core.ffmpeg.GPUStatus` 的 ``usable`` 是 bool；测试替身
+        （MagicMock）的 ``usable`` 不是 bool，此时返回 None 走旧版厂商映射。
+
+        Returns:
+            Optional[str]: 实际检测到的编码器名；不可用/取不到返回 None
+        """
+        status = getattr(self._mgr, 'gpu_status', None)
+        usable = getattr(status, 'usable', None)
+        if not isinstance(usable, bool) or not usable:
+            return None
+        encoder = getattr(status, 'encoder', None)
+        if isinstance(encoder, str) and encoder:
+            return encoder
         return None
 
+    def get_gpu_encoder(self, ext: str) -> Optional[str]:
+        """返回实际检测到的硬件编码器（没有可用硬件/容器不支持时返回 None）
+
+        Args:
+            ext: 输出文件扩展名（小写，如 ``.mp4``）
+
+        Returns:
+            Optional[str]: 编码器名（如 ``h264_nvenc`` / ``h264_videotoolbox``）
+        """
+        suffix = (ext or '').lower()
+        if suffix not in _GPU_VIDEO_EXT_SET:
+            return None
+        encoder = self._detected_encoder()
+        if encoder is None:
+            # 兼容只设置了 gpu_type 的旧调用方 / 测试替身
+            encoder = _LEGACY_GPU_ENCODERS.get(self._gpu_type)
+        return encoder or None
+
     def get_gpu_quality_args(self, quality: int) -> List[str]:
+        """硬件编码器的质量参数（各厂商选项名不同）"""
         if self._gpu_type == 'nvidia':
             return ['-cq', str(quality)]
         elif self._gpu_type == 'amd':
             return ['-qp_i', str(quality), '-qp_p', str(quality)]
         elif self._gpu_type == 'intel':
             return ['-global_quality', str(quality)]
+        elif self._gpu_type == 'apple':
+            # VideoToolbox 用 1-100 质量刻度（越高越好），把 CRF 0-51 反向映射
+            scaled = max(1, min(100, round(100 - quality * 100 / 51)))
+            return ['-q:v', str(scaled)]
+        elif self._gpu_type == 'vaapi':
+            # VAAPI 编码器接受恒定 QP（0-51，与 x264 CRF 同量级）
+            return ['-qp', str(quality)]
         return ['-crf', str(quality)]
 
-    def map_gpu_preset(self, preset: str) -> str:
+    def map_gpu_preset(self, preset: str) -> Optional[str]:
+        """把 x264 preset 名映射到硬件编码器自己的值
+
+        VideoToolbox 与 VAAPI 没有 x264 preset 语义，返回 None（调用方据此
+        不追加 ``-preset``，否则会报 "option not found" 或产生无意义参数）。
+
+        Args:
+            preset: x264 preset 名（如 ``medium``）
+
+        Returns:
+            Optional[str]: 硬件编码器对应的 preset；该编码器不支持时返回 None
+        """
+        if self._gpu_type in _PRESETLESS_GPU_TYPES:
+            return None
         if self._gpu_type == 'nvidia':
             p_map = {
                 'ultrafast': 'p1', 'superfast': 'p2', 'veryfast': 'p3',
@@ -103,19 +196,21 @@ class CommandBuilder:
         if ext == '.gif':
             return self.build_gif_opts(opts)
 
-        args.extend(self.build_filter(opts))
+        gpu_codec = None
+        if opts.use_gpu and self._gpu_type:
+            gpu_codec = self.get_gpu_encoder(ext)
+        # VAAPI 需要先把帧上传到显存（format=nv12,hwupload）
+        args.extend(self._filter_args(opts, upload=self._gpu_type == 'vaapi' and bool(gpu_codec)))
         codec_map = {
             '.mp4': 'libx264', '.mov': 'libx264', '.m4v': 'libx264',
             '.avi': 'libxvid', '.mkv': 'libx264', '.webm': 'libvpx-vp9',
             '.wmv': 'wmv2', '.flv': 'libx264',
             '.ts': 'mpeg2video', '.m2ts': 'libx264',
         }
-        if opts.use_gpu and self._gpu_type:
-            gpu_codec = self.get_gpu_encoder(ext)
-            if gpu_codec:
-                for k in list(codec_map.keys()):
-                    if k not in ('.webm', '.wmv'):
-                        codec_map[k] = gpu_codec
+        if gpu_codec:
+            for k in list(codec_map.keys()):
+                if k not in ('.webm', '.wmv'):
+                    codec_map[k] = gpu_codec
         if opts.codec:
             args.extend(['-c:v', opts.codec])
         elif ext in codec_map:
@@ -129,7 +224,9 @@ class CommandBuilder:
             args.extend(['-b:v', opts.bitrate])
         if opts.preset:
             if opts.use_gpu and self._gpu_type and self.get_gpu_encoder(ext):
-                args.extend(['-preset', self.map_gpu_preset(opts.preset)])
+                mapped = self.map_gpu_preset(opts.preset)
+                if mapped:
+                    args.extend(['-preset', mapped])
             else:
                 args.extend(['-preset', opts.preset])
 
@@ -203,18 +300,22 @@ class CommandBuilder:
             codec = self.get_gpu_encoder('.mp4')
         if not codec:
             codec = 'libx264'
+        # VAAPI 编码器要求输入为显存帧，不能固定系统内存的 yuv420p
+        vaapi = bool(codec) and codec.endswith('_vaapi')
         cmd = list(prefix)
-        cmd.extend([
-            '-loop', '1',
-            '-i', input_file, '-c:v', codec,
-            '-t', str(duration), '-pix_fmt', 'yuv420p'
-        ])
-        cmd.extend(self.build_filter(opts))
+        cmd.extend(['-loop', '1', '-i', input_file, '-c:v', codec])
+        if vaapi:
+            cmd.extend(['-t', str(duration)])
+        else:
+            cmd.extend(['-t', str(duration), '-pix_fmt', 'yuv420p'])
+        cmd.extend(self._filter_args(opts, upload=vaapi))
         if opts.quality is not None:
             if opts.use_gpu and self._gpu_type:
                 cmd.extend(self.get_gpu_quality_args(opts.quality))
                 if opts.preset:
-                    cmd.extend(['-preset', self.map_gpu_preset(opts.preset)])
+                    mapped = self.map_gpu_preset(opts.preset)
+                    if mapped:
+                        cmd.extend(['-preset', mapped])
             else:
                 cmd.extend(['-crf', str(opts.quality)])
         return cmd

@@ -6,6 +6,9 @@
   等待本进程退出后解压覆盖并重启；浏览器模式 / 源码运行则打开 Release 页面。
 * **下次再说**：本次会话不再提醒，下次启动仍会提醒。
 * **不再提醒**：永久忽略该版本（更高版本仍会提醒）。
+
+平台降级：应用内更新器只支持 Windows。Linux / macOS 上隐藏「立即更新」与
+「不再提醒」，只保留「打开 Release 页面」和「关闭」，也不会自动下载更新包。
 """
 import logging
 from pathlib import Path
@@ -37,6 +40,7 @@ class UpdateDialog(QDialog):
         self._result = result
         self._build_info = build_info or updater.detect_build_info('gui')
         self._settings = settings or updater.UpdateSettings.load()
+        self._auto_update_supported = updater.auto_update_supported()
         self._asset = updater.update_asset_for(result, self._build_info)
         self._version = result.latest_version
         self._package_path = None
@@ -149,7 +153,23 @@ class UpdateDialog(QDialog):
         footer.addWidget(self.btn_apply)
         layout.addLayout(footer)
 
+        if not self._auto_update_supported:
+            self._apply_platform_degradation()
+
+    def _apply_platform_degradation(self):
+        """非 Windows 平台：隐藏「立即更新 / 不再提醒」，只留下载页与关闭。"""
+        self.btn_apply.setVisible(False)
+        self.btn_apply.setEnabled(False)
+        self.btn_never.setVisible(False)
+        self.btn_later.setText("关闭")
+        self.btn_page.setText("打开 Release 页面")
+        self.status_label.setText(
+            f"{updater.MANUAL_UPDATE_HINT}：程序内自动更新仅支持 Windows，"
+            f"当前系统为 {updater.platform_display_name()}。")
+
     def _package_hint(self) -> str:
+        if not self._auto_update_supported:
+            return updater.MANUAL_UPDATE_HINT
         if self._build_info.is_source:
             return "源码运行"
         if self._asset is not None:
@@ -167,6 +187,13 @@ class UpdateDialog(QDialog):
 
     def _maybe_auto_download(self):
         if self._applying or self._decided:
+            return
+        if not self._auto_update_supported:
+            # 非 Windows：不下载任何更新包，只引导用户手动下载
+            self.status_label.setText(
+                f"{updater.MANUAL_UPDATE_HINT}：程序内自动更新仅支持 Windows，"
+                f"当前系统为 {updater.platform_display_name()}。")
+            self._refresh_actions()
             return
         if self._build_info.is_source:
             self.status_label.setText("源码运行：请打开下载页手动更新，或使用 Git 拉取最新代码。")
@@ -260,6 +287,10 @@ class UpdateDialog(QDialog):
     def _refresh_actions(self):
         if self._applying:
             return
+        if not self._auto_update_supported:
+            # 「立即更新」在非 Windows 平台保持隐藏
+            self.btn_apply.setVisible(False)
+            return
         browser_mode = (self._settings.browser_on_update
                         or self._build_info.is_source
                         or self._asset is None)
@@ -285,6 +316,10 @@ class UpdateDialog(QDialog):
 
     def _on_apply(self):
         if self._applying:
+            return
+        if not self._auto_update_supported:
+            # 按钮已隐藏；兜底处理：直接打开 Release 页面，绝不启动更新器
+            self._open_page()
             return
         browser_mode = (self._settings.browser_on_update
                         or self._build_info.is_source

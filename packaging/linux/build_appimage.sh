@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+# 把 build.py 的 Linux onedir 产物打包成 AppImage。
+#
+# 用法:
+#   bash packaging/linux/build_appimage.sh <PyInstaller 产物目录> <输出目录>
+#   bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
+#
+# 示例（完整链路）:
+#   python build.py --ui both --variant slim
+#   bash packaging/linux/build_appimage.sh MediaConverter dist-release
+#
+# 需要 appimagetool（AppImage 官方工具）：
+#   - 用环境变量 APPIMAGETOOL=/path/to/appimagetool 指定；或
+#   - 放在 PATH 里；或
+#   - 什么也没有时脚本会打印下载地址并以非 0 退出（不静默跳过）。
+# 若 appimagetool 是 AppImage 本体而系统没有 FUSE（常见于容器 / CI），
+# 设置 APPIMAGETOOL_EXTRACT=1 让脚本加 --appimage-extract-and-run 运行。
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+用法: build_appimage.sh <PyInstaller 产物目录> <输出目录>
+
+  <PyInstaller 产物目录>  build.py 生成的 onedir 目录（如 MediaConverter/）
+  <输出目录>              AppImage 输出目录（如 dist-release/）
+
+环境变量:
+  APPIMAGETOOL          appimagetool 可执行文件路径（默认在 PATH 中查找）
+  APPIMAGETOOL_EXTRACT  设为 1 时给 appimagetool 加 --appimage-extract-and-run
+  APP_VERSION           包名里的版本号（默认从 core/constants.py 读取）
+  ARCH                  目标架构（默认 uname -m，如 x86_64 / aarch64）
+EOF
+}
+
+if [ "$#" -ne 2 ]; then
+    usage >&2
+    exit 2
+fi
+
+APP_DIR=$1
+OUT_DIR=$2
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
+
+if [ ! -d "$APP_DIR" ]; then
+    echo "[!] 产物目录不存在: $APP_DIR" >&2
+    echo "[!] 请先运行: python build.py --ui both --variant slim" >&2
+    exit 1
+fi
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(cd -- "$OUT_DIR" && pwd)
+
+PRODUCT=$(basename -- "$APP_DIR")
+
+# 主程序名 = 产物目录名（PyInstaller --name 与目录同名）；再兜底常见命名
+APP_EXEC_NAME=""
+for candidate in "$PRODUCT" "MediaConverter" "MediaConverter-slim" "MediaConverterTUI" "MediaConverterTUI-slim"; do
+    if [ -f "$APP_DIR/$candidate" ]; then
+        APP_EXEC_NAME=$candidate
+        break
+    fi
+done
+if [ -z "$APP_EXEC_NAME" ]; then
+    echo "[!] 在 $APP_DIR 中找不到主程序（期望 $PRODUCT）" >&2
+    exit 1
+fi
+chmod +x "$APP_DIR/$APP_EXEC_NAME"
+
+# 版本号：优先环境变量，其次项目里的 APP_VERSION（纯展示用，读不到就 unknown）
+VERSION=${APP_VERSION:-}
+if [ -z "$VERSION" ] && command -v python3 >/dev/null 2>&1; then
+    VERSION=$(cd -- "$REPO_ROOT" && python3 -c 'from core.constants import APP_VERSION; print(APP_VERSION)' 2>/dev/null || true)
+fi
+VERSION=${VERSION:-unknown}
+
+ARCH=${ARCH:-$(uname -m)}
+
+# 256x256 图标：由 packaging/gen_icon.py 生成（需要 PyQt6，已在 requirements.txt）
+ICON_PNG="$REPO_ROOT/build/icons/MediaConverter-256.png"
+if [ ! -f "$ICON_PNG" ]; then
+    if command -v python3 >/dev/null 2>&1; then
+        echo "[*] 未找到图标，尝试生成: build/icons/MediaConverter-256.png"
+        (cd -- "$REPO_ROOT" && python3 packaging/gen_icon.py --no-icns) || true
+    fi
+fi
+if [ ! -f "$ICON_PNG" ]; then
+    echo "[!] 缺少 256x256 图标: $ICON_PNG" >&2
+    echo "[!] 请先运行: python packaging/gen_icon.py" >&2
+    exit 1
+fi
+
+# appimagetool 定位
+APPIMAGETOOL=${APPIMAGETOOL:-}
+if [ -z "$APPIMAGETOOL" ]; then
+    APPIMAGETOOL=$(command -v appimagetool || true)
+fi
+if [ -z "$APPIMAGETOOL" ] || [ ! -x "$APPIMAGETOOL" ]; then
+    echo "[!] 未找到 appimagetool" >&2
+    echo "    下载地址: https://github.com/AppImage/appimagetool/releases" >&2
+    echo "    下载后 chmod +x，并用 APPIMAGETOOL=/path/to/appimagetool 重新运行。" >&2
+    exit 1
+fi
+
+WORK_DIR=$(mktemp -d "$OUT_DIR/.appimage-build.XXXXXX")
+cleanup() {
+    rm -rf "$WORK_DIR"
+}
+trap cleanup EXIT
+
+APPDIR="$WORK_DIR/AppDir"
+mkdir -p "$APPDIR/usr/bin" \
+         "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
+         "$APPDIR/usr/share/applications"
+
+echo "[*] 构造 AppDir: $APPDIR"
+# onedir 的全部内容平铺进 usr/bin（_internal/ 等按原结构保留）
+cp -a "$APP_DIR/." "$APPDIR/usr/bin/"
+
+# .desktop：以仓库模板为基准，把 Exec 换成真实可执行名
+DESKTOP_SRC="$SCRIPT_DIR/mediaconverter.desktop"
+DESKTOP_DST="$APPDIR/usr/share/applications/mediaconverter.desktop"
+sed -e "s|^Exec=.*|Exec=$APP_EXEC_NAME|" "$DESKTOP_SRC" > "$DESKTOP_DST"
+cp -f "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/mediaconverter.png"
+cp -f "$ICON_PNG" "$APPDIR/mediaconverter.png"
+# AppDir 根目录也放一份 .desktop，供 appimagetool 做桌面集成
+cp -f "$DESKTOP_DST" "$APPDIR/mediaconverter.desktop"
+
+# AppRun 软链到可执行文件（AppImage spec 要求 AppRun 在 AppDir 根）
+ln -sfn "usr/bin/$APP_EXEC_NAME" "$APPDIR/AppRun"
+
+OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.AppImage"
+OUT_PATH="$OUT_DIR/$OUT_NAME"
+
+echo "[*] 运行 appimagetool（ARCH=$ARCH）"
+ARCH="$ARCH" "$APPIMAGETOOL" \
+    ${APPIMAGETOOL_EXTRACT:+--appimage-extract-and-run} \
+    "$APPDIR" "$OUT_PATH"
+
+if [ ! -f "$OUT_PATH" ]; then
+    echo "[!] appimagetool 未生成 $OUT_PATH" >&2
+    exit 1
+fi
+
+chmod +x "$OUT_PATH"
+echo "[+] 已生成: $OUT_PATH"

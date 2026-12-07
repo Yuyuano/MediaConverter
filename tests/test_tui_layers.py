@@ -142,6 +142,48 @@ class TestTuiLayering(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('ok', result.stdout)
 
+    # ---------------- 跨平台硬约束 ----------------
+
+    def test_no_hardcoded_windows_exe_names(self):
+        """TUI 文案不得硬编码 ffmpeg.exe（统一走 platform_compat.FFMPEG_EXE）"""
+        for path in TUI_MODULES + [ENTRY]:
+            self.assertNotIn(
+                'ffmpeg.exe', _source(path),
+                f'{path.name} 硬编码了 ffmpeg.exe，请用 platform_compat.FFMPEG_EXE',
+            )
+
+    def test_i18n_uses_platform_language_helper(self):
+        """系统语言探测走 core.platform_compat.user_language（三平台统一）"""
+        source = _source(TUI_DIR / 'i18n.py')
+        self.assertIn('platform_compat', source)
+        self.assertIn('user_language', source)
+
+    def test_i18n_ctypes_is_local_import(self):
+        """i18n 不在模块顶层 import ctypes（冻结时不把 windll 当依赖）"""
+        tree = ast.parse(_source(TUI_DIR / 'i18n.py'))
+        top_level_imports = set()
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                top_level_imports.update(
+                    alias.name.split('.')[0] for alias in node.names)
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top_level_imports.add(node.module.split('.')[0])
+        self.assertNotIn('ctypes', top_level_imports)
+
+    def test_app_uses_platform_compat(self):
+        """app.py 的平台差异统一走 platform_compat（并做命令回显转义）"""
+        source = _source(TUI_DIR / 'app.py')
+        self.assertIn('platform_compat', source)
+        self.assertIn('shell_join', source)
+        self.assertIn('FFMPEG_EXE', source)
+
+    def test_entry_prepare_stdio_is_platform_neutral(self):
+        """入口 stdio 处理不再有 win32 提前返回（三平台都要 UTF-8 兜底）"""
+        source = _source(ENTRY)
+        self.assertNotIn("sys.platform != 'win32'", source)
+        self.assertIn("errors='replace'", source)
+        self.assertIn("encoding='utf-8'", source)
+
 
 class TestI18nPairs(unittest.TestCase):
     """文案必须 t('中文', 'English') 成对"""

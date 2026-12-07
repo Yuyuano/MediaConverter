@@ -1,7 +1,11 @@
-"""winget 安装 FFmpeg 的后台线程
+"""FFmpeg 自动安装的后台线程
 
 GUI 与 TUI 共用 ``core.ffmpeg_setup`` 的探测/安装逻辑；这里只把安装过程中的
 输出转发成 Qt 信号，避免阻塞界面。
+
+平台差异：应用内自动安装目前仅 Windows（winget）可用；Linux / macOS 由
+``MainWindow._maybe_prompt_install_ffmpeg()`` 给出包管理器安装命令，不会启动
+本线程。
 """
 
 import logging
@@ -14,11 +18,11 @@ logger = logging.getLogger('MediaConverter')
 
 
 class InstallFFmpegWorker(QThread):
-    """通过 winget 安装 FFmpeg，并把输出实时送到界面
+    """通过包管理器自动安装 FFmpeg，并把输出实时送到界面
 
     Signals:
-        log(str): winget 输出的日志行
-        done(bool): 安装是否成功（True 表示 winget 返回码为 0）
+        log(str): 安装器输出的日志行
+        done(bool): 安装是否成功（True 表示安装命令返回码为 0）
     """
 
     log = pyqtSignal(str)

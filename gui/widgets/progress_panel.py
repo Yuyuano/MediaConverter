@@ -63,7 +63,7 @@ class ProgressPanel(QWidget):
 
         self.btn_log = QPushButton("日志")
         self.btn_log.setObjectName("ghostBtn")
-        self.btn_log.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_log, D.H_BUTTON)
         self.btn_log.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_log.setToolTip("展开 / 折叠转换日志")
         self.btn_log.clicked.connect(lambda: self.set_log_visible(not self._log_visible))
@@ -72,7 +72,7 @@ class ProgressPanel(QWidget):
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setObjectName("dangerBtn")
         self.btn_cancel.setEnabled(False)
-        self.btn_cancel.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_cancel, D.H_BUTTON)
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self.cancel_requested.emit)
         row.addWidget(self.btn_cancel)

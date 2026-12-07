@@ -16,9 +16,21 @@ from unittest.mock import MagicMock, patch
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
+from core import platform_compat as pc  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 from tui import i18n, worker  # noqa: E402
 from tui.i18n import reset_language, set_language  # noqa: E402
+
+
+def _posix(macos: bool = False):
+    """模拟非 Windows 平台（同时关闭自动更新能力，与 core 的平台降级一致）"""
+    return patch.multiple(
+        pc,
+        IS_WINDOWS=False,
+        IS_MACOS=macos,
+        IS_LINUX=not macos,
+        AUTO_UPDATE_SUPPORTED=False,
+    )
 
 
 def _converter() -> MagicMock:
@@ -437,7 +449,8 @@ class TestFfmpegSetupWrappers(unittest.TestCase):
         converter.gpu_type = None
         converter.gpu_name = ''
         converter.init.return_value = True
-        with patch('core.ffmpeg_setup.install_ffmpeg_via_winget', return_value=True), \
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch('core.ffmpeg_setup.install_ffmpeg_via_winget', return_value=True), \
                 patch('tui.worker.detect_ffmpeg_info', return_value={'source': 'system'}):
             result = worker.install_ffmpeg(converter, worker.Events())
         self.assertTrue(result['installed'])
@@ -449,11 +462,225 @@ class TestFfmpegSetupWrappers(unittest.TestCase):
         converter.ffmpeg_path = None
         logs = []
         events = worker.Events(log=lambda level, msg: logs.append((level, msg)))
-        with patch('core.ffmpeg_setup.install_ffmpeg_via_winget', return_value=False):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch('core.ffmpeg_setup.install_ffmpeg_via_winget', return_value=False):
             result = worker.install_ffmpeg(converter, events)
         self.assertFalse(result['installed'])
         self.assertFalse(result['ok'])
         self.assertTrue(any(level == 'error' for level, _ in logs))
+
+    # ---------------- 平台分支 ----------------
+
+    def test_auto_install_supported_only_on_windows(self):
+        """只有 Windows 提供应用内自动安装"""
+        with patch.object(pc, 'IS_WINDOWS', True):
+            self.assertTrue(worker.auto_install_supported())
+        with _posix():
+            self.assertFalse(worker.auto_install_supported())
+
+    def test_install_ffmpeg_refused_on_posix(self):
+        """非 Windows 不启动 winget：只给包管理器命令"""
+        converter = MagicMock()
+        converter.ffmpeg_path = None
+        logs = []
+        events = worker.Events(log=lambda level, msg: logs.append((level, msg)))
+        with _posix(), \
+                patch.object(pc, 'package_manager', return_value='brew'), \
+                patch('core.ffmpeg_setup.install_ffmpeg_via_winget') as winget:
+            result = worker.install_ffmpeg(converter, events)
+        self.assertFalse(winget.called, '非 Windows 平台不得调用 winget 安装')
+        self.assertFalse(result['installed'])
+        self.assertFalse(result['ok'])
+        text = '\n'.join(message for _, message in logs)
+        self.assertIn('brew install ffmpeg', text)
+        self.assertIn('FFMPEG_PATH', text)
+
+    def test_install_command_text_per_package_manager(self):
+        """安装命令随包管理器变化（brew / apt / dnf / pacman）"""
+        cases = {
+            'brew': 'brew install ffmpeg',
+            'apt': 'sudo apt-get install -y ffmpeg',
+            'dnf': 'sudo dnf install -y ffmpeg',
+            'pacman': 'sudo pacman -S --needed ffmpeg',
+        }
+        for manager, expected in cases.items():
+            with patch.object(pc, 'package_manager', return_value=manager):
+                self.assertEqual(worker.install_command_text(), expected, manager)
+
+    def test_install_command_text_empty_without_manager(self):
+        with patch.object(pc, 'package_manager', return_value=None):
+            self.assertEqual(worker.install_command_text(), '')
+
+    def test_manual_install_hint_posix_uses_package_command(self):
+        with _posix(), patch.object(pc, 'package_manager', return_value='apt'):
+            self.assertEqual(worker.manual_install_hint(),
+                             'sudo apt-get install -y ffmpeg')
+
+    def test_manual_install_hint_posix_falls_back_to_hint(self):
+        """没有包管理器时给出 FFMPEG_PATH / 包管理器说明"""
+        with _posix(), patch.object(pc, 'package_manager', return_value=None):
+            hint = worker.manual_install_hint()
+        self.assertIn('FFMPEG_PATH', hint)
+
+    def test_install_hint_text_follows_language(self):
+        """安装提示跟随 TUI 语言（MEDIACONVERTER_LANG 机制）"""
+        set_language('zh')
+        with _posix(), patch.object(pc, 'package_manager', return_value='dnf'):
+            self.assertIn('sudo dnf install -y ffmpeg', worker.install_hint_text())
+            self.assertIn('未找到 FFmpeg', worker.install_hint_text())
+        set_language('en')
+        with _posix(), patch.object(pc, 'package_manager', return_value='dnf'):
+            self.assertIn('Install it with', worker.install_hint_text())
+        set_language('zh')
+
+    def test_install_modal_command_windows_keeps_winget(self):
+        """Windows 询问窗仍展示 winget 命令（零回归）"""
+        with patch.object(pc, 'IS_WINDOWS', True):
+            self.assertIn('winget install', worker.install_modal_command())
+
+    def test_install_modal_command_posix_uses_brew(self):
+        with _posix(macos=True), patch.object(pc, 'package_manager', return_value='brew'):
+            self.assertEqual(worker.install_modal_command(), 'brew install ffmpeg')
+
+    def test_phase_label_install_platform(self):
+        """安装阶段文案按平台成对（Windows winget / 其它平台通用）"""
+        set_language('zh')
+        with patch.object(pc, 'IS_WINDOWS', True):
+            self.assertIn('winget', worker.phase_label('install'))
+        with _posix():
+            install_label = worker.phase_label('install')
+        self.assertNotIn('winget', install_label)
+        self.assertIn('FFmpeg', install_label)
+        set_language('en')
+        with patch.object(pc, 'IS_WINDOWS', True):
+            self.assertIn('winget', worker.phase_label('install'))
+        with _posix():
+            self.assertNotIn('winget', worker.phase_label('install'))
+        reset_language()
+
+
+
+class TestGpuCopyPlatform(unittest.TestCase):
+    """GPU 文案对 macOS / Linux 新硬件与未知原因的容忍度"""
+
+    def setUp(self):
+        os.environ.pop(i18n.LANGUAGE_ENV, None)
+        set_language('zh')
+
+    def tearDown(self):
+        os.environ.pop(i18n.LANGUAGE_ENV, None)
+        reset_language()
+
+    def test_apple_silicon_status(self):
+        """Apple M2（VideoToolbox）不会抛异常，型号进文案，建议为系统升级"""
+        status = {
+            'usable': False, 'hardware_type': 'apple', 'hardware_name': 'Apple M2',
+            'encoder': 'h264_videotoolbox',
+            'reason': 'verify_failed', 'driver_version': '', 'required_version': '',
+        }
+        zh, en = worker.gpu_status_message(status)
+        self.assertIn('Apple M2', zh)
+        self.assertIn('Apple M2', en)
+        advice = worker.gpu_advice_pairs(status)
+        self.assertTrue(1 <= len(advice) <= 3)
+        self.assertIn('macOS', ' '.join(zh_text for zh_text, _ in advice))
+
+    def test_vaapi_status(self):
+        """Linux VAAPI 硬件名可用，建议指向 VAAPI 驱动栈"""
+        status = {
+            'usable': False, 'hardware_type': 'vaapi', 'hardware_name': 'VAAPI',
+            'reason': 'runtime_missing',
+        }
+        zh, en = worker.gpu_status_message(status)
+        self.assertIn('VAAPI', zh)
+        self.assertIn('VAAPI', en)
+        advice_zh = '\n'.join(text for text, _ in worker.gpu_advice_pairs(status))
+        self.assertIn('VAAPI', advice_zh)
+
+    def test_new_platform_vendor_labels_are_paired(self):
+        """apple / vaapi 没有具体型号时给出中英成对厂商标签"""
+        apple = {'usable': True, 'hardware_type': 'apple', 'encoder': 'h264_videotoolbox'}
+        zh, en = worker.gpu_status_message(apple)
+        self.assertIn('Apple (VideoToolbox)', zh)
+        self.assertIn('Apple (VideoToolbox)', en)
+        self.assertIn('GPU 加速', zh)
+        self.assertIn('GPU acceleration', en)
+
+        vaapi = {'usable': True, 'hardware_type': 'vaapi', 'encoder': 'h264_vaapi'}
+        zh, en = worker.gpu_status_message(vaapi)
+        self.assertIn('VAAPI 硬件编码', zh)
+        self.assertIn('VAAPI hardware encoding', en)
+
+    def test_encoder_priority_for_unknown_vendor(self):
+        """硬件类型未知时按 encoder 给标签（encoder 优先）"""
+        zh, en = worker.gpu_status_message({
+            'usable': True, 'hardware_type': '', 'encoder': 'hevc_videotoolbox',
+        })
+        self.assertIn('Apple (VideoToolbox)', zh)
+        self.assertIn('Apple (VideoToolbox)', en)
+        self.assertEqual(worker.gpu_display_label({'encoder': 'hevc_vaapi'}),
+                         'VAAPI 硬件编码')
+
+    def test_windows_vendor_labels_unchanged(self):
+        """Windows 三种厂商的展示名与旧版逐字一致（不受 encoder 影响）"""
+        for hardware_type, expected in (
+                ('nvidia', 'NVIDIA'), ('amd', 'AMD'), ('intel', 'Intel')):
+            status = {
+                'usable': True, 'hardware_type': hardware_type,
+                'encoder': {'nvidia': 'h264_nvenc',
+                            'amd': 'h264_amf', 'intel': 'h264_qsv'}[hardware_type],
+            }
+            zh, en = worker.gpu_status_message(status)
+            self.assertEqual(zh, f'GPU 加速: {expected}')
+            self.assertEqual(en, f'GPU acceleration: {expected}')
+
+    def test_unknown_hardware_type_and_reason(self):
+        """未知硬件类型 / 原因码走兜底文案，不抛异常"""
+        status = {
+            'usable': False, 'hardware_type': 'future-gpu',
+            'hardware_name': 'Future GPU 9000', 'reason': 'future_reason',
+        }
+        self.assertEqual(worker.gpu_reason_pair('future_reason'),
+                         worker._GPU_UNKNOWN_REASON)
+        zh, en = worker.gpu_status_message(status)
+        self.assertIn('Future GPU 9000', zh)
+        self.assertIn('原因未知', zh)
+        self.assertIn('unknown reason', en)
+        self.assertTrue(worker.gpu_advice_pairs(status))
+
+    def test_unknown_vendor_without_encoder_falls_back_to_gpu(self):
+        """未知厂商 / 未知 encoder 时展示名兜底为 GPU"""
+        zh, en = worker.gpu_status_message({'usable': True, 'hardware_type': 'mystery'})
+        self.assertIn('GPU', zh)
+        self.assertIn('GPU', en)
+        advice_zh = '\n'.join(text for text, _ in worker.gpu_advice_pairs(
+            {'usable': False, 'hardware_type': 'mystery', 'reason': 'verify_failed'}))
+        self.assertTrue(advice_zh)
+
+    def test_known_hardware_without_name_uses_vendor_label(self):
+        """只给 hardware_type 时用厂商展示名兜底（Windows 文案不回退）"""
+        zh, _ = worker.gpu_status_message(
+            {'usable': True, 'hardware_type': 'nvidia'})
+        self.assertIn('NVIDIA', zh)
+        zh_apple, _ = worker.gpu_status_message(
+            {'usable': True, 'hardware_type': 'apple'})
+        self.assertIn('Apple (VideoToolbox)', zh_apple)
+
+    def test_reason_codes_unchanged(self):
+        """reason 字符串集合不变（与 core.ffmpeg.GPU_* 常量一致）"""
+        for reason in ('ok', 'no_hardware', 'encoder_missing', 'driver_too_old',
+                       'driver_missing', 'runtime_missing', 'verify_failed'):
+            self.assertNotEqual(worker.gpu_reason_pair(reason),
+                                worker._GPU_UNKNOWN_REASON, reason)
+        self.assertEqual(worker.gpu_reason_pair('future'),
+                         worker._GPU_UNKNOWN_REASON)
+
+    def test_none_and_garbage_inputs(self):
+        """None / 字符串 / 缺字段输入不会抛异常"""
+        for value in (None, '', 'boom', {}, {'reason': None}):
+            self.assertTrue(worker.gpu_status_message(value)[0])
+            self.assertIsInstance(worker.gpu_advice_pairs(value), list)
+        self.assertFalse(worker.gpu_advice_pairs(None))
 
 
 class TestBatchParsing(unittest.TestCase):

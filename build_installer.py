@@ -2,6 +2,11 @@
 # -*- coding: utf-8 -*-
 """用 Inno Setup 把四个便携版目录打成 Windows 安装包。
 
+**仅支持 Windows**：Inno Setup 与它产出的 ``*-setup.exe`` 都是 Windows 专有，
+在 Linux / macOS 上本脚本会打印一行提示并直接返回 0（不报错、不影响 CI），
+POSIX 的发布包请分别用 ``pack_release.py``（.tar.gz）、
+``packaging/linux/build_appimage.sh``（AppImage）、``packaging/macos/make_dmg.sh``（dmg）。
+
 前置条件：
 1. 已运行 ``build.py --ui both --variant both`` 生成四个产物目录；
 2. 已安装 Inno Setup 6/7（默认自动查找，或用 ``--iscc`` / ``ISCC_PATH`` 指定）。
@@ -28,6 +33,7 @@ from typing import Dict, List, Optional
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT))
 
+from core import platform_compat as pc  # noqa: E402
 from core.constants import APP_VERSION  # noqa: E402
 
 OUTPUT_DIR = ROOT / 'dist-release' / 'installer'
@@ -125,7 +131,7 @@ def compile_variant(iscc: str, variant: str) -> bool:
         str(ROOT / info['script']),
     ]
     print(f"\n[*] 编译 {variant}: {output_name(variant)}")
-    print('    ' + ' '.join(cmd))
+    print('    ' + pc.shell_join(cmd))
     result = subprocess.run(
         cmd,
         cwd=str(ROOT),
@@ -133,6 +139,8 @@ def compile_variant(iscc: str, variant: str) -> bool:
         text=True,
         encoding='utf-8',
         errors='replace',
+        # 抑制 ISCC 控制台窗口闪烁（Windows；POSIX 返回空字典）
+        **pc.no_window_kwargs(),
     )
     target = OUTPUT_DIR / output_name(variant)
     if result.returncode != 0 or not target.is_file():
@@ -162,6 +170,14 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
 
 def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
+
+    if not pc.is_windows():
+        # Inno Setup 只支持 Windows：非 Windows 上友好退出（返回 0，不算失败）
+        print(f'[*] Inno Setup 安装包仅在 Windows 上构建（当前平台: {pc.current_platform()}），已跳过。')
+        print('    Linux 发布包: python pack_release.py + bash packaging/linux/build_appimage.sh')
+        print('    macOS 发布包: python pack_release.py + bash packaging/macos/make_dmg.sh')
+        return 0
+
     iscc = find_iscc(args.iscc)
     variants = list(VARIANTS) if args.variant == 'all' else [args.variant]
 

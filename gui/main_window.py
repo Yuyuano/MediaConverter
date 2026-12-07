@@ -19,11 +19,13 @@ from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
 
 from core.converter import MediaConverter
-from core.constants import APP_VERSION, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
+from core.constants import APP_VERSION, APP_RELEASES_URL, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core import ffmpeg_setup
+from core import platform_compat as pc
 from core import updater
 from gui import anim
 from gui import design as D
+from gui.theme import find_app_icon
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
 from gui.pages.convert_page import ConvertPage
@@ -47,8 +49,14 @@ _GPU_REASON_SHORT = {
     'verify_failed': '实测失败',
 }
 
-# 识别不到具体型号时的厂商展示名
-_GPU_VENDOR_LABELS = {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}
+# 识别不到具体型号时的厂商展示名（macOS VideoToolbox / Linux VAAPI 也要认识）
+_GPU_VENDOR_LABELS = {
+    'nvidia': 'NVIDIA',
+    'amd': 'AMD',
+    'intel': 'Intel',
+    'apple': 'Apple (VideoToolbox)',
+    'vaapi': 'Intel/AMD (VAAPI)',
+}
 
 
 def _as_text(value) -> str:
@@ -75,8 +83,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(D.MIN_WIDTH, D.MIN_HEIGHT)
         self.resize(D.DEFAULT_WIDTH, D.DEFAULT_HEIGHT)
 
-        icon_path = Path(__file__).parent.parent / "ico" / "Miku.ico"
-        if icon_path.exists():
+        icon_path = find_app_icon(Path(__file__).parent.parent)
+        if icon_path is not None:
             self.setWindowIcon(QIcon(str(icon_path)))
 
         self._converters = {}
@@ -158,13 +166,16 @@ class MainWindow(QMainWindow):
         self.history_table.replay_requested.connect(self._on_replay)
 
     def _install_shortcuts(self):
+        def bind(sequence: str, slot):
+            # macOS 上 Ctrl 被 Qt 映射为 Command，额外注册 Meta 别名让物理 Control 也生效
+            for seq in D.shortcut_sequences(sequence):
+                sc = QShortcut(QKeySequence(seq), self)
+                sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
+                sc.activated.connect(slot)
+
         for i in range(4):
-            sc = QShortcut(QKeySequence(f"Ctrl+{i + 1}"), self)
-            sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
-            sc.activated.connect(lambda idx=i: self.sidebar.set_active(idx))
-        sc_about = QShortcut(QKeySequence("F1"), self)
-        sc_about.setContext(Qt.ShortcutContext.ApplicationShortcut)
-        sc_about.activated.connect(self._open_about)
+            bind(f"Ctrl+{i + 1}", lambda idx=i: self.sidebar.set_active(idx))
+        bind("F1", self._open_about)
 
     # ── 状态栏 ──
     def _set_status(self, msg: str):
@@ -289,7 +300,7 @@ class MainWindow(QMainWindow):
                             page.progress_panel.append_log('warning', text)
 
     def _maybe_prompt_install_ffmpeg(self):
-        """缺 FFmpeg 时询问一次是否用 winget 自动安装（本机优先，内置兜底）"""
+        """缺 FFmpeg 时提醒一次：Windows 可用 winget 自动安装，其它平台给安装命令"""
         if any(conv.ffmpeg_path for conv in self._converters.values()):
             return
         if not ffmpeg_setup.should_prompt_install():
@@ -297,11 +308,23 @@ class MainWindow(QMainWindow):
             return
         # 先落盘「已询问」，保证只提醒一次（即使用户直接关窗）
         ffmpeg_setup.mark_prompted('asked')
+        if not pc.IS_WINDOWS:
+            # macOS / Linux：应用内不代跑需要 sudo 交互的包管理器，给出可复制命令
+            hint = ffmpeg_setup.install_hint('zh')
+            QMessageBox.information(
+                self, "未检测到 FFmpeg",
+                "本机与程序内置都没有找到 FFmpeg。\n\n"
+                f"{hint}\n\n"
+                f"也可以把 {pc.FFMPEG_EXE} 放到程序目录（或 ffmpeg/ 子目录）。",
+            )
+            ffmpeg_setup.mark_prompted('skipped')
+            self._set_status("未找到 FFmpeg，请按提示安装")
+            return
         answer = QMessageBox.question(
             self, "未检测到 FFmpeg",
             "本机与程序内置都没有找到 FFmpeg。\n\n"
             "是否使用 winget 自动安装？（只询问一次）\n"
-            "也可以手动安装，或把 ffmpeg.exe 放到程序目录。",
+            f"也可以手动安装，或把 {pc.FFMPEG_EXE} 放到程序目录。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -313,10 +336,10 @@ class MainWindow(QMainWindow):
         self._start_install_ffmpeg()
 
     def _start_install_ffmpeg(self):
-        """启动 winget 安装线程"""
+        """启动 winget 安装线程（仅 Windows 自动安装路径会走到这里）"""
         if self._install_worker is not None and self._install_worker.isRunning():
             return
-        self._set_status("正在通过 winget 安装 FFmpeg…")
+        self._set_status("正在自动安装 FFmpeg…")
         worker = InstallFFmpegWorker()
         worker.log.connect(self._on_install_log)
         worker.done.connect(self._on_install_done)
@@ -325,12 +348,12 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_install_log(self, line: str):
-        """winget 输出 → 状态栏 + 当前页面日志面板"""
-        self._set_status(f"winget: {line[:60]}")
+        """安装器输出 → 状态栏 + 当前页面日志面板（不写死包管理器名）"""
+        self._set_status(f"安装 FFmpeg: {line[:60]}")
         index = self.stack.currentIndex()
         if 0 <= index < len(_PAGE_ORDER):
             page = self.pages[_PAGE_ORDER[index]]
-            page.progress_panel.append_log('info', f'[winget] {line}')
+            page.progress_panel.append_log('info', f'[FFmpeg 安装] {line}')
 
     def _on_install_done(self, success: bool):
         """安装结束：成功则重新初始化所有转换器"""
@@ -339,7 +362,7 @@ class MainWindow(QMainWindow):
             self._set_status("FFmpeg 安装失败")
             QMessageBox.warning(
                 self, "安装失败",
-                "自动安装 FFmpeg 失败，请手动安装或把 ffmpeg.exe 放到程序目录。",
+                f"自动安装 FFmpeg 失败，请手动安装或把 {pc.FFMPEG_EXE} 放到程序目录。",
             )
             return
         initialized = False
@@ -464,6 +487,16 @@ class MainWindow(QMainWindow):
 
     def _apply_update(self, package_path: str):
         """启动更新器；安装版静默安装，便携版解压覆盖后重启。"""
+        if not pc.auto_update_supported():
+            # 更新脚本依赖 PowerShell，只有 Windows 支持应用内自动更新；
+            # Linux / macOS 引导用户去 Release 页手动下载。
+            QMessageBox.information(
+                self, "请手动更新",
+                "当前平台请从 Release 页手动更新：\n"
+                f"{APP_RELEASES_URL}",
+            )
+            self._set_status("当前平台需手动更新，请从 Release 页下载")
+            return
         try:
             updater.apply_update(package_path, self._build_info, os.getpid())
         except updater.UpdateError as exc:

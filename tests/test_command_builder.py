@@ -1,6 +1,7 @@
 import unittest
 from unittest.mock import MagicMock
 from core.command_builder import CommandBuilder
+from core.ffmpeg import GPUStatus, GPU_OK
 from core.options import ConvertOptions
 
 
@@ -172,6 +173,133 @@ class TestCommandBuilder(unittest.TestCase):
         self.assertIn('input.jpg', result)
         self.assertIn('-t', result)
         self.assertIn('10', result)
+
+
+class TestCommandBuilderPlatformGpu(unittest.TestCase):
+    """macOS / Linux 硬件编码：用检测到的实际编码器，且不给 -preset"""
+
+    def setUp(self):
+        self.mgr = MagicMock()
+        self.builder = CommandBuilder(self.mgr)
+
+    def _use(self, hardware_type, encoder, hwaccel):
+        """模拟 core.ffmpeg 检测成功的（真实 GPUStatus）状态"""
+        self.mgr.gpu_type = hardware_type
+        self.mgr.gpu_status = GPUStatus(
+            hardware_type=hardware_type,
+            hardware_name='Test GPU',
+            encoder=encoder,
+            hwaccel=hwaccel,
+            usable=True,
+            reason=GPU_OK,
+        )
+
+    def test_detected_encoder_wins_over_vendor_h264_map(self):
+        """实际检测到的可能是 hevc_nvenc，不能永远返回 h264_nvenc"""
+        self.mgr.gpu_type = 'nvidia'
+        self.mgr.gpu_status = GPUStatus(
+            hardware_type='nvidia', encoder='hevc_nvenc', hwaccel='cuda',
+            usable=True, reason=GPU_OK)
+        self.assertEqual(self.builder.get_gpu_encoder('.mp4'), 'hevc_nvenc')
+
+    def test_macos_videotoolbox_encoder(self):
+        self._use('apple', 'h264_videotoolbox', 'videotoolbox')
+        self.assertEqual(self.builder.get_gpu_encoder('.mp4'), 'h264_videotoolbox')
+        self.assertEqual(self.builder.get_gpu_encoder('.mov'), 'h264_videotoolbox')
+        self.assertIsNone(self.builder.get_gpu_encoder('.webm'))
+        self.assertEqual(self.builder.get_gpu_quality_args(20), ['-q:v', '61'])
+
+    def test_linux_vaapi_encoder(self):
+        self._use('vaapi', 'h264_vaapi', 'vaapi')
+        self.assertEqual(self.builder.get_gpu_encoder('.mkv'), 'h264_vaapi')
+        self.assertEqual(self.builder.get_gpu_quality_args(23), ['-qp', '23'])
+
+    def test_videotoolbox_and_vaapi_have_no_preset(self):
+        for hardware_type, encoder, hwaccel in (
+                ('apple', 'h264_videotoolbox', 'videotoolbox'),
+                ('vaapi', 'h264_vaapi', 'vaapi')):
+            with self.subTest(hardware_type=hardware_type):
+                self._use(hardware_type, encoder, hwaccel)
+                self.assertIsNone(self.builder.map_gpu_preset('medium'))
+                opts = ConvertOptions(quality=20, preset='medium', use_gpu=True)
+                args = self.builder.build_video_opts('.mp4', opts)
+                self.assertIn(encoder, args)
+                self.assertNotIn('-preset', args)
+
+    def test_videotoolbox_img_to_video_has_no_preset(self):
+        self._use('apple', 'h264_videotoolbox', 'videotoolbox')
+        opts = ConvertOptions(quality=20, preset='medium', use_gpu=True,
+                              trim_duration='5')
+        cmd = self.builder.build_img_to_video_cmd('in.jpg', opts, ['/fake/ffmpeg', '-y'])
+        self.assertIn('h264_videotoolbox', cmd)
+        self.assertNotIn('-preset', cmd)
+        self.assertIn('-q:v', cmd)
+
+    def test_windows_nvenc_preset_unchanged(self):
+        self._use('nvidia', 'h264_nvenc', 'cuda')
+        self.assertEqual(self.builder.map_gpu_preset('medium'), 'p5')
+        opts = ConvertOptions(quality=20, preset='medium', use_gpu=True)
+        args = self.builder.build_video_opts('.mp4', opts)
+        self.assertEqual(args[args.index('-preset') + 1], 'p5')
+        self.assertIn('-cq', args)
+
+    def test_windows_amd_intel_preset_unchanged(self):
+        self._use('amd', 'h264_amf', 'd3d11va')
+        self.assertEqual(self.builder.map_gpu_preset('medium'), 'balanced')
+        self._use('intel', 'h264_qsv', 'qsv')
+        self.assertEqual(self.builder.map_gpu_preset('medium'), 'medium')
+
+    def test_unusable_status_falls_back_to_vendor_map(self):
+        """检测结论不可用时不能凭空返回编码器"""
+        self.mgr.gpu_type = None
+        self.mgr.gpu_status = GPUStatus(reason='no_hardware')
+        self.assertIsNone(self.builder.get_gpu_encoder('.mp4'))
+        self.assertEqual(self.builder.get_gpu_quality_args(20), ['-crf', '20'])
+
+    def test_legacy_gpu_type_only_still_works(self):
+        """只设了 gpu_type 的旧调用方（MagicMock）继续走厂商映射"""
+        self.mgr.gpu_type = 'nvidia'
+        self.assertEqual(self.builder.get_gpu_encoder('.mp4'), 'h264_nvenc')
+        self.assertIsNone(self.builder.get_gpu_encoder('.webm'))
+
+    def test_vaapi_appends_hwupload_filter(self):
+        """VAAPI 编码器只吃显存帧，滤镜链末尾必须 format=nv12,hwupload"""
+        self._use('vaapi', 'h264_vaapi', 'vaapi')
+        opts = ConvertOptions(quality=23, use_gpu=True, width=1280, height=720)
+        args = self.builder.build_video_opts('.mp4', opts)
+        vf = args[args.index('-vf') + 1]
+        self.assertIn('scale=1280:720', vf)
+        self.assertTrue(vf.endswith('format=nv12,hwupload'))
+
+    def test_vaapi_uploads_even_without_other_filters(self):
+        self._use('vaapi', 'h264_vaapi', 'vaapi')
+        args = self.builder.build_video_opts('.mp4', ConvertOptions(quality=23, use_gpu=True))
+        self.assertEqual(args[args.index('-vf') + 1], 'format=nv12,hwupload')
+
+    def test_nvenc_and_videotoolbox_have_no_upload_filter(self):
+        for hardware_type, encoder, hwaccel in (
+                ('nvidia', 'h264_nvenc', 'cuda'),
+                ('apple', 'h264_videotoolbox', 'videotoolbox')):
+            with self.subTest(hardware_type=hardware_type):
+                self._use(hardware_type, encoder, hwaccel)
+                args = self.builder.build_video_opts(
+                    '.mp4', ConvertOptions(quality=20, use_gpu=True, width=640))
+                self.assertNotIn('hwupload', ' '.join(args))
+
+    def test_vaapi_img_to_video_drops_pix_fmt(self):
+        """VAAPI 图片转视频不能固定 -pix_fmt yuv420p（要上传显存）"""
+        self._use('vaapi', 'h264_vaapi', 'vaapi')
+        opts = ConvertOptions(quality=23, use_gpu=True, trim_duration='5')
+        cmd = self.builder.build_img_to_video_cmd('in.png', opts, ['/fake/ffmpeg', '-y'])
+        self.assertNotIn('-pix_fmt', cmd)
+        self.assertIn('format=nv12,hwupload', ' '.join(cmd))
+
+    def test_img_to_video_windows_keeps_pix_fmt(self):
+        """Windows NVENC 图片转视频参数保持原样（含 -pix_fmt yuv420p）"""
+        self._use('nvidia', 'h264_nvenc', 'cuda')
+        opts = ConvertOptions(quality=20, use_gpu=True, trim_duration='5')
+        cmd = self.builder.build_img_to_video_cmd('in.png', opts, ['/fake/ffmpeg', '-y'])
+        self.assertEqual(cmd[cmd.index('-pix_fmt') + 1], 'yuv420p')
 
 
 if __name__ == '__main__':

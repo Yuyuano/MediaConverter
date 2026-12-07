@@ -101,7 +101,7 @@ class FileDropWidget(QWidget):
 
         self.btn_info = QPushButton("媒体信息")
         self.btn_info.setObjectName("ghostBtn")
-        self.btn_info.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_info, D.H_BUTTON)
         self.btn_info.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_info.setToolTip("查看完整媒体信息 / 导出")
         self.btn_info.clicked.connect(self._request_info)
@@ -109,7 +109,7 @@ class FileDropWidget(QWidget):
 
         self.btn_clear = QPushButton("清除")
         self.btn_clear.setObjectName("ghostBtn")
-        self.btn_clear.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_clear, D.H_BUTTON)
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.setToolTip("移除当前文件")
         self.btn_clear.clicked.connect(self.clear)
@@ -190,11 +190,13 @@ class FileDropWidget(QWidget):
         self._select_file()
 
     def _select_file(self):
+        # 过滤串用「所有文件 (*)」：GTK / macOS 原生对话框里星号点星号会看不到
+        # 没有扩展名的文件。
         path, _ = QFileDialog.getOpenFileName(
             self, "选择媒体文件",
             filter="媒体文件 (*.mp4 *.avi *.mkv *.mov *.webm *.wmv *.flv *.m4v "
                    "*.jpg *.jpeg *.png *.bmp *.webp *.gif *.tiff "
-                   "*.mp3 *.wav *.aac *.flac *.ogg *.m4a *.wma);;所有文件 (*.*)"
+                   "*.mp3 *.wav *.aac *.flac *.ogg *.m4a *.wma);;所有文件 (*)"
         )
         if path:
             self.set_file(path)

@@ -1,0 +1,85 @@
+#!/usr/bin/env bash
+# 把 build.py 的 macOS .app 产物打包成 dmg 磁盘映像。
+#
+# 用法:
+#   bash packaging/macos/make_dmg.sh <MediaConverter.app 路径> <输出目录>
+#   bash packaging/macos/make_dmg.sh MediaConverter.app dist-release
+#
+# 示例（完整链路）:
+#   python build.py --ui gui --variant slim     # macOS 上 GUI 会产出 .app
+#   bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release
+#
+# 仅支持 macOS：hdiutil 是 macOS 系统命令。其它平台会打印提示并以非 0 退出。
+set -euo pipefail
+
+usage() {
+    cat <<'EOF'
+用法: make_dmg.sh <MediaConverter.app 路径> <输出目录>
+
+  <MediaConverter.app 路径>  build.py 生成的 .app 包
+  <输出目录>                 dmg 输出目录（如 dist-release/）
+
+环境变量:
+  APP_VERSION  包名里的版本号（默认从 .app/Contents/Info.plist 读取，读不到用 unknown）
+  VOL_NAME     挂载卷名（默认取 .app 去掉 .app 后缀的名字）
+EOF
+}
+
+if [ "$(uname -s)" != "Darwin" ]; then
+    echo "[!] make_dmg.sh 仅支持 macOS（hdiutil 是系统命令），当前系统: $(uname -s)" >&2
+    echo "[!] Windows 请用 python pack_release.py / python build_installer.py；Linux 请用 packaging/linux/build_appimage.sh" >&2
+    exit 1
+fi
+
+if [ "$#" -ne 2 ]; then
+    usage >&2
+    exit 2
+fi
+
+APP_PATH=$1
+OUT_DIR=$2
+
+if [ ! -d "$APP_PATH" ]; then
+    echo "[!] .app 包不存在: $APP_PATH" >&2
+    echo "[!] 请先运行: python build.py --ui gui --variant slim" >&2
+    exit 1
+fi
+if ! command -v hdiutil >/dev/null 2>&1; then
+    echo "[!] 未找到 hdiutil（应在 macOS 系统自带）" >&2
+    exit 1
+fi
+
+mkdir -p "$OUT_DIR"
+OUT_DIR=$(cd -- "$OUT_DIR" && pwd)
+
+APP_NAME=$(basename -- "$APP_PATH")
+PRODUCT=${APP_NAME%.app}
+VOL_NAME=${VOL_NAME:-$PRODUCT}
+
+VERSION=${APP_VERSION:-}
+if [ -z "$VERSION" ] && [ -f "$APP_PATH/Contents/Info.plist" ] \
+        && command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
+    VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
+        "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)
+fi
+VERSION=${VERSION:-unknown}
+
+ARCH=$(uname -m)
+OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.dmg"
+OUT_PATH="$OUT_DIR/$OUT_NAME"
+
+echo "[*] 生成 dmg: $OUT_NAME（卷名 $VOL_NAME）"
+# -ov 覆盖同名输出；UDZO = zlib 压缩的只读 dmg（发布常用格式）
+hdiutil create \
+    -volname "$VOL_NAME" \
+    -srcfolder "$APP_PATH" \
+    -ov \
+    -format UDZO \
+    "$OUT_PATH"
+
+if [ ! -f "$OUT_PATH" ]; then
+    echo "[!] hdiutil 未生成 $OUT_PATH" >&2
+    exit 1
+fi
+
+echo "[+] 已生成: $OUT_PATH"

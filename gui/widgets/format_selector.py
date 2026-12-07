@@ -53,7 +53,7 @@ class FormatSelector(QWidget):
         for fmt in formats:
             btn = QPushButton(fmt)
             btn.setCheckable(True)
-            btn.setFixedHeight(D.H_CHIP)
+            D.apply_control_height(btn, D.H_CHIP)
             btn.setMinimumWidth(56)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             btn.setObjectName("formatChip")

@@ -4,7 +4,9 @@ name: CI
 #   - 推送到 main
 #   - 任意 Pull Request
 #   - 手动运行（Actions 页面 "Run workflow"）
-# 本项目仅支持 Windows（FFmpeg 子进程、winget、PyQt6 窗口），因此运行器固定为 windows-latest。
+# 运行器为三平台矩阵：windows-latest / ubuntu-latest / macos-latest。
+# （v5.7 起项目已跨平台：FFmpeg 子进程 / PyQt6 / Textual 均做了平台适配，
+#   不再固定 windows-latest；旧注释"项目仅支持 Windows"已过时。）
 on:
   push:
     branches: [main]
@@ -25,17 +27,27 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  # Windows runner 默认控制台编码是 cp1252，中文日志（含断言信息）会因编码报错
+  # Windows runner 默认控制台编码是 cp1252，中文日志（含断言信息）会因编码报错；
+  # Linux / macOS 统一设成 UTF-8，避免 LANG=C 时打印中文断言信息触发 UnicodeEncodeError。
   PYTHONUTF8: '1'
   PYTHONIOENCODING: 'utf-8'
-  # GUI 测试需要 QApplication，但 runner 上没有可用的窗口系统
+  # GUI 测试需要 QApplication，但 runner 上没有可用的窗口系统（三平台统一无头）
   QT_QPA_PLATFORM: 'offscreen'
   PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  # 测试期间禁止自动更新检查联网（只影响"自动检查"，手动检查不受影响）
+  MEDIACONVERTER_NO_UPDATE_CHECK: '1'
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 静态检查：ruff 只启用 E9/F63/F7/F82（语法错误 + 未定义名称），跨平台结果一致
+  # ---------------------------------------------------------------------------
   lint:
-    name: 静态检查 · ruff
-    runs-on: windows-latest
+    name: 静态检查 · ruff · ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
@@ -45,14 +57,25 @@ jobs:
           python-version: '3.12'
 
       - name: 安装 ruff
-        run: python -m pip install --upgrade pip ruff
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ruff
 
       - name: ruff check（语法错误 / 未定义名称）
         run: ruff check .
 
+  # ---------------------------------------------------------------------------
+  # 单元测试：三平台全量跑（fail-fast: false，任一平台挂都给出完整结果）
+  #   - 568 个 tests/ 用例 + 19 个 backup legacy CLI 用例
+  #   - build.py --dry-run 只打印 PyInstaller 参数，验证打包参数在各平台可生成
+  # ---------------------------------------------------------------------------
   test:
-    name: 单元测试 · Windows / Python 3.12
-    runs-on: windows-latest
+    name: 单元测试 · ${{ matrix.os }} / Python 3.12
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
@@ -62,6 +85,27 @@ jobs:
           python-version: '3.12'
           cache: pip
           cache-dependency-path: requirements.txt
+
+      - name: 安装 Linux 无头 GUI 依赖
+        # PyQt6 的 offscreen 平台插件仍依赖这几套系统库；缺 libGL/libEGL 时
+        # QApplication 直接 "could not load the Qt platform plugin xcb/offscreen"。
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 \
+            libegl1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libdbus-1-3 \
+            libfontconfig1
+          # glib 在 Ubuntu 24.04（noble）改名为 libglib2.0-0t64，22.04 仍是 libglib2.0-0：
+          # 两个名字都试一次，避免 runner 升级系统后报 "Unable to locate package"
+          sudo apt-get install -y --no-install-recommends libglib2.0-0 \
+            || sudo apt-get install -y --no-install-recommends libglib2.0-0t64
 
       - name: 安装依赖
         run: |
@@ -81,19 +125,36 @@ jobs:
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: ci-logs-py${{ github.run_id }}
+          name: ci-logs-${{ matrix.os }}-${{ github.run_id }}
           path: |
             history/*.log
             history/*.json
           if-no-files-found: ignore
           retention-days: 7
 
-  package-slim:
-    name: 打包自检 · Slim（GUI + TUI）
-    # 只在 main 的新提交上跑：验证 PyInstaller 打包链路仍然可用（Slim 不需要 FFmpeg）
+  # ---------------------------------------------------------------------------
+  # 打包自检（仅在 main push 上跑）：验证三平台 PyInstaller 链路仍然可用
+  #   - Windows：GUI + TUI 的 Slim 版（onedir 目录）
+  #   - Linux  ：GUI + TUI 的 Slim 版 + AppImage
+  #   - macOS  ：GUI 的 Slim 版（.app）+ dmg
+  # 任何一步失败都显式报错，不静默跳过（Slim 不需要 FFmpeg，链路本身可离线验证）
+  # ---------------------------------------------------------------------------
+  package:
+    name: 打包自检 · ${{ matrix.os }}
+    # 只在 main 的新提交上跑：验证 PyInstaller / AppImage / dmg 打包链路仍然可用
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     needs: test
-    runs-on: windows-latest
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: MediaConverter-slim-windows
+          - os: ubuntu-latest
+            artifact: MediaConverter-slim-linux
+          - os: macos-latest
+            artifact: MediaConverter-slim-macos
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v7
@@ -104,19 +165,132 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      - name: 安装 Linux 无头 GUI 依赖
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 \
+            libegl1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libdbus-1-3 \
+            libfontconfig1
+          # glib 在 Ubuntu 24.04（noble）改名为 libglib2.0-0t64，22.04 仍是 libglib2.0-0：
+          # 两个名字都试一次，避免 runner 升级系统后报 "Unable to locate package"
+          sudo apt-get install -y --no-install-recommends libglib2.0-0 \
+            || sudo apt-get install -y --no-install-recommends libglib2.0-0t64
+
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller
 
-      - name: 打包 GUI + TUI 的 Slim 版
+      # ---------------- Windows ----------------
+      - name: 打包 GUI + TUI 的 Slim 版（Windows）
+        if: runner.os == 'Windows'
         run: python build.py --ui both --variant slim
 
-      - name: 上传打包产物
+      - name: 上传打包产物（Windows）
+        if: runner.os == 'Windows'
         uses: actions/upload-artifact@v7
         with:
-          name: MediaConverter-slim-${{ github.sha }}
+          name: ${{ matrix.artifact }}-${{ github.sha }}
           path: |
             MediaConverter-slim/
             MediaConverterTUI-slim/
+          if-no-files-found: error
+          retention-days: 7
+
+      # ---------------- Linux ----------------
+      - name: 打包 GUI + TUI 的 Slim 版（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python build.py --ui both --variant slim
+
+      - name: 生成 256×256 PNG 图标（AppImage 用）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python packaging/gen_icon.py
+
+      - name: 下载 appimagetool（Linux）
+        # GitHub 托管 runner 默认没有 appimagetool：下载官方 continuous 版（含 x86_64 运行时），
+        # 交给 build_appimage.sh 的 APPIMAGETOOL / APPIMAGETOOL_EXTRACT 使用。
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/appimage-tools
+          urls=(
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
+          )
+          ok=0
+          for url in "${urls[@]}"; do
+            echo "下载 appimagetool: $url"
+            if curl -fL --retry 3 --retry-delay 2 -o tmp/appimage-tools/appimagetool.AppImage "$url"; then
+              ok=1
+              break
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::appimagetool 下载失败（两个官方源都不可用）"
+            exit 1
+          fi
+          chmod +x tmp/appimage-tools/appimagetool.AppImage
+
+      - name: 构建 AppImage（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          # build_appimage.sh：APPIMAGETOOL 指定工具本体，APPIMAGETOOL_EXTRACT=1 让
+          # 它加 --appimage-extract-and-run（runner 上没有 FUSE，无法直接执行 AppImage）
+          APPIMAGETOOL: ${{ github.workspace }}/tmp/appimage-tools/appimagetool.AppImage
+          APPIMAGETOOL_EXTRACT: '1'
+        run: bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
+
+      - name: 上传打包产物（Linux）
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}-${{ github.sha }}
+          path: dist-release/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+      # ---------------- macOS ----------------
+      - name: 生成 256×256 PNG 图标（macOS .app 用）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python packaging/gen_icon.py
+
+      - name: 打包 GUI 的 Slim 版（macOS，生成 .app）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python build.py --ui gui --variant slim
+
+      - name: 构建 DMG（macOS）
+        # build.py 在 macOS 上用 --windowed 产出 .app 包（MediaConverter-slim.app）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_path="MediaConverter-slim.app"
+          if [ ! -d "$app_path" ]; then
+            echo "::error::未找到 $app_path（build.py 未生成 macOS .app 包）"
+            ls -la
+            exit 1
+          fi
+          bash packaging/macos/make_dmg.sh "$app_path" dist-release
+
+      - name: 上传打包产物（macOS）
+        if: runner.os == 'macOS'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ matrix.artifact }}-${{ github.sha }}
+          path: dist-release/*.dmg
+          if-no-files-found: error
           retention-days: 7

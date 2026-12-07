@@ -1,0 +1,14 @@
+[Desktop Entry]
+Type=Application
+Name=MediaConverter
+Name[zh_CN]=MediaConverter 音视频转换
+GenericName=Media Converter
+GenericName[zh_CN]=音视频转换
+Comment=Convert video, audio and image files with FFmpeg
+Comment[zh_CN]=基于 FFmpeg 的音视频 / 图片转换工具
+Exec=MediaConverter
+Icon=mediaconverter
+Terminal=false
+Categories=AudioVideo;Audio;Video;
+Keywords=ffmpeg;convert;video;audio;image;
+StartupNotify=true

@@ -1,8 +1,12 @@
 name: Release
 
 # 触发条件：
-#   - 推送 v* 标签（例如 v5.5.1）→ 打包四种组合并创建 GitHub Release
+#   - 推送 v* 标签（例如 v5.7.0）→ 三平台打包并创建 GitHub Release
 #   - 手动运行 → 只打包并上传 Actions 产物；勾选 make_release 才会创建 Release
+# 产物按平台分 job 生成，最后由 release-assets job 合并后一次性提交给 gh：
+#   - Windows：4 个便携版 zip（GUI/TUI × Full/Slim）+ Inno Setup 安装包 setup.exe
+#   - Linux  ：Slim 便携版 tar.gz + AppImage
+#   - macOS  ：GUI Slim 的 .app（打进 tar.gz）+ dmg
 on:
   push:
     tags:
@@ -26,15 +30,117 @@ env:
   PYTHONUTF8: '1'
   PYTHONIOENCODING: 'utf-8'
   QT_QPA_PLATFORM: 'offscreen'
-  # build.py：本地 ffmpeg/ 缺失时自动下载（Full 版必需）；无交互确认
-  FFMPEG_AUTO_DOWNLOAD: 'true'
+  # build.py：无交互确认（各平台产物默认 Slim；Windows Full 版另在步骤里开自动下载）
   FFMPEG_SKIP_CONFIRM: 'true'
   PIP_DISABLE_PIP_VERSION_CHECK: '1'
+  MEDIACONVERTER_NO_UPDATE_CHECK: '1'
 
 jobs:
+  # ---------------------------------------------------------------------------
+  # 读取版本号：唯一来源 core/constants.py 的 APP_VERSION。
+  # 用 `python -c` 而不是 PowerShell，三平台写法一致（Windows 上也不需要 pwsh）。
+  # ---------------------------------------------------------------------------
+  version:
+    name: 读取版本号
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+
+      - name: 读取 APP_VERSION
+        id: ver
+        shell: bash
+        run: |
+          set -euo pipefail
+          v="$(python -c 'from core.constants import APP_VERSION; print(APP_VERSION)')"
+          if [ -z "$v" ]; then
+            echo "::error::无法从 core/constants.py 读取 APP_VERSION"
+            exit 1
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+          echo "APP_VERSION = $v"
+
+  # ---------------------------------------------------------------------------
+  # 测试闸门：任一平台测试不过就不发版（fail-fast: false 让三平台都跑完再看结果）
+  # ---------------------------------------------------------------------------
+  test:
+    name: 测试闸门 · ${{ matrix.os }}
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: requirements.txt
+
+      - name: 安装 Linux 无头 GUI 依赖
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 \
+            libegl1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libdbus-1-3 \
+            libfontconfig1
+          # glib 在 Ubuntu 24.04（noble）改名为 libglib2.0-0t64，22.04 仍是 libglib2.0-0：
+          # 两个名字都试一次，避免 runner 升级系统后报 "Unable to locate package"
+          sudo apt-get install -y --no-install-recommends libglib2.0-0 \
+            || sudo apt-get install -y --no-install-recommends libglib2.0-0t64
+
+      - name: 安装依赖
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: 单元测试（不过不打包）
+        run: python -m unittest discover tests
+
+      - name: legacy CLI 测试（不过不打包）
+        run: python -m unittest backup.test_converter
+
+      - name: 打包参数自检（dry-run，不实际打包）
+        run: python build.py --ui both --variant both --dry-run
+
+  # ---------------------------------------------------------------------------
+  # 分平台打包：每个平台只产自己那一套资产，全部 upload-artifact 给 release-assets
+  #   Windows：build.py --ui both --variant both → pack_release.py（4 个 zip）
+  #            → 编译 Inno Setup 安装包（找不到则告警跳过，不使流水线失败）
+  #   Linux  ：build.py --ui both --variant slim → AppImage → pack_release.py（tar.gz）
+  #   macOS  ：build.py --ui gui --variant slim（.app）→ dmg → pack_release.py（tar.gz）
+  # ---------------------------------------------------------------------------
   build:
-    name: 打包四件套（GUI / TUI × Full / Slim）
-    runs-on: windows-latest
+    name: 打包发布包 · ${{ matrix.os }}
+    needs: [version, test]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: release-windows
+          - os: ubuntu-latest
+            artifact: release-linux
+          - os: macos-latest
+            artifact: release-macos
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -45,36 +151,47 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
+      - name: 安装 Linux 无头 GUI 依赖
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgl1 \
+            libegl1 \
+            libxkbcommon0 \
+            libxkbcommon-x11-0 \
+            libxcb-cursor0 \
+            libdbus-1-3 \
+            libfontconfig1
+          # glib 在 Ubuntu 24.04（noble）改名为 libglib2.0-0t64，22.04 仍是 libglib2.0-0：
+          # 两个名字都试一次，避免 runner 升级系统后报 "Unable to locate package"
+          sudo apt-get install -y --no-install-recommends libglib2.0-0 \
+            || sudo apt-get install -y --no-install-recommends libglib2.0-0t64
+
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt pyinstaller
 
-      - name: 读取版本号
-        id: ver
-        shell: pwsh
-        run: |
-          $v = python -c "from core.constants import APP_VERSION; print(APP_VERSION)"
-          if (-not $v) { throw "无法从 core/constants.py 读取 APP_VERSION" }
-          "version=$v" >> $env:GITHUB_OUTPUT
-          Write-Host "APP_VERSION = $v"
-
-      - name: 测试闸门 · 单元测试（不过不打包）
-        run: python -m unittest discover tests
-
-      - name: 测试闸门 · legacy CLI（不过不打包）
-        run: python -m unittest backup.test_converter
-
-      - name: 打包（自动下载 FFmpeg 并内置到 Full 版）
+      # ---------------- Windows：4 个便携版 zip + 安装包 ----------------
+      - name: 打包四件套（Windows，Full 内置 FFmpeg）
+        if: runner.os == 'Windows'
+        env:
+          # Full 版需要内置 FFmpeg：本地 ffmpeg/ 缺失时由 build.py 自动下载
+          FFMPEG_AUTO_DOWNLOAD: 'true'
         run: python build.py --ui both --variant both
 
-      - name: 压缩为发布包
+      - name: 压缩为发布包（Windows，4 个 zip）
         # pack_release.py 与本地手工发版共用同一套命名 / 压缩逻辑（zip 内保留产物目录）
+        if: runner.os == 'Windows'
         run: python pack_release.py
 
       - name: 编译安装包（Inno Setup，未安装则跳过）
         # runner 上默认没有 Inno Setup：能找到 ISCC.exe 就编译 setup.exe，
         # 找不到只告警并跳过，便携版 zip 仍照常产出，不影响发版。
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $candidates = @(
@@ -99,67 +216,215 @@ jobs:
           python build_installer.py --iscc "$iscc"
           if ($LASTEXITCODE -ne 0) { throw "build_installer.py 执行失败（退出码 $LASTEXITCODE）" }
 
-      - name: 列出发布包
-        shell: pwsh
-        run: |
-          Get-ChildItem dist-release -Filter *.zip |
-            Select-Object Name, @{ n = '大小(MB)'; e = { [math]::Round($_.Length / 1MB, 1) } } |
-            Format-Table -AutoSize
-          $installers = @(Get-ChildItem dist-release\installer -Filter *.exe -ErrorAction SilentlyContinue)
-          if ($installers.Count -gt 0) {
-            $installers |
-              Select-Object Name, @{ n = '大小(MB)'; e = { [math]::Round($_.Length / 1MB, 1) } } |
-              Format-Table -AutoSize
-          } else {
-            Write-Host '未生成安装包（runner 上没有 Inno Setup）'
-          }
+      # ---------------- Linux：Slim 便携版 + AppImage ----------------
+      - name: 打包 GUI + TUI 的 Slim 版（Linux，不内置 FFmpeg）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python build.py --ui both --variant slim
 
-      - name: 上传 Actions 产物（保留 14 天）
+      - name: 生成 256×256 PNG 图标（AppImage 用）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python packaging/gen_icon.py
+
+      - name: 下载 appimagetool（Linux）
+        # GitHub 托管 runner 默认没有 appimagetool：下载官方 continuous 版，
+        # 交给 build_appimage.sh 的 APPIMAGETOOL / APPIMAGETOOL_EXTRACT 使用。
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p tmp/appimage-tools
+          urls=(
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
+            "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
+          )
+          ok=0
+          for url in "${urls[@]}"; do
+            echo "下载 appimagetool: $url"
+            if curl -fL --retry 3 --retry-delay 2 -o tmp/appimage-tools/appimagetool.AppImage "$url"; then
+              ok=1
+              break
+            fi
+          done
+          if [ "$ok" -ne 1 ]; then
+            echo "::error::appimagetool 下载失败（两个官方源都不可用）"
+            exit 1
+          fi
+          chmod +x tmp/appimage-tools/appimagetool.AppImage
+
+      - name: 构建 AppImage（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          # build_appimage.sh：APPIMAGETOOL 指定工具本体，APPIMAGETOOL_EXTRACT=1 让
+          # 它加 --appimage-extract-and-run（runner 上没有 FUSE，无法直接执行 AppImage）
+          APPIMAGETOOL: ${{ github.workspace }}/tmp/appimage-tools/appimagetool.AppImage
+          APPIMAGETOOL_EXTRACT: '1'
+        run: bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
+
+      - name: 压缩为发布包（Linux，tar.gz）
+        # 只存在 Slim 的两个产物目录；pack_release.py 按实际存在的目录打包
+        if: runner.os == 'Linux'
+        shell: bash
+        run: python pack_release.py
+
+      # ---------------- macOS：GUI Slim 的 .app + dmg ----------------
+      - name: 生成 256×256 PNG 图标（macOS .app 用）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python packaging/gen_icon.py
+
+      - name: 打包 GUI 的 Slim 版（macOS，生成 .app）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python build.py --ui gui --variant slim
+
+      - name: 构建 DMG（macOS）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app_path="MediaConverter-slim.app"
+          if [ ! -d "$app_path" ]; then
+            echo "::error::未找到 $app_path（build.py 未生成 macOS .app 包）"
+            ls -la
+            exit 1
+          fi
+          bash packaging/macos/make_dmg.sh "$app_path" dist-release
+
+      - name: 压缩为发布包（macOS，tar.gz）
+        # macOS 只有 GUI Slim 一个产物目录；pack_release.py 按实际存在的目录打包
+        if: runner.os == 'macOS'
+        shell: bash
+        run: python pack_release.py
+
+      # ---------------- 各平台统一上传 Actions 产物（保留 14 天） ----------------
+      - name: 上传平台产物（保留 14 天）
         uses: actions/upload-artifact@v7
         with:
-          name: MediaConverter-v${{ steps.ver.outputs.version }}
-          # 便携版 zip + 安装版 setup.exe（没有 Inno Setup 时 exe 不存在，忽略而不是失败）
-          path: |
-            dist-release/*.zip
-            dist-release/installer/*.exe
-          if-no-files-found: ignore
+          name: ${{ matrix.artifact }}
+          # Windows 含 4 个 zip + installer/*.exe；Linux 含 tar.gz + AppImage；macOS 含 tar.gz + dmg
+          path: dist-release/
+          if-no-files-found: error
           retention-days: 14
 
+  # ---------------------------------------------------------------------------
+  # 汇总并发布：下载三平台 artifact（各自解到 release-* 子目录），合并后
+  # 一次性交给 gh release。全程 bash，不依赖 PowerShell，因此可以在 ubuntu 上跑。
+  # ---------------------------------------------------------------------------
+  release-assets:
+    name: 汇总资产并创建 Release
+    needs: [version, build]
+    if: startsWith(github.ref, 'refs/tags/v') || inputs.make_release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: 下载全部平台的 Actions 产物
+        uses: actions/download-artifact@v7
+        with:
+          path: dist-release
+          pattern: release-*
+          merge-multiple: false
+
+      - name: 列出待发布资产
+        shell: bash
+        run: |
+          set -euo pipefail
+          find dist-release -type f | sort
+
       - name: 创建 / 更新 GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v') || inputs.make_release
-        shell: pwsh
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.version.outputs.version }}
         run: |
-          $v = "${{ steps.ver.outputs.version }}"
-          if ($env:GITHUB_REF -like 'refs/tags/*') {
-            $tag = $env:GITHUB_REF -replace '^refs/tags/', ''
-          } else {
-            $tag = "v$v"
-          }
-          if ($tag -ne "v$v") {
-            Write-Warning "标签 $tag 与 core/constants.py 的 APP_VERSION ($v) 不一致，请确认是否需要同步版本号"
-          }
+          set -euo pipefail
 
-          # 发布包 = 便携版 zip + 安装版 setup.exe（runner 没有 Inno Setup 时只有 zip）
-          $files = @(Get-ChildItem dist-release -Filter *.zip) +
-                   @(Get-ChildItem dist-release\installer -Filter *.exe -ErrorAction SilentlyContinue)
-          # PowerShell 会把数组展开成多个参数；先判空，避免 gh 收到空参数列表
-          $paths = @($files.FullName)
-          if ($paths.Count -eq 0) {
-            throw '未找到任何发布包（dist-release/*.zip 或 dist-release/installer/*.exe），无法创建 Release'
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            tag="${GITHUB_REF#refs/tags/}"
+          else
+            tag="v${VERSION}"
+          fi
+          if [[ "$tag" != "v${VERSION}" ]]; then
+            echo "::warning::标签 $tag 与 core/constants.py 的 APP_VERSION ($VERSION) 不一致，请确认是否需要同步版本号"
+          fi
+
+          # 收集跨平台资产。Linux 与 macOS 的 tar.gz 包名相同（都按产物目录命名），
+          # 下载到不同 release-* 子目录后按平台加后缀重命名，避免 gh 互相覆盖。
+          declare -A seen=()
+          files=()
+          while IFS= read -r -d '' f; do
+            base="$(basename "$f")"
+            dir="$(dirname "$f")"
+            if [[ -n "${seen[$base]:-}" ]]; then
+              plat="$(basename "$dir")"
+              plat="${plat#release-}"
+              case "$base" in
+                *.tar.gz) newbase="${base%.tar.gz}-${plat}.tar.gz" ;;
+                *.*)      newbase="${base%.*}-${plat}.${base##*.}" ;;
+                *)        newbase="${base}-${plat}" ;;
+              esac
+              echo "::warning::跨平台资产同名 $base，重命名为 $newbase"
+              mv -- "$f" "$dir/$newbase"
+              f="$dir/$newbase"
+              base="$newbase"
+            fi
+            seen["$base"]=1
+            files+=("$f")
+          done < <(find dist-release -type f \
+            \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) \
+            -print0)
+
+          count=${#files[@]}
+          if [ "$count" -eq 0 ]; then
+            echo "::error::未找到任何发布资产（zip / tar.gz / AppImage / dmg / setup.exe）"
+            exit 1
+          fi
+
+          # 三平台资产必须齐全：缺任何一类都说明打包 job 出了问题，直接失败而不是静默发残缺 Release
+          require() {
+            local pattern="$1" label="$2" p hit=0
+            for p in "${files[@]}"; do
+              if [[ "$(basename "$p")" =~ $pattern ]]; then
+                hit=1
+                break
+              fi
+            done
+            if [ "$hit" -eq 0 ]; then
+              echo "::error::缺少${label}，拒绝创建残缺的 Release"
+              exit 1
+            fi
           }
-          Write-Host "待上传发布包：$($paths.Count) 个"
-          $paths | ForEach-Object { Write-Host "  $_" }
+          require '\.zip$'        'Windows 便携版 zip'
+          require '\.tar\.gz$'    'Linux / macOS 便携版 tar.gz'
+          require '\.AppImage$'   'Linux AppImage'
+          require '\.dmg$'        'macOS dmg'
+
+          # setup.exe 允许缺失（runner 上 Inno Setup 安装失败时按现有策略只告警）
+          has_setup=0
+          for p in "${files[@]}"; do
+            if [[ "$(basename "$p")" == *-setup.exe ]]; then
+              has_setup=1
+              break
+            fi
+          done
+          if [ "$has_setup" -eq 0 ]; then
+            echo "::warning::未找到 Inno Setup 安装包（setup.exe），Release 将只含便携版（Windows 自动更新依赖 setup.exe）"
+          fi
+
+          echo "待上传发布资产（$count 个）:"
+          printf '  %s\n' "${files[@]}"
 
           # 已存在同名 Release 时改为补传文件，避免重跑失败
-          gh release view $tag --json tagName 2>$null | Out-Null
-          if ($LASTEXITCODE -eq 0) {
-            Write-Host "Release $tag 已存在，更新发布包..."
-            gh release upload $tag $paths --clobber
-          } else {
-            Write-Host "创建 Release $tag ..."
-            gh release create $tag $paths `
-              --title "MediaConverter v$v" `
+          if gh release view "$tag" --json tagName >/dev/null 2>&1; then
+            echo "Release $tag 已存在，更新发布包..."
+            gh release upload "$tag" "${files[@]}" --clobber
+          else
+            echo "创建 Release $tag ..."
+            gh release create "$tag" "${files[@]}" \
+              --title "MediaConverter v${VERSION}" \
               --generate-notes
-          }
+          fi

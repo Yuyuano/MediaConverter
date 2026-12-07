@@ -123,6 +123,16 @@ class TestImports(unittest.TestCase):
         self.assertTrue(hasattr(worker, 'run_conversion'))
         self.assertTrue(hasattr(log_bridge, 'set_console_enabled'))
 
+    def test_import_core_platform_compat(self):
+        from core import platform_compat
+        from core import paths
+        self.assertIn(platform_compat.current_platform(),
+                      (platform_compat.PLATFORM_WINDOWS, platform_compat.PLATFORM_MACOS,
+                       platform_compat.PLATFORM_LINUX, platform_compat.PLATFORM_OTHER))
+        self.assertTrue(platform_compat.FFMPEG_EXE.startswith('ffmpeg'))
+        self.assertTrue(paths.history_dir().is_dir())
+        self.assertTrue(paths.tmp_dir().is_dir())
+
     def test_import_gui_workers(self):
         from gui.workers.convert_worker import ConvertWorker, BatchWorker
         from gui.workers.detect_worker import DetectWorker

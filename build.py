@@ -1,9 +1,9 @@
-# build.py - 打包脚本（GUI / TUI × Slim / Full 可分别打包）
-"""把 MediaConverter 打包成独立 exe。
+# build.py - 打包脚本（GUI / TUI × Slim / Full，Windows / Linux / macOS）
+"""把 MediaConverter 打包成独立可执行程序（PyInstaller onedir）。
 
 用法::
 
-    python build.py                        # 默认 GUI + Full（内置 FFmpeg，兼容旧用法）
+    python build.py                            # 默认 GUI + 平台缺省变体（Windows full / POSIX slim）
     python build.py --ui gui --variant slim    # GUI 精简版（不内置 FFmpeg）
     python build.py --ui tui --variant full    # TUI 内置 FFmpeg 版
     python build.py --ui both --variant both   # 四种组合全部打包
@@ -13,12 +13,23 @@
 产物（项目根目录）：
 
 - ``MediaConverter/``           GUI Full（内置 FFmpeg）
-- ``MediaConverter-slim/``      GUI Slim（运行时本机检测 / winget 安装）
+- ``MediaConverter-slim/``      GUI Slim（运行时本机检测 / 自动安装）
 - ``MediaConverterTUI/``        TUI Full（内置 FFmpeg）
 - ``MediaConverterTUI-slim/``   TUI Slim
+- macOS 的 GUI ``--windowed`` 会额外产出 ``MediaConverter.app`` / ``MediaConverter-slim.app``
 
-FFmpeg：优先用本地 ``ffmpeg/`` 目录，其次 ``FFMPEG_PATH`` 指向的目录，
-可用 ``FFMPEG_AUTO_DOWNLOAD=true`` 自动下载（Full 版必需）。
+平台差异（统一走 :mod:`core.platform_compat`，不在本文件散落 ``os.name`` 判断）：
+
+- ``--add-data`` / ``--add-binary`` 的源:目标分隔符用 ``path_sep()``
+  （Windows ``;``，Linux / macOS ``:`` —— 硬编码 ``;`` 会让 POSIX 构建直接报错）；
+- 产物主程序名用 ``app_executable()``（Windows 带 ``.exe``）；
+- 图标：Windows 用 ``icon.ico``，macOS 用 ``build/icons/MediaConverter.icns``
+  （由 ``packaging/gen_icon.py`` 生成，存在才传），Linux 不传 ``--icon``；
+- Full 变体：Windows 保持 gyan.dev 自动下载 + 收集 ``.dll``；**Linux / macOS 只接受
+  本地已有的 ffmpeg / ffprobe（连同 ``.so*`` / ``.dylib`` 依赖），不会自动下载**。
+
+发布归档（``pack_release.py``）与平台安装包脚本：``packaging/linux/build_appimage.sh``
+（AppImage）、``packaging/macos/make_dmg.sh``（dmg）、``build_installer.py``（Inno Setup，仅 Windows）。
 """
 
 import argparse
@@ -31,6 +42,7 @@ import zipfile
 from pathlib import Path
 from typing import List, Optional, Sequence, Tuple
 
+import core.platform_compat as pc
 from core.constants import APP_VERSION
 
 # ============ 配置 ============
@@ -41,6 +53,12 @@ FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 
 # 所有路径基于脚本所在目录，不依赖 CWD
 ROOT = Path(__file__).resolve().parent
+# 跨平台图标资源目录（packaging/gen_icon.py 生成，build/ 已在 .gitignore 中）
+ICONS_DIR = ROOT / "build" / "icons"
+# macOS 的 PyInstaller 图标（.icns 必须由 gen_icon.py 生成后才会传入）
+ICNS_PATH = ICONS_DIR / "MediaConverter.icns"
+# Windows 的 PyInstaller 图标（项目根副本，避免中文路径问题）
+WINDOWS_ICON = ROOT / "icon.ico"
 
 # 支持的 UI 版本：入口脚本 / 产物名
 UI_ENTRY = {
@@ -57,17 +75,140 @@ UI_DESCRIPTION = {
 }
 UI_CHOICES = ('gui', 'tui', 'both')
 
-# 打包变体：slim 不内置 FFmpeg（本机检测 + winget 安装），full 内置 FFmpeg
+# 打包变体：slim 不内置 FFmpeg（本机检测 + 自动安装），full 内置 FFmpeg
 VARIANTS = ('slim', 'full')
 VARIANT_DESCRIPTION = {
-    'slim': 'Slim 版（不内置 FFmpeg：本机检测 / winget 自动安装）',
+    'slim': 'Slim 版（不内置 FFmpeg：运行时本机检测）',
     'full': 'Full 版（内置 FFmpeg，离线可用）',
 }
 VARIANT_CHOICES = ('slim', 'full', 'both')
 
 
+# ---------------------------------------------------------------- 平台辅助
+
+
+def default_variant() -> str:
+    """平台缺省打包变体
+
+    Windows 有 FFmpeg 自动下载链路，沿用历史缺省 ``full``；Linux / macOS
+    只接受本机已有二进制，缺省改用 ``slim``，避免默认命令直接失败。
+
+    Returns:
+        str: ``full``（Windows）或 ``slim``（POSIX）
+    """
+    return 'full' if pc.is_windows() else 'slim'
+
+
+def executable_name(name: str) -> str:
+    """产物主程序文件名（按平台补 ``.exe``）
+
+    Args:
+        name: 不带后缀的产物名（如 ``MediaConverter``）
+
+    Returns:
+        str: Windows 为 ``MediaConverter.exe``，其它平台原样返回
+    """
+    return pc.app_executable(name)
+
+
+def ffmpeg_binary_names() -> Tuple[str, str]:
+    """当前平台 FFmpeg / FFprobe 的文件名
+
+    Windows 为 ``ffmpeg.exe`` / ``ffprobe.exe``；Linux / macOS 为 ``ffmpeg`` / ``ffprobe``。
+
+    Returns:
+        Tuple[str, str]: (ffmpeg 文件名, ffprobe 文件名)
+    """
+    suffix = '.exe' if pc.is_windows() else ''
+    return 'ffmpeg' + suffix, 'ffprobe' + suffix
+
+
+def pair_arg(flag: str, src: str, dst: str) -> str:
+    """生成 ``--add-data`` / ``--add-binary`` 参数
+
+    PyInstaller 的源/目标分隔符在 Windows 是 ``;``，在 Linux / macOS 是 ``:``，
+    必须用 :func:`core.platform_compat.path_sep` 而不是硬编码。
+
+    Args:
+        flag: ``--add-data`` 或 ``--add-binary``
+        src: 源文件 / 目录
+        dst: 包内目标目录
+
+    Returns:
+        str: 形如 ``--add-binary=C:/ffmpeg/ffmpeg.exe;.`` 的参数
+    """
+    return f'{flag}={src}{pc.path_sep()}{dst}'
+
+
+def is_bundled_binary(path: Path) -> bool:
+    """判断文件是否需要随 Full 版内置
+
+    - Windows：``.exe`` / ``.dll``
+    - Linux：``ffmpeg`` / ``ffprobe`` 本体 + ``.so`` 及其版本化后缀（``libavcodec.so.60``）
+    - macOS：``ffmpeg`` / ``ffprobe`` 本体 + ``.dylib``
+
+    Args:
+        path: 待判断的文件
+
+    Returns:
+        bool: True 表示需要内置
+    """
+    name = path.name.lower()
+    if pc.is_windows():
+        return path.suffix.lower() in {'.exe', '.dll'}
+    if name in ('ffmpeg', 'ffprobe'):
+        return True
+    return '.so' in name or name.endswith('.dylib')
+
+
+def dependency_files(source_dir: Path) -> List[Path]:
+    """列出目录下需要随包分发的动态库（``.dll`` / ``.so*`` / ``.dylib``）
+
+    Args:
+        source_dir: 候选目录
+
+    Returns:
+        List[Path]: 依赖库文件（按名称排序，目录不存在时为空）
+    """
+    if not source_dir.is_dir():
+        return []
+    result: List[Path] = []
+    for item in sorted(source_dir.iterdir()):
+        if not item.is_file():
+            continue
+        name = item.name.lower()
+        if pc.is_windows():
+            if name.endswith('.dll'):
+                result.append(item)
+        elif '.so' in name or name.endswith('.dylib'):
+            result.append(item)
+    return result
+
+
+def icon_args() -> List[str]:
+    """按平台生成 PyInstaller 图标参数
+
+    - Windows：``icon.ico``（项目根副本）
+    - macOS：``build/icons/MediaConverter.icns``（``packaging/gen_icon.py`` 生成，存在才传）
+    - Linux：不传 ``--icon``（图标由 AppImage / .desktop 使用 256x256 PNG）
+
+    Returns:
+        List[str]: 图标参数；不需要或文件不存在时为空列表
+    """
+    if pc.is_windows():
+        icon = WINDOWS_ICON
+    elif pc.is_macos():
+        icon = ICNS_PATH
+    else:
+        return []
+    return ['--icon', str(icon)] if icon.exists() else []
+
+
+# ---------------------------------------------------------------- FFmpeg
+
+
 def output_name(ui: str, variant: str) -> str:
-    """产物（及 exe）名称：Full 版沿用原名，Slim 版加 ``-slim`` 后缀
+    """产物（及主程序）名称：Full 版沿用原名，Slim 版加 ``-slim`` 后缀
 
     Args:
         ui: ``gui`` 或 ``tui``
@@ -80,8 +221,37 @@ def output_name(ui: str, variant: str) -> str:
     return f'{base}-slim' if variant == 'slim' else base
 
 
+def _copy_local_ffmpeg(source_dir: Path, target_dir: Path) -> bool:
+    """从本地目录复制 ffmpeg / ffprobe 及其依赖库到 ``ffmpeg/``
+
+    Args:
+        source_dir: 源目录（``FFMPEG_PATH`` 指向的目录）
+        target_dir: 目标目录（项目的 ``ffmpeg/``）
+
+    Returns:
+        bool: 是否复制到了 ffmpeg 主程序
+    """
+    ffmpeg_name, ffprobe_name = ffmpeg_binary_names()
+    copied: List[str] = []
+    for name in (ffmpeg_name, ffprobe_name):
+        src = source_dir / name
+        if src.is_file():
+            shutil.copy2(src, target_dir / name)
+            copied.append(name)
+            print(f"  [+] {name}")
+    libs = dependency_files(source_dir)
+    for lib in libs:
+        shutil.copy2(lib, target_dir / lib.name)
+    if libs:
+        print(f"  [+] {len(libs)} 个依赖库")
+    return ffmpeg_name in copied
+
+
 def download_ffmpeg(target_dir: Path) -> bool:
-    """下载并解压 FFmpeg 到 target_dir
+    """下载并解压 FFmpeg 到 target_dir（仅 Windows）
+
+    gyan.dev 只提供 Windows 构建；Linux / macOS 走系统包管理器或用户本地安装，
+    构建脚本不做自动下载。
 
     Args:
         target_dir: 目标目录（ffmpeg/）
@@ -89,6 +259,11 @@ def download_ffmpeg(target_dir: Path) -> bool:
     Returns:
         bool: 是否成功
     """
+    if not pc.is_windows():
+        print("[!] 自动下载仅支持 Windows（gyan.dev 提供的是 Windows 构建）")
+        return False
+
+    ffmpeg_name, ffprobe_name = ffmpeg_binary_names()
     print("[*] 正在下载 FFmpeg...")
     zip_path = target_dir / "ffmpeg.zip"
 
@@ -123,9 +298,9 @@ def download_ffmpeg(target_dir: Path) -> bool:
 
         found = False
         for root, dirs, files in os.walk(extract_dir):
-            if 'ffmpeg.exe' in files:
+            if ffmpeg_name in files:
                 src_dir = Path(root)
-                for f in ['ffmpeg.exe', 'ffprobe.exe']:
+                for f in (ffmpeg_name, ffprobe_name):
                     src = src_dir / f
                     if src.exists():
                         shutil.copy2(src, target_dir / f)
@@ -138,10 +313,10 @@ def download_ffmpeg(target_dir: Path) -> bool:
         shutil.rmtree(extract_dir, ignore_errors=True)
 
         if not found:
-            print("[!] 错误：压缩包中未找到 ffmpeg.exe")
+            print(f"[!] 错误：压缩包中未找到 {ffmpeg_name}")
             return False
-        if not (target_dir / "ffprobe.exe").exists():
-            print("[!] 警告：未找到 ffprobe.exe，媒体信息探测将不可用")
+        if not (target_dir / ffprobe_name).exists():
+            print(f"[!] 警告：未找到 {ffprobe_name}，媒体信息探测将不可用")
         print("[+] FFmpeg 准备完成")
         return True
     except (OSError, urllib.error.URLError, zipfile.BadZipFile, ValueError, TimeoutError) as e:
@@ -150,37 +325,35 @@ def download_ffmpeg(target_dir: Path) -> bool:
 
 
 def prepare_ffmpeg() -> bool:
-    """准备 ffmpeg/ 目录（复制 / 下载）
+    """准备 ``ffmpeg/`` 目录（本地复制；Windows 可回退到自动下载）
 
     Returns:
         bool: 是否可用
     """
     ffmpeg_dir = ROOT / "ffmpeg"
     ffmpeg_dir.mkdir(exist_ok=True)
+    ffmpeg_name, ffprobe_name = ffmpeg_binary_names()
 
-    if (ffmpeg_dir / "ffmpeg.exe").exists() and (ffmpeg_dir / "ffprobe.exe").exists():
+    if (ffmpeg_dir / ffmpeg_name).exists() and (ffmpeg_dir / ffprobe_name).exists():
         print("[*] 使用现有的 ffmpeg 文件")
         return True
 
     if FFMPEG_SOURCE and os.path.exists(FFMPEG_SOURCE):
         print(f"[*] 从 {FFMPEG_SOURCE} 复制 ffmpeg...")
-        copied = []
-        for f in ['ffmpeg.exe', 'ffprobe.exe']:
-            src = Path(FFMPEG_SOURCE) / f
-            if src.exists():
-                shutil.copy2(src, ffmpeg_dir / f)
-                copied.append(f)
-                print(f"  [+] {f}")
-        dlls = list(Path(FFMPEG_SOURCE).glob("*.dll"))
-        for dll in dlls:
-            shutil.copy2(dll, ffmpeg_dir / dll.name)
-        if dlls:
-            print(f"  [+] {len(dlls)} 个 DLL 文件")
-        if 'ffmpeg.exe' in copied:
-            if 'ffprobe.exe' not in copied:
-                print("[!] 警告：未找到 ffprobe.exe，媒体信息探测将不可用")
+        if _copy_local_ffmpeg(Path(FFMPEG_SOURCE), ffmpeg_dir):
+            if not (ffmpeg_dir / ffprobe_name).exists():
+                print(f"[!] 警告：未找到 {ffprobe_name}，媒体信息探测将不可用")
             return True
-        print("[!] 警告：未找到 ffmpeg.exe，请检查 FFMPEG_PATH 环境变量")
+        print(f"[!] 警告：未找到 {ffmpeg_name}，请检查 FFMPEG_PATH 环境变量")
+
+    if not pc.is_windows():
+        # POSIX：不自动下载，只接受本机已有二进制，缺了给明确提示并让调用方失败
+        if AUTO_DOWNLOAD:
+            print("[!] Linux / macOS 上不支持自动下载 FFmpeg（FFMPEG_AUTO_DOWNLOAD 仅 Windows 有效）")
+        print(f"[!] 未找到 {ffmpeg_name} / {ffprobe_name}")
+        print("    请用 FFMPEG_PATH 指向已安装的 FFmpeg 目录（如 /usr/bin），")
+        print("    或把 ffmpeg 与 ffprobe 放进项目的 ffmpeg/ 目录；也可改用 --variant slim。")
+        return False
 
     if AUTO_DOWNLOAD:
         print("[*] 本地未找到，尝试自动下载...")
@@ -193,7 +366,7 @@ def prepare_ffmpeg() -> bool:
 
 
 def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
-    """收集 ffmpeg/ 下要随包分发的二进制
+    """收集 ``ffmpeg/`` 下要随包分发的二进制与依赖库
 
     Args:
         verbose: 是否打印清单
@@ -207,8 +380,8 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
         return binaries
     if verbose:
         print("\n[*] 扫描打包文件:")
-    for f in ffmpeg_dir.iterdir():
-        if f.suffix in ['.exe', '.dll']:
+    for f in sorted(ffmpeg_dir.iterdir()):
+        if f.is_file() and is_bundled_binary(f):
             binaries.append((str(f), '.'))
             if verbose:
                 size = f.stat().st_size / 1024 / 1024
@@ -217,6 +390,9 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
         total = sum(Path(b[0]).stat().st_size for b in binaries) / 1024 / 1024
         print(f"    {'总计':<20} {total:>6.1f} MB")
     return binaries
+
+
+# ---------------------------------------------------------------- PyInstaller
 
 
 def pyinstaller_args(
@@ -229,8 +405,10 @@ def pyinstaller_args(
     两种变体的差异：
 
     - ``slim``：**不**追加 ``--add-binary``，运行时由 ``core/ffmpeg_setup``
-      检测本机 FFmpeg（没有则询问 winget 安装）；
-    - ``full``：把 ``ffmpeg/`` 中的 exe/dll 内置到 exe 同目录，离线可用。
+      检测本机 FFmpeg（没有则引导安装）；
+    - ``full``：把 ``ffmpeg/`` 中的二进制与依赖库内置，离线可用。
+
+    平台差异见模块文档（分隔符 / 图标 / 可执行名）。
 
     Args:
         ui: ``gui`` 或 ``tui``
@@ -256,18 +434,17 @@ def pyinstaller_args(
         '--noconfirm',
     ]
 
-    icon_path = ROOT / "icon.ico"
-    if icon_path.exists():
-        args.extend(['--icon', str(icon_path)])
+    args.extend(icon_args())
 
     if ui == 'gui':
+        # GUI 是窗口程序：Windows/Linux 不弹控制台，macOS 需要 --windowed 才产出 .app
         args.extend([
             '--windowed',
-            '--add-data=ico;ico',
-            '--add-data=gui/styles;gui/styles',
+            pair_arg('--add-data', 'ico', 'ico'),
+            pair_arg('--add-data', 'gui/styles', 'gui/styles'),
         ])
     else:
-        # TUI 必须是控制台程序；Textual 的 CSS/数据文件不在 .py 里，需整体收集
+        # TUI 必须是控制台程序（不传 --windowed）；Textual 的 CSS/数据文件不在 .py 里
         args.extend([
             '--collect-all=textual',
             '--collect-all=rich',
@@ -276,13 +453,52 @@ def pyinstaller_args(
     if variant == 'full':
         bundled = list(binaries) if binaries is not None else collect_binaries(verbose=False)
         for src, dst in bundled:
-            args.append(f'--add-binary={src};{dst}')
+            args.append(pair_arg('--add-binary', src, dst))
 
     return args
 
 
+def dist_directory(name: str) -> Path:
+    """PyInstaller 产物目录（macOS GUI 的 ``--windowed`` 会额外产出 ``.app``）
+
+    Args:
+        name: 产物名（``--name`` 同值）
+
+    Returns:
+        Path: 优先返回 ``dist/<name>.app``（macOS 且存在），否则 ``dist/<name>``
+    """
+    base = ROOT / "dist"
+    if pc.is_macos():
+        bundle = base / f"{name}.app"
+        if bundle.is_dir():
+            return bundle
+    return base / name
+
+
+def find_product_executable(product_dir: Path, name: str) -> Optional[Path]:
+    """在产物目录中定位主程序（兼容 macOS ``.app`` 的 Contents/MacOS 布局）
+
+    Args:
+        product_dir: 产物目录
+        name: 不带后缀的产物名
+
+    Returns:
+        Optional[Path]: 主程序路径；找不到返回 None
+    """
+    exe_name = executable_name(name)
+    candidates = [
+        product_dir / exe_name,
+        product_dir / 'Contents' / 'MacOS' / name,          # .app 包（POSIX 无后缀）
+        product_dir / 'Contents' / 'MacOS' / exe_name,      # .app 包（防御性）
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
 def _copy_dist(name: str) -> bool:
-    """把 dist/<名称>/ 复制到项目根下的同名目录
+    """把 ``dist/<名称>``（或 ``.app``）复制到项目根下的同名目录
 
     Args:
         name: 产物名（``--name`` 同值）
@@ -290,31 +506,43 @@ def _copy_dist(name: str) -> bool:
     Returns:
         bool: 是否成功
     """
-    dist_dir = ROOT / "dist" / name
-    exe_path = dist_dir / f"{name}.exe"
-    if not exe_path.exists():
-        print(f"\n[!] 打包失败（未生成 {exe_path.name}），请检查错误信息")
+    product_dir = dist_directory(name)
+    exe_path = find_product_executable(product_dir, name)
+    if exe_path is None:
+        print(f"\n[!] 打包失败（未生成 {executable_name(name)}），请检查错误信息")
         return False
 
-    final_dir = ROOT / name
+    final_dir = ROOT / product_dir.name
     # 安全护栏：只允许操作项目内的构建输出目录
     if final_dir.resolve() == ROOT.resolve() or ROOT.resolve() not in final_dir.resolve().parents:
         print("[!] 拒绝操作非构建输出目录，已跳过复制")
         return False
     if final_dir.exists():
         shutil.rmtree(final_dir)
-    shutil.copytree(dist_dir, final_dir)
+    # symlinks=True：macOS .app 内的 Frameworks 软链必须原样保留
+    shutil.copytree(product_dir, final_dir, symlinks=True)
+
     # 便携包附带 GPLv3 许可（与安装包安装目录保持一致）
     license_file = ROOT / "LICENSE"
     if license_file.exists():
-        shutil.copy2(license_file, final_dir / "LICENSE")
+        if final_dir.suffix == '.app':
+            resources = final_dir / 'Contents' / 'Resources'
+            resources.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(license_file, resources / "LICENSE")
+        else:
+            shutil.copy2(license_file, final_dir / "LICENSE")
 
     dir_size = sum(f.stat().st_size for f in final_dir.rglob('*') if f.is_file()) / 1024 / 1024
+    exe_rel = exe_path.relative_to(product_dir).as_posix()
     print("\n" + "=" * 60)
     print(f"[+] {name} 打包成功!")
     print(f"[+] 输出目录: {final_dir.absolute()}")
     print(f"[+] 总大小: {dir_size:.1f} MB")
-    print(f"[+] 运行方式: {name}/{name}.exe")
+    print(f"[+] 运行方式: {final_dir.name}/{exe_rel}")
+    if pc.is_macos() and final_dir.suffix == '.app':
+        print(f"[+] 生成 dmg: bash packaging/macos/make_dmg.sh \"{final_dir}\" dist-release")
+    elif pc.is_linux():
+        print(f"[+] 生成 AppImage: bash packaging/linux/build_appimage.sh \"{final_dir}\" dist-release")
     print("=" * 60)
     return True
 
@@ -384,14 +612,15 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument(
         '--ui',
         choices=UI_CHOICES,
-        default=os.environ.get('MC_UI', 'gui'),
+        default=os.environ.get('MC_UI') or 'gui',
         help='界面版本：gui（默认）/ tui / both',
     )
     parser.add_argument(
         '--variant',
         choices=VARIANT_CHOICES,
-        default=os.environ.get('MC_VARIANT', 'full'),
-        help='打包变体：full（默认，内置 FFmpeg）/ slim（不内置）/ both',
+        default=os.environ.get('MC_VARIANT') or default_variant(),
+        help='打包变体：full（内置 FFmpeg）/ slim（不内置）；'
+             '缺省 Windows 为 full，Linux / macOS 为 slim',
     )
     parser.add_argument(
         '--dry-run',
@@ -415,7 +644,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     variants = list(VARIANTS) if args.variant == 'both' else [args.variant]
 
     print("=" * 60)
-    print(f"  MediaConverter v{APP_VERSION} 打包脚本")
+    print(f"  MediaConverter v{APP_VERSION} 打包脚本（{pc.current_platform()}）")
     for ui in targets:
         for variant in variants:
             print(f"    - {UI_DESCRIPTION[ui]} / {VARIANT_DESCRIPTION[variant]}")
@@ -426,6 +655,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             for variant in variants:
                 print(f"\n[*] {UI_DESCRIPTION[ui]} / {variant} 参数:")
                 dry_binaries = collect_binaries(verbose=False) if variant == 'full' else []
+                if variant == 'full' and not dry_binaries and not pc.is_windows():
+                    print(f"    [!] 未找到本地 {ffmpeg_binary_names()[0]}："
+                          f"Linux / macOS 的 Full 版不会自动下载（--dry-run 仅打印参数）")
                 for arg in pyinstaller_args(ui, variant, dry_binaries):
                     print(f"    {arg}")
         return 0
@@ -433,6 +665,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     binaries: List[Tuple[str, str]] = []
     if 'full' in variants:
         if not prepare_ffmpeg():
+            if not pc.is_windows():
+                # POSIX：Full 只接受本地已有二进制，缺失直接失败（不交互询问、不下载）
+                print("\n[!] Full 版需要本机已有的 ffmpeg / ffprobe。")
+                print("[!] 想让程序运行时自动检测本机 FFmpeg，请改用 --variant slim。")
+                return 1
             if SKIP_CONFIRM:
                 print("[*] FFMPEG_SKIP_CONFIRM=true，继续打包（Full 版可能没有 ffmpeg 功能）")
             else:
@@ -442,11 +679,18 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     return 1
         binaries = collect_binaries()
         if not binaries:
-            print("\n[!] Full 版需要 ffmpeg.exe（ffmpeg/ 目录或 FFMPEG_PATH）。")
-            print("[!] 可设置 FFMPEG_AUTO_DOWNLOAD=true 自动下载，或改用 --variant slim。")
+            print(f"\n[!] Full 版需要 ffmpeg 二进制（ffmpeg/ 目录或 FFMPEG_PATH）。")
+            if pc.is_windows():
+                print("[!] 可设置 FFMPEG_AUTO_DOWNLOAD=true 自动下载，或改用 --variant slim。")
+            else:
+                print("[!] Linux / macOS 不支持自动下载：请把 ffmpeg / ffprobe 放进 ffmpeg/ 目录，")
+                print("[!] 或用 FFMPEG_PATH 指向已安装目录（如 /usr/bin），也可改用 --variant slim。")
             return 1
     else:
-        print("\n[*] Slim 版：不内置 FFmpeg（运行时本机检测 / winget 自动安装）")
+        if pc.is_windows():
+            print("\n[*] Slim 版：不内置 FFmpeg（运行时本机检测 / winget 自动安装）")
+        else:
+            print("\n[*] Slim 版：不内置 FFmpeg（运行时检测本机 FFmpeg / 包管理器安装）")
 
     failed: List[str] = []
     built: List[str] = []

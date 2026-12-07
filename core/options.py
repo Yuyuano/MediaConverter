@@ -12,6 +12,10 @@ _VALID_CODECS = {
     'h264_nvenc', 'h264_amf', 'h264_qsv',
     'hevc_nvenc', 'hevc_amf', 'hevc_qsv',
     'av1_nvenc', 'av1_amf', 'av1_qsv',
+    # macOS VideoToolbox（Apple Silicon / Intel Mac 通用）
+    'h264_videotoolbox', 'hevc_videotoolbox',
+    # Linux VAAPI（AMD / Intel 开源驱动栈；av1_vaapi 需 FFmpeg 构建支持）
+    'h264_vaapi', 'hevc_vaapi', 'av1_vaapi',
 }
 
 _VALID_PRESETS = {

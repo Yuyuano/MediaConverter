@@ -102,6 +102,11 @@ class UpdateDownloadWorker(QThread):
         self._cancel_event.set()
 
     def run(self):
+        if not updater.auto_update_supported():
+            # 非 Windows 没有可安装的更新包：拒绝下载，UI 只引导手动下载
+            logger.info('当前平台不支持应用内自动更新，跳过更新包下载')
+            self._emit_failed(updater.AUTO_UPDATE_UNSUPPORTED_MESSAGE)
+            return
         try:
             path = updater.download_update(
                 self._asset,

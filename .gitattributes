@@ -1,0 +1,13 @@
+# 统一换行符：默认按内容自动判断，脚本类强制 LF
+# （bash / AppImage 构建在 Linux 与 macOS 上执行，CRLF 会导致 "bad interpreter"）
+* text=auto
+*.sh text eol=lf
+*.py text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.md text eol=lf
+*.desktop text eol=lf
+*.ico binary
+*.png binary
+*.icns binary
+*.jpg binary

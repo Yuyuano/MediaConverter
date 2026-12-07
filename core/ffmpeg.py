@@ -1,5 +1,6 @@
 import json
 import os
+import platform
 import re
 import shutil
 import sys
@@ -9,6 +10,9 @@ import logging
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Optional, Tuple
+
+from . import platform_compat as pc
+from .paths import history_dir
 
 logger = logging.getLogger('MediaConverter')
 
@@ -35,18 +39,78 @@ GPU_REASON_LABELS = {
 }
 
 # 厂商 → 展示名（保持旧版 `gpu_name` 文案不变，兼容既有 UI/测试）
-_GPU_DISPLAY_NAMES = {'nvidia': 'NVIDIA (NVENC)', 'amd': 'AMD (AMF)', 'intel': 'Intel (QSV)'}
-_GPU_VENDOR_LABELS = {'nvidia': 'NVIDIA', 'amd': 'AMD', 'intel': 'Intel'}
+_GPU_DISPLAY_NAMES = {
+    'nvidia': 'NVIDIA (NVENC)',
+    'amd': 'AMD (AMF)',
+    'intel': 'Intel (QSV)',
+    'apple': 'Apple (VideoToolbox)',
+    'vaapi': 'VAAPI',
+}
+_GPU_VENDOR_LABELS = {
+    'nvidia': 'NVIDIA',
+    'amd': 'AMD',
+    'intel': 'Intel',
+    'apple': 'Apple',
+    'vaapi': 'VAAPI',
+}
 
-# 硬件编码候选：厂商 → (编码器列表, 硬件解码器)
-_GPU_CANDIDATES = (
+# 各平台硬件编码候选：厂商 → (编码器列表, 硬件解码器/hwaccel)
+#
+# Windows：NVIDIA NVENC / AMD AMF / Intel QSV（沿用旧行为，一个字节都不变）；
+# macOS：统一走 VideoToolbox（Apple Silicon 与 Intel Mac 的 AMD 独显都由系统
+#         框架编码，不需要识别具体厂商）；
+# Linux：NVIDIA NVENC（cuda 解码）+ VAAPI（AMD/Intel/开源驱动栈，vaapi）+
+#         Intel QSV（oneVPL，qsv）。
+_GPU_CANDIDATES_WINDOWS = (
     ('nvidia', ['h264_nvenc', 'hevc_nvenc', 'av1_nvenc'], 'cuda'),
     ('amd', ['h264_amf', 'hevc_amf', 'av1_amf'], 'd3d11va'),
     ('intel', ['h264_qsv', 'hevc_qsv', 'av1_qsv'], 'qsv'),
 )
+_GPU_CANDIDATES_MACOS = (
+    ('apple', ['h264_videotoolbox', 'hevc_videotoolbox'], 'videotoolbox'),
+)
+_GPU_CANDIDATES_LINUX = (
+    ('nvidia', ['h264_nvenc', 'hevc_nvenc', 'av1_nvenc'], 'cuda'),
+    ('vaapi', ['h264_vaapi', 'hevc_vaapi', 'av1_vaapi'], 'vaapi'),
+    ('intel', ['h264_qsv', 'hevc_qsv', 'av1_qsv'], 'qsv'),
+)
 
-# 显卡名称厂商识别（WMI / nvidia-smi 返回值）
+# Windows 候选表的旧别名（保持既有导入方兼容；新代码请用 _gpu_candidates()）
+_GPU_CANDIDATES = _GPU_CANDIDATES_WINDOWS
+
+
+def _gpu_candidates() -> Tuple[Tuple[str, List[str], str], ...]:
+    """按当前平台返回硬件编码候选表
+
+    Returns:
+        Tuple[Tuple[str, List[str], str], ...]: (厂商, 编码器列表, hwaccel) 序列
+    """
+    if pc.IS_MACOS:
+        return _GPU_CANDIDATES_MACOS
+    if pc.IS_LINUX:
+        return _GPU_CANDIDATES_LINUX
+    return _GPU_CANDIDATES_WINDOWS
+
+
+def _hardware_vendor_order() -> Tuple[str, ...]:
+    """硬件厂商探测优先级（macOS 以 Apple 集成显卡优先）"""
+    if pc.IS_MACOS:
+        return ('apple', 'amd', 'nvidia', 'intel')
+    return ('nvidia', 'amd', 'intel')
+
+
+def _hardware_encoder_family() -> str:
+    """当前平台常见的硬件编码器家族名（用于「FFmpeg 缺少编码器」提示）"""
+    if pc.IS_MACOS:
+        return 'videotoolbox'
+    if pc.IS_LINUX:
+        return 'nvenc/vaapi/qsv'
+    return 'nvenc/amf/qsv'
+
+
+# 显卡名称厂商识别（WMI / nvidia-smi / lspci / system_profiler 返回值）
 _VENDOR_PATTERNS = (
+    ('apple', re.compile(r'\bapple\b', re.IGNORECASE)),
     ('nvidia', re.compile(r'nvidia|geforce|quadro|tesla|rtx\s|gtx\s|mx\d', re.IGNORECASE)),
     ('amd', re.compile(r'\bamd\b|\bradeon\b|advanced micro devices|\bati\b', re.IGNORECASE)),
     ('intel', re.compile(r'\bintel\b|arc\s|iris|uhd graphics', re.IGNORECASE)),
@@ -58,6 +122,25 @@ _VIRTUAL_ADAPTER_RE = re.compile(
     r'vmware|virtualbox|hyper-v|citrix|displaylink',
     re.IGNORECASE,
 )
+
+# Linux VAAPI 渲染节点（按常见顺序探测；不存在时说明没有可用 VA 设备）
+_VAAPI_DEVICE_PATHS = (
+    '/dev/dri/renderD128',
+    '/dev/dri/renderD129',
+    '/dev/dri/card0',
+)
+
+
+def vaapi_devices() -> List[str]:
+    """当前系统可用的 VAAPI 渲染节点（供命令构建复用）
+
+    转换命令若使用 VAAPI 编码器，需要 ``-vaapi_device <device>`` 与
+    ``format=nv12,hwupload`` 滤镜；这里集中提供设备发现，避免各处重复写。
+
+    Returns:
+        List[str]: 存在的 ``/dev/dri/renderD*`` 路径；没有时返回空列表
+    """
+    return [path for path in _VAAPI_DEVICE_PATHS if Path(path).exists()]
 
 
 def _vendor_of(name: str) -> Optional[str]:
@@ -74,12 +157,12 @@ def _vendor_of(name: str) -> Optional[str]:
 class GPUStatus:
     """显卡硬件与硬件编码能力检测结论（GUI / TUI 共用）"""
 
-    hardware_type: Optional[str] = None     # 'nvidia' / 'amd' / 'intel' / None（物理硬件类型）
+    hardware_type: Optional[str] = None     # 'nvidia' / 'amd' / 'intel' / 'apple' / 'vaapi' / None
     hardware_name: str = ''                 # 如 'NVIDIA GeForce RTX 4060'（识别不到时为空）
-    driver_version: str = ''                # 如 '566.36'（识别不到时为空）
+    driver_version: str = ''                # 如 '566.36'（识别不到时为空；macOS 为系统版本）
     required_version: str = ''              # 驱动过旧时 FFmpeg 要求的最低驱动版本，如 '610.00'
     encoder: Optional[str] = None           # 可用时的硬件编码器，如 'h264_nvenc'
-    hwaccel: Optional[str] = None           # 对应硬件解码器，如 'cuda'
+    hwaccel: Optional[str] = None           # 对应硬件解码器，如 'cuda' / 'videotoolbox'
     usable: bool = False                    # 硬件编码是否真的可用
     reason: str = GPU_NO_HARDWARE           # 原因码，见 GPU_* 常量
     message: str = ''                       # 一行中文结论（GUI 直接展示）
@@ -109,7 +192,7 @@ class GPUStatus:
 
     @property
     def vendor_label(self) -> str:
-        """厂商展示名（'NVIDIA' / 'AMD' / 'Intel'）"""
+        """厂商展示名（'NVIDIA' / 'AMD' / 'Intel' / 'Apple'）"""
         return _GPU_VENDOR_LABELS.get(str(self.hardware_type or '').lower(), '')
 
     @property
@@ -188,30 +271,31 @@ class FFmpegManager:
                 self._verify_ffmpeg_hash()
                 return self.ffmpeg_path
 
-        # 兜底：PATH 中 where ffmpeg（candidate_paths 已含 shutil.which，
-        # 这里保留旧行为以兼容个别 PATH 特殊情况）
+        # 兜底：PATH 中的 ffmpeg（candidate_paths 已含 shutil.which，这里保留
+        # 旧行为以兼容个别 PATH 特殊情况；POSIX 上没有 where 命令）
         try:
-            result = subprocess.run(
-                ['where', 'ffmpeg'], capture_output=True, text=True,
-                encoding='utf-8', errors='replace',
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            if result.returncode == 0:
-                path = result.stdout.strip().split('\n')[0]
-                if self._verify(path):
-                    self.ffmpeg_path = path
-                    self._find_ffprobe()
-                    self._verify_ffmpeg_hash()
-                    return self.ffmpeg_path
+            found = shutil.which('ffmpeg')
+            if found and self._verify(found):
+                self.ffmpeg_path = found
+                self._find_ffprobe()
+                self._verify_ffmpeg_hash()
+                return self.ffmpeg_path
         except (OSError, subprocess.SubprocessError):
             pass
         return None
 
     def _verify_ffmpeg_hash(self):
+        """把 FFmpeg 二进制指纹记录到 history/（程序目录可能只读）
+
+        Linux/macOS 上程序可能安装在 ``/usr``、``/opt``、``/Applications`` 等
+        只读前缀，不能往程序目录写文件；``history/`` 始终是运行期可写的。
+        """
         if not self.ffmpeg_path:
             return
         try:
-            hash_file = self.app_dir / "ffmpeg.sha256"
+            hash_dir = history_dir()
+            hash_dir.mkdir(parents=True, exist_ok=True)
+            hash_file = hash_dir / "ffmpeg.sha256"
             if not hash_file.exists():
                 hash_file.write_text(self._file_sha256(self.ffmpeg_path), encoding='utf-8')
                 return
@@ -248,29 +332,16 @@ class FFmpegManager:
         if not self.ffmpeg_path:
             return
         base = Path(self.ffmpeg_path).parent
-        probe = base / 'ffprobe.exe'
+        probe = base / pc.FFPROBE_EXE
         if probe.exists():
             if self._verify_ffprobe(str(probe)):
                 self.ffprobe_path = str(probe)
                 return
-        # PATH 搜索（shutil.which 跨平台；where 兜底旧行为）
+        # PATH 搜索（shutil.which 在 Windows / POSIX 都可用，不依赖 where 命令）
         found = shutil.which('ffprobe')
         if found and self._verify_ffprobe(found):
             self.ffprobe_path = found
             return
-        try:
-            result = subprocess.run(
-                ['where', 'ffprobe'], capture_output=True, text=True,
-                encoding='utf-8', errors='replace',
-                creationflags=subprocess.CREATE_NO_WINDOW
-            )
-            if result.returncode == 0:
-                path = result.stdout.strip().split('\n')[0]
-                if self._verify_ffprobe(path):
-                    self.ffprobe_path = path
-                    return
-        except (OSError, subprocess.SubprocessError):
-            pass
         self.ffprobe_path = None
 
     def _verify_ffprobe(self, path: str) -> bool:
@@ -278,7 +349,7 @@ class FFmpegManager:
             r = subprocess.run(
                 [path, '-version'], capture_output=True,
                 text=True, encoding='utf-8', errors='replace',
-                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=5, **pc.no_window_kwargs()
             )
             return r.returncode == 0 and 'version' in r.stdout
         except (OSError, subprocess.SubprocessError):
@@ -289,7 +360,7 @@ class FFmpegManager:
             r = subprocess.run(
                 [path, '-version'], capture_output=True,
                 text=True, encoding='utf-8', errors='replace',
-                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=5, **pc.no_window_kwargs()
             )
             return r.returncode == 0 and 'version' in r.stdout
         except (OSError, subprocess.SubprocessError):
@@ -302,7 +373,7 @@ class FFmpegManager:
             r = subprocess.run(
                 [self.ffmpeg_path, '-version'], capture_output=True, text=True,
                 encoding='utf-8', errors='replace',
-                timeout=5, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=5, **pc.no_window_kwargs()
             )
             m = _VERSION_RE.search(r.stdout)
             return m.group(1) if m else 'unknown'
@@ -355,7 +426,7 @@ class FFmpegManager:
         """
         encoders_output = self._list_encoders()
         failures: dict = {}
-        for gpu_type, encoders, hwaccel in _GPU_CANDIDATES:
+        for gpu_type, encoders, hwaccel in _gpu_candidates():
             encoder = next((e for e in encoders if e in encoders_output), None)
             if not encoder:
                 continue
@@ -408,8 +479,12 @@ class FFmpegManager:
             logger.info(status.message)
             return status
 
+        # 把「真实硬件厂商」映射到「候选编码器厂商」
+        # （macOS 无论芯片厂商都走 VideoToolbox；Linux 的 AMD/Intel 走 VAAPI）
+        candidate_type = self._match_candidate_type(hw_type, failures)
+
         # 情况 B：识别到显卡，但没有与之匹配的硬件编码器
-        if hw_type not in failures:
+        if candidate_type is None:
             label = hw_name or _GPU_VENDOR_LABELS.get(hw_type, hw_type.upper())
             status = GPUStatus(
                 hardware_type=hw_type,
@@ -424,7 +499,7 @@ class FFmpegManager:
             return status
 
         # 情况 C：有硬件编码器但实测失败 → 归类原因（用与真实硬件匹配的那条）
-        gpu_type = hw_type
+        gpu_type = candidate_type
         encoder, detail = failures[gpu_type]
         reason, required = self._classify_gpu_failure(encoder, detail)
         vendor = _GPU_VENDOR_LABELS.get(gpu_type, gpu_type.upper())
@@ -444,13 +519,43 @@ class FFmpegManager:
         logger.warning(f"{status.message}\n{status.advice}")
         return status
 
+    @staticmethod
+    def _match_candidate_type(hardware_type: Optional[str], failures: dict) -> Optional[str]:
+        """把探测到的真实硬件厂商映射到候选编码器厂商
+
+        - Windows：厂商一一对应（NVIDIA/AMD/Intel）；
+        - macOS：任何芯片（Apple Silicon 或 Intel Mac 的 AMD 独显）都由
+          VideoToolbox 编码 → 映射到 ``apple``；
+        - Linux：NVIDIA 走 NVENC，AMD/Intel 走 VAAPI（Intel 若同时有 QSV 候选，
+          优先与硬件同名的 ``intel``）。
+
+        Args:
+            hardware_type: 探测到的硬件厂商（可能为 None）
+            failures: 已实测失败的候选（键为候选厂商）
+
+        Returns:
+            Optional[str]: 匹配到的候选厂商；没有可匹配项时返回 None
+        """
+        if not hardware_type:
+            return None
+        if hardware_type in failures:
+            return hardware_type
+        if pc.IS_MACOS:
+            return 'apple' if 'apple' in failures else None
+        if pc.IS_LINUX:
+            if hardware_type == 'intel' and 'intel' in failures:
+                return 'intel'
+            if hardware_type in ('amd', 'intel') and 'vaapi' in failures:
+                return 'vaapi'
+        return None
+
     def _list_encoders(self) -> str:
         """读取 ffmpeg -encoders 输出（失败返回空串）"""
         try:
             r = subprocess.run(
                 [self.ffmpeg_path, '-encoders'], capture_output=True,
                 text=True, encoding='utf-8', errors='replace',
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=10, **pc.no_window_kwargs()
             )
             return r.stdout or ''
         except (OSError, subprocess.SubprocessError):
@@ -472,42 +577,69 @@ class FFmpegManager:
 
     @staticmethod
     def _build_advice(status: GPUStatus, display: str, vendor: str) -> str:
-        """按原因码生成可执行的中文建议（多行）"""
+        """按原因码生成可执行的中文建议（多行，按平台给不同操作）"""
         reason = status.reason
         driver = status.driver_version
         driver_text = f'（当前驱动 {driver}）' if driver else ''
+        ffmpeg_name = 'ffmpeg.exe' if pc.IS_WINDOWS else 'ffmpeg'
         if reason == GPU_DRIVER_TOO_OLD:
             req = status.required_version or '最新版本'
             lines = [
                 f'当前 FFmpeg 的 {vendor} 硬件编码需要驱动 {req} 或更新版本，'
                 f'本机显卡驱动过旧{driver_text}。',
-                '解决办法一：到显卡厂商官网更新显卡驱动（推荐），更新后重启本程序。',
-                '解决办法二：改用 7.x 及更早版本的 FFmpeg（其硬件编码兼容旧驱动），'
-                '把 FFMPEG_PATH 环境变量指向该 ffmpeg.exe 后重启程序。',
-                '在修复前程序会自动使用 CPU 编码，转换仍可正常完成（只是较慢）。',
             ]
+            if pc.IS_MACOS:
+                lines.append('请更新 macOS 到最新版本后重启本程序（显卡驱动随系统版本发布）。')
+            elif pc.IS_LINUX:
+                lines.append('请更新 NVIDIA 官方显卡驱动后重启本程序。')
+            else:
+                lines.append('解决办法一：到显卡厂商官网更新显卡驱动（推荐），更新后重启本程序。')
+            lines.append(
+                '解决办法二：改用 7.x 及更早版本的 FFmpeg（其硬件编码兼容旧驱动），'
+                f'把 FFMPEG_PATH 环境变量指向该 {ffmpeg_name} 后重启程序。')
+            lines.append('在修复前程序会自动使用 CPU 编码，转换仍可正常完成（只是较慢）。')
         elif reason == GPU_DRIVER_MISSING:
             lines = [
                 f'本机识别到 {display}，但 {vendor} 驱动未安装或加载失败{driver_text}。',
-                '请安装/重装显卡驱动后重启本程序；修复前将使用 CPU 编码。',
             ]
+            if pc.IS_MACOS:
+                lines.append('请更新 macOS 到最新版本后重启本程序；修复前将使用 CPU 编码。')
+            elif pc.IS_LINUX:
+                lines.append(
+                    '请安装/更新显卡驱动（NVIDIA 官方驱动或 Mesa）后重启本程序；'
+                    '修复前将使用 CPU 编码。')
+            else:
+                lines.append('请安装/重装显卡驱动后重启本程序；修复前将使用 CPU 编码。')
         elif reason == GPU_RUNTIME_MISSING:
             lines = [
                 f'本机识别到 {display}，但硬件编码运行库缺失或驱动异常{driver_text}。',
-                '请更新显卡驱动（AMD Adrenalin / Intel 显卡驱动）后重启本程序；'
-                '修复前将使用 CPU 编码。',
             ]
+            if pc.IS_MACOS:
+                lines.append('请更新 macOS 到最新版本后重启本程序；修复前将使用 CPU 编码。')
+            elif pc.IS_LINUX:
+                lines.append(
+                    '请安装/更新 VAAPI 运行库（libva、intel-media-va-driver 或 '
+                    'mesa-va-drivers）与显卡驱动后重启本程序；修复前将使用 CPU 编码。')
+            else:
+                lines.append(
+                    '请更新显卡驱动（AMD Adrenalin / Intel 显卡驱动）后重启本程序；'
+                    '修复前将使用 CPU 编码。')
         elif reason == GPU_ENCODER_MISSING:
             lines = [
                 f'本机识别到 {display}，但当前 FFmpeg 未编译对应的硬件编码器。',
-                '请换用包含 nvenc/amf/qsv 的 FFmpeg 构建，或设置 FFMPEG_PATH 指向本机 FFmpeg；'
-                '修复前将使用 CPU 编码。',
+                f'请换用包含 {_hardware_encoder_family()} 的 FFmpeg 构建，'
+                '或设置 FFMPEG_PATH 指向本机 FFmpeg；修复前将使用 CPU 编码。',
             ]
         else:
             lines = [
                 f'本机识别到 {display}，但硬件编码实测失败{driver_text}。',
-                '请更新显卡驱动后重启程序；若仍然失败，可关闭 GPU 加速改用 CPU 编码。',
             ]
+            if pc.IS_MACOS:
+                lines.append('请更新 macOS 到最新版本后重启程序；'
+                             '若仍然失败，可关闭 GPU 加速改用 CPU 编码。')
+            else:
+                lines.append('请更新显卡驱动后重启程序；'
+                             '若仍然失败，可关闭 GPU 加速改用 CPU 编码。')
         if status.detail:
             first = status.detail.strip().splitlines()
             if first:
@@ -518,29 +650,44 @@ class FFmpegManager:
     def _classify_gpu_failure(encoder: str, detail: str) -> Tuple[str, str]:
         """把 FFmpeg 实测失败输出归类成原因码，并提取要求的最低驱动版本
 
+        关键词覆盖 Windows（NVENC / AMF / QSV）与 POSIX
+        （VAAPI / libva / VideoToolbox），无法归类时返回实测失败。
+
         Returns:
             Tuple[str, str]: (原因码, 要求的最低驱动版本或空串)
         """
         text = detail or ''
         low = text.lower()
+        encoder_low = (encoder or '').lower()
         required = ''
         m = re.search(r'minimum required nvidia driver for nvenc is\s*([\d.]+)', text, re.IGNORECASE)
         if m:
             required = m.group(1).rstrip('.')
         if 'nvenc api version' in low or required or 'minimum required nvidia driver' in low:
             return GPU_DRIVER_TOO_OLD, required
-        if 'nvcuda' in low or 'cannot load nvcuda' in low:
+        if 'nvcuda' in low or 'cannot load nvcuda' in low or 'libcuda' in low:
             return GPU_DRIVER_MISSING, ''
-        if 'amfrt64' in low or ('amf' in encoder.lower() and 'dll' in low):
+        if 'amfrt64' in low or ('amf' in encoder_low and 'dll' in low):
             return GPU_RUNTIME_MISSING, ''
-        if 'mfx' in low or 'libvpl' in low or 'qsv' in encoder.lower():
+        if 'mfx' in low or 'libvpl' in low or 'qsv' in encoder_low:
             return GPU_RUNTIME_MISSING, ''
+        # Linux VAAPI：libva 运行库缺失 / 没有 VA 设备 / 驱动不支持硬件编码
+        if ('vaapi' in encoder_low or 'vaapi' in low or 'libva' in low
+                or 'va display' in low or 'vainitialize' in low):
+            return GPU_RUNTIME_MISSING, ''
+        # macOS VideoToolbox：系统框架无法创建编码会话（系统版本/驱动状态异常）
+        if ('videotoolbox' in encoder_low or 'videotoolbox' in low
+                or 'vtcompressionsession' in low):
+            return GPU_VERIFY_FAILED, ''
         return GPU_VERIFY_FAILED, ''
 
-    # ── 硬件探测（nvidia-smi / WMI） ──
+    # ── 硬件探测（nvidia-smi / WMI / system_profiler / lspci） ──
 
     def _probe_gpu_hardware(self) -> Tuple[Optional[str], str, str]:
         """探测本机真实显卡（即使驱动过旧也能识别型号）
+
+        Windows 用 WMI（PowerShell/CIM + wmic 兜底）；Linux 用 nvidia-smi +
+        lspci；macOS 用 ``system_profiler``。任何探测失败都只返回空结构。
 
         Returns:
             Tuple[Optional[str], str, str]: (厂商, 显卡型号, 驱动版本)
@@ -548,10 +695,13 @@ class FFmpegManager:
         name, driver = self._probe_nvidia_smi()
         if name:
             return 'nvidia', name, driver
-        adapters = self._probe_wmi_adapters()
-        for vendor in ('nvidia', 'amd', 'intel'):
+        adapters = self._probe_adapters()
+        for vendor in _hardware_vendor_order():
             for adapter_name, adapter_driver in adapters:
                 if _vendor_of(adapter_name) == vendor:
+                    if pc.IS_MACOS:
+                        # macOS 无论芯片厂商都由 VideoToolbox 编码
+                        return 'apple', adapter_name, adapter_driver
                     return vendor, adapter_name, adapter_driver
         return None, '', ''
 
@@ -561,21 +711,52 @@ class FFmpegManager:
             name, driver = self._probe_nvidia_smi()
             if name:
                 return name, driver
-        for adapter_name, adapter_driver in self._probe_wmi_adapters():
+        adapters = self._probe_adapters()
+        if vendor == 'apple':
+            # macOS：任意一块真实显示芯片都足以说明 VideoToolbox 的硬件来源
+            for adapter_name, adapter_driver in adapters:
+                return adapter_name, adapter_driver
+            return '', ''
+        if vendor == 'vaapi':
+            # VAAPI 不限定厂商：AMD / Intel 都可以，取第一块非虚拟显示适配器
+            for adapter_name, adapter_driver in adapters:
+                if _vendor_of(adapter_name) in ('amd', 'intel'):
+                    return adapter_name, adapter_driver
+            for adapter_name, adapter_driver in adapters:
+                return adapter_name, adapter_driver
+            return '', ''
+        for adapter_name, adapter_driver in adapters:
             if _vendor_of(adapter_name) == vendor:
                 return adapter_name, adapter_driver
         return '', ''
 
+    def _probe_adapters(self) -> List[Tuple[str, str]]:
+        """按平台枚举显示适配器（型号, 驱动版本）；探测失败返回空列表"""
+        if pc.IS_MACOS:
+            return self._probe_macos_adapters()
+        if pc.IS_LINUX:
+            return self._probe_lspci_adapters()
+        return self._probe_wmi_adapters()
+
     def _probe_nvidia_smi(self) -> Tuple[str, str]:
         """通过 nvidia-smi 读取显卡型号与驱动版本（不可用时返回空串）"""
         exe = shutil.which('nvidia-smi')
-        if not exe:
+        if not exe and pc.IS_WINDOWS:
             exe = shutil.which('nvidia-smi.exe')
         if not exe:
-            candidates = [
-                Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32' / 'nvidia-smi.exe',
-                Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'NVIDIA Corporation' / 'NVSMI' / 'nvidia-smi.exe',
-            ]
+            if pc.IS_WINDOWS:
+                candidates = [
+                    Path(os.environ.get('SystemRoot', 'C:/Windows')) / 'System32' / 'nvidia-smi.exe',
+                    Path(os.environ.get('ProgramFiles', 'C:/Program Files'))
+                    / 'NVIDIA Corporation' / 'NVSMI' / 'nvidia-smi.exe',
+                ]
+            else:
+                # Linux 常见位置（nvidia 驱动包 / 容器内）；macOS 没有 nvidia-smi
+                candidates = [
+                    Path('/usr/bin/nvidia-smi'),
+                    Path('/usr/local/bin/nvidia-smi'),
+                    Path('/usr/local/nvidia/bin/nvidia-smi'),
+                ]
             exe = next((str(p) for p in candidates if p.exists()), None)
         if not exe:
             return '', ''
@@ -583,7 +764,7 @@ class FFmpegManager:
             r = subprocess.run(
                 [exe, '--query-gpu=name,driver_version', '--format=csv,noheader'],
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
-                timeout=8, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=8, **pc.no_window_kwargs()
             )
             if r.returncode != 0:
                 logger.debug(f"nvidia-smi 不可用: {(r.stderr or '').strip()[:200]}")
@@ -606,7 +787,7 @@ class FFmpegManager:
 
         仅 Windows 有效；PowerShell/CIM 都不可用时返回空列表。
         """
-        if os.name != 'nt':
+        if not pc.IS_WINDOWS:
             return []
         raw = self._run_powershell(
             'Get-CimInstance Win32_VideoController | '
@@ -648,6 +829,109 @@ class FFmpegManager:
                 adapters.append((name, driver))
         return adapters
 
+    def _probe_macos_adapters(self) -> List[Tuple[str, str]]:
+        """macOS：用 ``system_profiler SPDisplaysDataType -json`` 解析显示芯片
+
+        macOS 的显卡驱动随系统版本发布，没有独立的驱动版本号，因此
+        ``driver_version`` 用系统版本（如 ``14.5``）代替。
+
+        Returns:
+            List[Tuple[str, str]]: (芯片型号, 驱动/系统版本)；失败返回空列表
+        """
+        exe = shutil.which('system_profiler')
+        if not exe and Path('/usr/sbin/system_profiler').exists():
+            # GUI 进程的 PATH 可能不含 /usr/sbin
+            exe = '/usr/sbin/system_profiler'
+        if not exe:
+            return []
+        try:
+            r = subprocess.run(
+                [exe, 'SPDisplaysDataType', '-json'],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=15, **pc.no_window_kwargs()
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if r.returncode != 0 or not r.stdout:
+            logger.debug(f"system_profiler 探测显卡失败: {(r.stderr or '').strip()[:200]}")
+            return []
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            return []
+        items = data.get('SPDisplaysDataType') if isinstance(data, dict) else None
+        if isinstance(items, dict):
+            items = [items]
+        if not isinstance(items, list):
+            return []
+        try:
+            system_version = platform.mac_ver()[0]
+        except (OSError, ValueError):
+            system_version = ''
+        adapters: List[Tuple[str, str]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            name = ''
+            for key in ('sppci_model', 'spdisplays_chipset_model', '_name', 'spdisplays_vendor'):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    name = value.strip()
+                    break
+            driver = ''
+            for key in ('spdisplays_driver_version', 'sppci_driver_version', 'spdisplays_driver'):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    driver = value.strip()
+                    break
+            driver = driver or system_version
+            if name and not _VIRTUAL_ADAPTER_RE.search(name):
+                adapters.append((name, driver))
+        return adapters
+
+    def _probe_lspci_adapters(self) -> List[Tuple[str, str]]:
+        """Linux：用 ``lspci -nn`` 枚举显示控制器（型号, 空驱动版本）
+
+        驱动版本只有 NVIDIA 能通过 nvidia-smi 拿到，其它厂商留空。
+
+        Returns:
+            List[Tuple[str, str]]: (型号, '')；没有 lspci 时返回空列表
+        """
+        exe = shutil.which('lspci')
+        if not exe and Path('/usr/bin/lspci').exists():
+            exe = '/usr/bin/lspci'
+        if not exe:
+            return []
+        try:
+            r = subprocess.run(
+                [exe, '-nn'],
+                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                timeout=10, **pc.no_window_kwargs()
+            )
+        except (OSError, subprocess.SubprocessError):
+            return []
+        if r.returncode != 0:
+            logger.debug(f"lspci 探测显卡失败: {(r.stderr or '').strip()[:200]}")
+            return []
+        adapters: List[Tuple[str, str]] = []
+        display_kinds = ('vga compatible controller', '3d controller', 'display controller')
+        for line in (r.stdout or '').splitlines():
+            low = line.lower()
+            if not any(kind in low for kind in display_kinds):
+                # 跳过 USB / 音频等其它 PCI 控制器
+                continue
+            match = re.search(
+                r'controller\s*(?:\[[0-9a-f]{4}\])?\s*:\s*(.+)$', line, re.IGNORECASE)
+            if not match:
+                continue
+            name = re.sub(r'\s*\[[0-9a-f]{4}:[0-9a-f]{4}\]', '',
+                          match.group(1), flags=re.IGNORECASE)
+            name = re.sub(r'\s*\(rev [0-9a-f]+\)\s*$', '', name, flags=re.IGNORECASE)
+            name = name.strip()
+            if name and not _VIRTUAL_ADAPTER_RE.search(name):
+                adapters.append((name, ''))
+        return adapters
+
     def _run_wmic(self) -> str:
         """wmic 兜底（旧系统/精简系统仍可用）"""
         try:
@@ -655,7 +939,7 @@ class FFmpegManager:
                 ['wmic', 'path', 'win32_VideoController', 'get',
                  'Name,DriverVersion', '/format:csv'],
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=10, **pc.no_window_kwargs()
             )
             return r.stdout or ''
         except (OSError, subprocess.SubprocessError):
@@ -670,7 +954,7 @@ class FFmpegManager:
             r = subprocess.run(
                 [exe, '-NoProfile', '-NonInteractive', '-Command', command],
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
-                timeout=15, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=15, **pc.no_window_kwargs()
             )
             if r.returncode != 0:
                 logger.debug(f"PowerShell 探测显卡失败: {(r.stderr or '').strip()[:200]}")
@@ -686,18 +970,25 @@ class FFmpegManager:
 
         测试帧必须 >= 128x128：NVENC 对 H.264/HEVC/AV1 有最小帧尺寸下限，
         64x64 会报 "Frame Dimension less than the minimum supported value"。
+        VAAPI 走带 ``-vaapi_device`` + ``hwupload`` 的专用实测。
         """
         return self._verify_gpu_encoder_detail(encoder)[0]
 
     def _verify_gpu_encoder_detail(self, encoder: str) -> Tuple[bool, str]:
-        """实测硬件编码器；失败时返回 FFmpeg 的错误输出（前 4 行）用于归类原因"""
+        """实测硬件编码器（1 帧 lavfi）；失败时返回 FFmpeg 错误输出用于归类原因
+
+        VAAPI 编码器必须把软件帧上传到 VA 设备（``-vaapi_device`` + ``hwupload``），
+        否则任何机器上都会失败，因此单独走 :meth:`_verify_vaapi_encoder`。
+        """
+        if (encoder or '').lower().endswith('_vaapi'):
+            return self._verify_vaapi_encoder(encoder)
         try:
             r = subprocess.run(
                 [self.ffmpeg_path, '-hide_banner', '-loglevel', 'error',
                  '-f', 'lavfi', '-i', 'color=size=256x256:rate=1:duration=1',
                  '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'],
                 capture_output=True, text=True, encoding='utf-8', errors='replace',
-                timeout=10, creationflags=subprocess.CREATE_NO_WINDOW
+                timeout=10, **pc.no_window_kwargs()
             )
             if r.returncode == 0:
                 return True, ''
@@ -707,6 +998,43 @@ class FFmpegManager:
         except (OSError, subprocess.SubprocessError) as e:
             logger.debug(f"GPU 编码器实测异常 {encoder}: {e}")
             return False, str(e)
+
+    def _verify_vaapi_encoder(self, encoder: str) -> Tuple[bool, str]:
+        """实测 VAAPI 编码器：逐个渲染节点尝试 1 帧 hwupload 编码
+
+        没有 ``/dev/dri/renderD*`` 说明系统没有可用的 VA 设备（常见于容器或
+        未安装显卡驱动），返回的错误文本会被 :meth:`_classify_gpu_failure`
+        归类为运行库/驱动缺失，并回退 CPU 编码。
+
+        Args:
+            encoder: VAAPI 编码器名（如 ``h264_vaapi``）
+
+        Returns:
+            Tuple[bool, str]: (是否可用, 失败时的 FFmpeg 错误输出)
+        """
+        devices = vaapi_devices()
+        if not devices:
+            return False, 'no VA display found（未找到 /dev/dri/renderD128）'
+        last_detail = ''
+        for device in devices:
+            try:
+                r = subprocess.run(
+                    [self.ffmpeg_path, '-hide_banner', '-loglevel', 'error',
+                     '-vaapi_device', device,
+                     '-f', 'lavfi', '-i', 'color=size=256x256:rate=1:duration=1',
+                     '-vf', 'format=nv12,hwupload',
+                     '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'],
+                    capture_output=True, text=True, encoding='utf-8', errors='replace',
+                    timeout=10, **pc.no_window_kwargs()
+                )
+            except (OSError, subprocess.SubprocessError) as e:
+                last_detail = str(e)
+                continue
+            if r.returncode == 0:
+                return True, ''
+            last_detail = '\n'.join((r.stderr or '').strip().splitlines()[:4])
+            logger.debug(f"VAAPI 编码器实测失败 {encoder} ({device}): {last_detail}")
+        return False, last_detail
 
     @property
     def hwaccel(self) -> Optional[str]:

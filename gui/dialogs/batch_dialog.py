@@ -16,6 +16,7 @@ from core.options import ConvertOptions
 from core.converter import MediaConverter
 from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core.validators import validate_output_dir
+from core import platform_compat as pc
 from gui import design as D
 from gui.theme import format_log_html
 from gui.workers.convert_worker import BatchWorker
@@ -26,7 +27,16 @@ _IMAGE_FORMATS = ["jpg", "png", "webp", "bmp"]
 _AUDIO_FORMATS = ["mp3", "wav", "aac", "flac", "ogg", "m4a"]
 _FORMATS_BY_TYPE = {'video': _VIDEO_FORMATS, 'image': _IMAGE_FORMATS, 'audio': _AUDIO_FORMATS}
 
-_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*]')
+#: Windows 文件名非法字符（含 NUL）
+_WINDOWS_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00]')
+#: POSIX 只禁止路径分隔符 ``/`` 与 NUL；``:`` ``*`` ``?`` 等都是合法字符
+_POSIX_INVALID_FILENAME_RE = re.compile(r'[/\x00]')
+#: Windows 保留设备名（带扩展名同样非法，如 ``CON.txt``）
+_WINDOWS_RESERVED_NAMES = frozenset(
+    ['CON', 'PRN', 'AUX', 'NUL']
+    + [f'COM{i}' for i in range(1, 10)]
+    + [f'LPT{i}' for i in range(1, 10)]
+)
 
 
 def _input_media_type(ext: str) -> str:
@@ -38,9 +48,21 @@ def _input_media_type(ext: str) -> str:
 
 
 def _safe_name_part(s: str) -> str:
-    """把路径/名称片段清洗为合法、无穿越风险的文件名组件。"""
-    s = _INVALID_FILENAME_RE.sub('_', s)
-    s = s.replace('..', '_')
+    """把路径/名称片段清洗为合法、无穿越风险的文件名组件。
+
+    Windows：替换非法字符、给保留设备名（CON/PRN/AUX/NUL/COM1-9/LPT1-9）加
+    下划线前缀、去掉结尾空格与点；其它平台只禁止 ``/`` 与 NUL —— ``:``、
+    ``*``、``?`` 在 Linux/macOS 上是合法文件名字符，不应被改写。
+    """
+    if pc.IS_WINDOWS:
+        s = _WINDOWS_INVALID_FILENAME_RE.sub('_', s)
+        s = s.replace('..', '_')
+        s = s.strip(' ._')
+        if s.split('.')[0].strip().upper() in _WINDOWS_RESERVED_NAMES:
+            s = f'_{s}'
+        return s or 'file'
+    s = _POSIX_INVALID_FILENAME_RE.sub('_', s)
+    s = s.replace('..', '_')     # 穿越风险在所有平台都要消除
     s = s.strip(' ._')
     return s or 'file'
 
@@ -109,20 +131,20 @@ class BatchDialog(QDialog):
         btn_row = QHBoxLayout()
         btn_row.setSpacing(D.SPACE_SM)
         self.btn_add = QPushButton("添加文件")
-        self.btn_add.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_add, D.H_BUTTON)
         self.btn_add.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add.clicked.connect(self._add_files)
         self.btn_add_folder = QPushButton("添加文件夹")
-        self.btn_add_folder.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_add_folder, D.H_BUTTON)
         self.btn_add_folder.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_add_folder.clicked.connect(self._add_folder)
         self.btn_remove = QPushButton("移除选中")
-        self.btn_remove.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_remove, D.H_BUTTON)
         self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove.clicked.connect(self._remove_selected)
         self.btn_clear = QPushButton("清空")
         self.btn_clear.setObjectName("dangerBtn")
-        self.btn_clear.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_clear, D.H_BUTTON)
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(self._clear_all)
         btn_row.addWidget(self.btn_add)
@@ -145,7 +167,7 @@ class BatchDialog(QDialog):
         self.spin_workers = QSpinBox()
         self.spin_workers.setRange(1, 4)
         self.spin_workers.setValue(2)
-        self.spin_workers.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.spin_workers, D.H_INPUT)
         self.spin_workers.setMinimumWidth(72)
         row1.addWidget(self.spin_workers)
 
@@ -165,11 +187,11 @@ class BatchDialog(QDialog):
         self.input_template.setToolTip(
             "可用变量: {原名} {格式} {序号} {日期} {原路径}"
         )
-        self.input_template.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_template, D.H_INPUT)
         row2.addWidget(self.input_template, 1)
 
         self.btn_batch_output = QPushButton("输出目录…")
-        self.btn_batch_output.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_batch_output, D.H_BUTTON)
         self.btn_batch_output.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_batch_output.clicked.connect(self._select_batch_output)
         row2.addWidget(self.btn_batch_output)
@@ -219,17 +241,17 @@ class BatchDialog(QDialog):
         action_row.setSpacing(D.SPACE_SM)
         self.btn_start = QPushButton("开始批量转换")
         self.btn_start.setObjectName("primaryBtn")
-        self.btn_start.setFixedHeight(D.H_BUTTON_PRIMARY)
+        D.apply_control_height(self.btn_start, D.H_BUTTON_PRIMARY)
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.clicked.connect(self._start_batch)
         self.btn_cancel = QPushButton("取消")
-        self.btn_cancel.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_cancel, D.H_BUTTON)
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_cancel.clicked.connect(self._cancel_batch)
         self.btn_close = QPushButton("关闭")
         self.btn_close.setObjectName("ghostBtn")
-        self.btn_close.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_close, D.H_BUTTON)
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_close.clicked.connect(self.close)
         action_row.addStretch()

@@ -1,17 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""FFmpeg 来源探测与自动安装（本机优先，内置兜底）
+"""FFmpeg 来源探测与安装指引（本机优先，内置兜底）
 
 获取优先级（从高到低）：
 
 1. 显式配置的 ``FFMPEG_PATH`` 环境变量（便于自定义路径与测试）；
-2. **本机已安装**的 FFmpeg：``PATH``、WinGet Links / WinGet 包目录、
-   Scoop shims、Chocolatey bin、``C:\\ffmpeg\\bin`` 等常见位置；
+2. **本机已安装**的 FFmpeg：``PATH`` 与各平台常见位置
+   （Windows：WinGet Links / WinGet 包目录 / Scoop / Chocolatey / ``C:\\ffmpeg\\bin``；
+   macOS：``/opt/homebrew/bin``、``/usr/local/bin``、MacPorts；
+   Linux：``/usr/bin``、``/usr/local/bin``、``/snap/bin`` 等，
+   具体目录见 :func:`core.platform_compat.system_ffmpeg_dirs`）；
 3. **打包内置**的 FFmpeg：程序目录、``ffmpeg/`` 子目录、PyInstaller
    ``_MEIPASS``（GUI 与 TUI 打包产物都适用）；
-4. 以上都没有 → 询问用户是否用 ``winget`` 自动安装
-   （:func:`should_prompt_install`，**只询问一次**，状态持久化在
-   ``history/ffmpeg_setup.json``）。
+4. 以上都没有 → **Windows** 询问是否用 ``winget`` 自动安装；macOS / Linux
+   只给出包管理器安装命令提示（``brew install ffmpeg`` / ``sudo apt install ffmpeg`` 等）。
+   询问**只弹一次**，状态持久化在 ``history/ffmpeg_setup.json``。
 
 本模块只做业务，无 UI 依赖：TUI 弹窗与 GUI 对话框都只是调用这里的函数，
 安装过程中的输出通过 ``on_log`` 回调交给各自的日志面板。
@@ -27,13 +30,14 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
+from . import platform_compat as pc
 from .paths import history_dir, program_dir
 
 logger = logging.getLogger('MediaConverter')
 
-# Windows 下可执行名带后缀；其它平台仅用于兼容测试
-FFMPEG_EXE = 'ffmpeg.exe' if os.name == 'nt' else 'ffmpeg'
-FFPROBE_EXE = 'ffprobe.exe' if os.name == 'nt' else 'ffprobe'
+# 可执行名（Windows 带 .exe；其它平台不带），由跨平台兼容层统一提供
+FFMPEG_EXE = pc.FFMPEG_EXE
+FFPROBE_EXE = pc.FFPROBE_EXE
 
 # 本机安装源（优先）与打包内置源（兜底）
 SOURCE_ENV = 'env'
@@ -46,12 +50,19 @@ STATE_FILE_NAME = 'ffmpeg_setup.json'
 # winget 安装目标：Gyan.FFmpeg 是官方常用构建（含 ffmpeg.exe + ffprobe.exe）
 WINGET_PACKAGE_ID = 'Gyan.FFmpeg'
 WINGET_INSTALL_TIMEOUT = 1800
+
 # winget 安装完成前本进程的 PATH 不会更新；需直接探测这些目录
-WINGET_LINK_DIRS = (
-    Path(os.environ.get('LOCALAPPDATA', '')) / 'Microsoft' / 'WinGet' / 'Links',
-    Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'WinGet' / 'Links',
-)
-WINGET_PACKAGE_DIR = Path(os.environ.get('LOCALAPPDATA', '')) / 'Microsoft' / 'WinGet' / 'Packages'
+# （仅 Windows 有意义；其它平台保持空序列，避免拼出相对路径噪音）
+if pc.IS_WINDOWS:
+    WINGET_LINK_DIRS = (
+        Path(os.environ.get('LOCALAPPDATA', '')) / 'Microsoft' / 'WinGet' / 'Links',
+        Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'WinGet' / 'Links',
+    )
+    WINGET_PACKAGE_DIR = (Path(os.environ.get('LOCALAPPDATA', ''))
+                          / 'Microsoft' / 'WinGet' / 'Packages')
+else:
+    WINGET_LINK_DIRS = ()
+    WINGET_PACKAGE_DIR = None
 
 
 def _is_ffmpeg_file(path: Path) -> bool:
@@ -112,45 +123,40 @@ def bundled_candidates() -> List[str]:
 
 def system_candidates() -> List[str]:
     """
-    本机已安装 FFmpeg 的候选路径（PATH + 各包管理器常见位置）
+    本机已安装 FFmpeg 的候选路径（PATH + 各平台包管理器常见位置）
 
     Returns:
         List[str]: 候选路径（按可信度排序）
     """
     candidates: List[str] = []
 
-    # PATH（最标准）
+    # PATH（最标准，三个平台通用）
     which = shutil.which('ffmpeg')
     if which:
         candidates.append(which)
-    if os.name == 'nt':
+    if pc.IS_WINDOWS:
         which_exe = shutil.which('ffmpeg.exe')
         if which_exe:
             candidates.append(which_exe)
 
-    # WinGet：links 与各版本包目录（安装后 PATH 未刷新时也能立刻找到）
-    for link_dir in WINGET_LINK_DIRS:
-        if str(link_dir):
-            candidates.append(str(link_dir / FFMPEG_EXE))
+    # 各平台常见安装目录（Windows: WinGet / Scoop / Chocolatey / C:\ffmpeg；
+    # macOS: Homebrew / MacPorts；Linux: /usr/bin /usr/local/bin /snap/bin …）
+    for directory in pc.system_ffmpeg_dirs():
+        candidates.append(str(directory / FFMPEG_EXE))
+
+    # WinGet：各版本包目录（只建包目录、没有 Links 时也能立刻找到）
     try:
-        if WINGET_PACKAGE_DIR.is_dir():
+        if WINGET_PACKAGE_DIR is not None and WINGET_PACKAGE_DIR.is_dir():
             for pattern in ('*/ffmpeg*/bin/' + FFMPEG_EXE, '*/*/bin/' + FFMPEG_EXE):
                 candidates.extend(str(p) for p in WINGET_PACKAGE_DIR.glob(pattern))
     except OSError:
         pass
 
-    # Scoop / Chocolatey / 常见手工安装目录
-    scoop = Path(os.environ.get('USERPROFILE', '')) / 'scoop' / 'shims' / FFMPEG_EXE
-    candidates.append(str(scoop))
-    candidates.append(str(Path('C:/ProgramData/chocolatey/bin') / FFMPEG_EXE))
-    candidates.append(str(Path('C:/ffmpeg/bin') / FFMPEG_EXE))
-    candidates.append(str(Path('C:/Program Files/ffmpeg/bin') / FFMPEG_EXE))
-
-    # 去重并保持顺序
+    # 去重并保持顺序（Windows 大小写不敏感，POSIX 保持原样比较）
     seen = set()
     unique: List[str] = []
     for candidate in candidates:
-        key = candidate.lower()
+        key = os.path.normcase(candidate)
         if key in seen:
             continue
         seen.add(key)
@@ -192,7 +198,7 @@ def candidate_paths() -> List[str]:
     seen = set()
     unique: List[str] = []
     for candidate in ordered:
-        key = candidate.lower()
+        key = os.path.normcase(candidate)
         if key in seen:
             continue
         seen.add(key)
@@ -222,7 +228,8 @@ def detect_ffmpeg() -> Dict:
     探测当前可用的 FFmpeg 及其来源（不执行 ffmpeg，仅检查文件存在）
 
     Returns:
-        Dict: ``path`` / ``source``（env/system/bundled/None）/ ``ffprobe`` / ``winget``
+        Dict: ``path`` / ``source``（env/system/bundled/None）/ ``ffprobe`` /
+        ``winget``（Windows 包管理器可用）/ ``install_hint``（是否有安装指引）
     """
     env_path = env_candidate()
     if env_path:
@@ -241,6 +248,7 @@ def detect_ffmpeg() -> Dict:
         'source': None,
         'ffprobe': shutil.which('ffprobe'),
         'winget': winget_available(),
+        'install_hint': install_hint_available(),
     }
 
 
@@ -260,6 +268,7 @@ def _describe(path: str, source: str) -> Dict:
         'source': source,
         'ffprobe': find_ffprobe_near(path),
         'winget': winget_available(),
+        'install_hint': install_hint_available(),
     }
 
 
@@ -270,9 +279,60 @@ def winget_available() -> bool:
     Returns:
         bool: True 表示可执行 ``winget``
     """
-    if os.name != 'nt':
+    if not pc.IS_WINDOWS:
         return False
     return shutil.which('winget') is not None
+
+
+def install_supported() -> bool:
+    """
+    是否支持「应用内自动安装」FFmpeg
+
+    仅 Windows + winget 支持（Linux/macOS 的 apt/brew 需要用户自己的
+    终端环境与 sudo 交互，程序内不代跑）。
+
+    Returns:
+        bool: True 表示可以一键自动安装
+    """
+    return pc.IS_WINDOWS and winget_available()
+
+
+def install_hint_available() -> bool:
+    """
+    是否有可展示给用户的安装指引（决定缺失 FFmpeg 时是否弹一次提示）
+
+    Windows 依赖 winget；macOS / Linux 总有包管理器命令或手动下载指引。
+
+    Returns:
+        bool: True 表示有指引可展示
+    """
+    if pc.IS_WINDOWS:
+        return winget_available()
+    return True
+
+
+def install_command_text() -> str:
+    """
+    可复制的 FFmpeg 安装命令（无包管理器时为空串）
+
+    Returns:
+        str: 形如 ``brew install ffmpeg`` / ``sudo apt-get install -y ffmpeg``
+    """
+    command = pc.ffmpeg_install_command()
+    return ' '.join(command)
+
+
+def install_hint(language: Optional[str] = None) -> str:
+    """
+    面向用户的 FFmpeg 安装提示（纯文本，供 GUI/TUI 展示）
+
+    Args:
+        language: ``zh`` / ``en``；默认取系统界面语言
+
+    Returns:
+        str: 提示文本
+    """
+    return pc.ffmpeg_install_hint(language or pc.user_language())
 
 
 def winget_install_command() -> List[str]:
@@ -325,7 +385,6 @@ def install_ffmpeg_via_winget(
 
     command = winget_install_command()
     log('执行: ' + ' '.join(command))
-    creationflags = getattr(subprocess, 'CREATE_NO_WINDOW', 0) if os.name == 'nt' else 0
     try:
         process = subprocess.Popen(
             command,
@@ -335,7 +394,7 @@ def install_ffmpeg_via_winget(
             text=True,
             encoding='utf-8',
             errors='replace',
-            creationflags=creationflags,
+            **pc.no_window_kwargs(),
         )
     except (OSError, ValueError) as exc:
         log(f'启动 winget 失败: {exc}')
@@ -441,9 +500,10 @@ def reset_prompt_state() -> None:
 
 def should_prompt_install() -> bool:
     """
-    是否需要询问用户用 winget 安装 FFmpeg
+    是否需要弹一次「FFmpeg 缺失」提示
 
-    条件：本机与内置都没有 FFmpeg、winget 可用、且从未询问过。
+    条件：本机与内置都没有 FFmpeg、有可展示的安装指引（Windows: winget；
+    macOS/Linux: 包管理器命令）、且从未询问过。
 
     Returns:
         bool: True 表示应该弹一次安装询问
@@ -451,21 +511,23 @@ def should_prompt_install() -> bool:
     detected = detect_ffmpeg()
     if detected.get('path'):
         return False
-    if not detected.get('winget'):
+    if not (detected.get('winget') or detected.get('install_hint')):
         return False
     return not bool(load_prompt_state().get('asked'))
 
 
 def describe_unavailable() -> str:
     """
-    没有 FFmpeg 时的排查提示（给 UI 显示）
+    没有 FFmpeg 时的排查提示（给 UI 显示，中文）
 
     Returns:
         str: 提示文本
     """
-    if os.name != 'nt':
-        return 'FFmpeg not found. Install ffmpeg from your package manager.'
-    if winget_available():
-        return ('FFmpeg not found. Install it with: '
-                f'winget install --id {WINGET_PACKAGE_ID} -e')
-    return 'FFmpeg not found. Put ffmpeg.exe next to the program, or install it manually.'
+    if pc.IS_WINDOWS:
+        if winget_available():
+            return ('未找到 FFmpeg，可执行：'
+                    f'winget install --id {WINGET_PACKAGE_ID} -e')
+        return ('未找到 FFmpeg。请把 ffmpeg.exe 放到程序目录，或用包管理器安装后设置 FFMPEG_PATH。')
+    hint = pc.ffmpeg_install_hint('zh')
+    return (f'{hint}\n也可把 ffmpeg 放到程序目录（或 ffmpeg/ 子目录），'
+            '或设置 FFMPEG_PATH 指向可执行文件。')

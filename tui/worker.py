@@ -22,12 +22,13 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
+from core import platform_compat as pc
 from core.constants import AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS
 from core.options import ConvertOptions
 from core.queue import ConversionQueue
 from core.validators import validate_output_dir
 
-from .i18n import t
+from .i18n import get_language, t
 
 logger = logging.getLogger('MediaConverter')
 
@@ -103,10 +104,9 @@ ROTATE_CHOICES: Tuple[Tuple[str, str, str], ...] = (
     ('270', '逆时针 90°（270°）', '90° counter-clockwise (270°)'),
 )
 
-# 阶段文案：(中文, English)
+# 阶段文案：(中文, English)；``install`` 阶段按平台单独生成（见 phase_label）
 _PHASE_LABELS: Dict[str, Tuple[str, str]] = {
     'init': ('正在初始化 FFmpeg…', 'Initializing FFmpeg…'),
-    'install': ('正在通过 winget 安装 FFmpeg…', 'Installing FFmpeg via winget…'),
     'probe': ('正在读取文件信息…', 'Reading file info…'),
     'convert': ('正在转换…', 'Converting…'),
     'batch': ('批量转换中…', 'Batch converting…'),
@@ -123,13 +123,20 @@ def phase_label(phase: str) -> str:
     返回阶段文案（中英成对）
 
     Args:
-        phase: 阶段标识（init / probe / convert / batch / crop / done …）
+        phase: 阶段标识（init / install / probe / convert / batch / crop …）
 
     Returns:
         str: 当前语言的阶段文案；未知阶段原样返回
     """
-    pair = _PHASE_LABELS.get(phase)
-    return t(pair[0], pair[1]) if pair else phase
+    key = str(phase or '')
+    if key == 'install':
+        # 只有 Windows 能应用内自动安装（winget）；其它平台不会进入该阶段，
+        # 但文案仍按平台区分，避免英文/中文界面出现不存在的 winget 说法。
+        if pc.IS_WINDOWS:
+            return t('正在通过 winget 安装 FFmpeg…', 'Installing FFmpeg via winget…')
+        return t('正在安装 FFmpeg…', 'Installing FFmpeg…')
+    pair = _PHASE_LABELS.get(key)
+    return t(pair[0], pair[1]) if pair else key
 
 
 # ---------------------------------------------------------------- GPU 状态文案
@@ -159,12 +166,42 @@ _GPU_SOFTWARE_MESSAGE: Tuple[str, str] = (
     'No usable GPU encoding detected; using CPU',
 )
 
-# 厂商 → (硬件编码家族名, 厂商展示名)
-_GPU_VENDORS: Dict[str, Tuple[str, str]] = {
-    'nvidia': ('NVENC', 'NVIDIA'),
-    'amd': ('AMF', 'AMD'),
-    'intel': ('QSV', 'Intel'),
+# 厂商 / 硬件类型 → (硬件编码家族名, 中文展示名, English 展示名)
+# core 的硬件探测会随平台扩展（macOS VideoToolbox、Linux VAAPI）；这里对
+# 已知厂商给出专有名词与中英成对标签，未列出的类型由 encoder 推导 / ``GPU``
+# 兜底，保证文案函数不会因为新硬件名而抛异常。
+# Windows 三种厂商的中英标签完全相同，文案逐字不变。
+_GPU_VENDORS: Dict[str, Tuple[str, str, str]] = {
+    'nvidia': ('NVENC', 'NVIDIA', 'NVIDIA'),
+    'amd': ('AMF', 'AMD', 'AMD'),
+    'intel': ('QSV', 'Intel', 'Intel'),
+    'apple': ('VideoToolbox', 'Apple (VideoToolbox)', 'Apple (VideoToolbox)'),
+    'videotoolbox': ('VideoToolbox', 'Apple (VideoToolbox)', 'Apple (VideoToolbox)'),
+    'vaapi': ('VAAPI', 'VAAPI 硬件编码', 'VAAPI hardware encoding'),
 }
+
+# 硬件编码器名 → 家族名与中英展示名（core.ffmpeg 的 encoder 字段）
+# 用途：硬件类型未知时优先按实际编码器给出可读标签（encoder 优先）。
+_GPU_ENCODER_FAMILIES: Dict[str, Tuple[str, str, str]] = {
+    'h264_videotoolbox': ('VideoToolbox', 'Apple (VideoToolbox)', 'Apple (VideoToolbox)'),
+    'hevc_videotoolbox': ('VideoToolbox', 'Apple (VideoToolbox)', 'Apple (VideoToolbox)'),
+    'h264_vaapi': ('VAAPI', 'VAAPI 硬件编码', 'VAAPI hardware encoding'),
+    'hevc_vaapi': ('VAAPI', 'VAAPI 硬件编码', 'VAAPI hardware encoding'),
+    'av1_vaapi': ('VAAPI', 'VAAPI 硬件编码', 'VAAPI hardware encoding'),
+    'h264_nvenc': ('NVENC', 'NVIDIA', 'NVIDIA'),
+    'hevc_nvenc': ('NVENC', 'NVIDIA', 'NVIDIA'),
+    'av1_nvenc': ('NVENC', 'NVIDIA', 'NVIDIA'),
+    'h264_amf': ('AMF', 'AMD', 'AMD'),
+    'hevc_amf': ('AMF', 'AMD', 'AMD'),
+    'av1_amf': ('AMF', 'AMD', 'AMD'),
+    'h264_qsv': ('QSV', 'Intel', 'Intel'),
+    'hevc_qsv': ('QSV', 'Intel', 'Intel'),
+    'av1_qsv': ('QSV', 'Intel', 'Intel'),
+}
+
+# 系统级硬件编码（macOS VideoToolbox / Linux VAAPI）：没有可单独更新的
+# 「显卡驱动」，给用户的是系统升级 / 驱动栈安装建议。
+_GPU_SYSTEM_HW_TYPES = ('apple', 'videotoolbox', 'vaapi')
 
 # 识别不出具体厂商时的显卡展示名
 _GPU_GENERIC_NAME = 'GPU'
@@ -218,9 +255,37 @@ def _gpu_text(status: Dict, key: str) -> str:
     return str(value).strip()
 
 
+def _gpu_display_pair(status: Dict) -> Tuple[str, str]:
+    """
+    显卡展示名的中英成对文案：真实型号 → 厂商标签 → encoder 家族 → 'GPU'
+
+    core 的 ``GPUStatus`` 会随平台给出新的 ``hardware_type``（macOS ``apple``、
+    Linux ``vaapi``）。这里对已知厂商给出中英成对标签；硬件类型未知时优先
+    按 ``encoder``（如 ``h264_videotoolbox`` / ``h264_vaapi``）推导，最后
+    兜底 ``GPU``，保证新平台与未来硬件都不会出现空白或异常。
+
+    Args:
+        status: GPU 状态字典
+
+    Returns:
+        Tuple[str, str]: (中文展示名, English 展示名)
+    """
+    name = _gpu_text(status, 'hardware_name')
+    if name:
+        return (name, name)
+    vendor = _GPU_VENDORS.get(_gpu_text(status, 'hardware_type').lower())
+    if vendor is not None:
+        return (vendor[1], vendor[2])
+    # 硬件类型未知 / 未来平台：优先按实际编码器给标签（encoder 优先）
+    family = _GPU_ENCODER_FAMILIES.get(_gpu_text(status, 'encoder').lower())
+    if family is not None:
+        return (family[1], family[2])
+    return (_GPU_GENERIC_NAME, _GPU_GENERIC_NAME)
+
+
 def _gpu_display_name(status: Dict) -> str:
     """
-    显卡展示名：真实型号 → 厂商名 → 'GPU'
+    显卡展示名（中文优先，保留旧调用语义）
 
     Args:
         status: GPU 状态字典
@@ -228,13 +293,21 @@ def _gpu_display_name(status: Dict) -> str:
     Returns:
         str: 可用于界面的显卡名称
     """
-    name = _gpu_text(status, 'hardware_name')
-    if name:
-        return name
-    vendor = _GPU_VENDORS.get(_gpu_text(status, 'hardware_type').lower())
-    if vendor is not None:
-        return vendor[1]
-    return _GPU_GENERIC_NAME
+    return _gpu_display_pair(status)[0]
+
+
+def gpu_display_label(status: Optional[Dict]) -> str:
+    """
+    当前界面语言的显卡展示名（供 App 的阶段文案复用）
+
+    Args:
+        status: GPU 状态字典（``GPUStatus.as_dict()``）
+
+    Returns:
+        str: 展示名；输入非法时返回 ``GPU``
+    """
+    zh, en = _gpu_display_pair(_gpu_dict(status))
+    return t(zh, en)
 
 
 def gpu_reason_pair(reason: str) -> Tuple[str, str]:
@@ -270,18 +343,82 @@ def gpu_status_message(status: Optional[Dict]) -> Tuple[str, str]:
     if not data:
         return _GPU_SOFTWARE_MESSAGE
 
-    name = _gpu_display_name(data)
+    name_zh, name_en = _gpu_display_pair(data)
     if bool(data.get('usable')):
-        return (f'GPU 加速: {name}', f'GPU acceleration: {name}')
+        return (f'GPU 加速: {name_zh}', f'GPU acceleration: {name_en}')
 
     if _gpu_text(data, 'hardware_type'):
         reason_zh, reason_en = gpu_reason_pair(_gpu_text(data, 'reason'))
         return (
-            f'检测到 {name}，但硬件编码不可用：{reason_zh}。已改用 CPU 编码',
-            f'Detected {name}, but hardware encoding is unavailable: {reason_en}. '
+            f'检测到 {name_zh}，但硬件编码不可用：{reason_zh}。已改用 CPU 编码',
+            f'Detected {name_en}, but hardware encoding is unavailable: {reason_en}. '
             f'Falling back to CPU encoding',
         )
     return _GPU_SOFTWARE_MESSAGE
+
+
+def _gpu_system_advice(hardware_type: str, reason: str, driver: str) -> List[Tuple[str, str]]:
+    """
+    系统级硬件编码（macOS VideoToolbox / Linux VAAPI）的修复建议
+
+    这类硬件编码由操作系统或驱动栈提供，没有可单独下载的「显卡驱动」，
+    因此文案指向系统升级 / 驱动栈安装，而不是 Windows 的驱动更新。
+
+    Args:
+        hardware_type: 硬件类型标识（``apple`` / ``videotoolbox`` / ``vaapi``）
+        reason: 检测原因码（字符串集合与 core 保持一致）
+        driver: 当前驱动版本（可为空）
+
+    Returns:
+        List[Tuple[str, str]]: 1-2 条建议，(中文, English)
+    """
+    driver_note_zh = f'（当前驱动 {driver}）' if driver else ''
+    driver_note_en = f' (current driver {driver})' if driver else ''
+
+    if hardware_type == 'vaapi':
+        if reason == 'encoder_missing':
+            first = (
+                '当前 FFmpeg 未包含 VAAPI 硬件编码器，请换用系统包管理器安装的 FFmpeg，'
+                '或把 FFMPEG_PATH 指向它',
+                'The current FFmpeg build has no VAAPI encoder; use the FFmpeg from your '
+                'package manager, or point FFMPEG_PATH at it',
+            )
+        elif reason == 'runtime_missing':
+            first = (
+                '系统缺少 VAAPI 运行库（例如 intel-media-va-driver / mesa-va-drivers），'
+                '安装后重启程序' + driver_note_zh,
+                'The VAAPI runtime is missing (e.g. intel-media-va-driver / mesa-va-drivers); '
+                'install it and restart the app' + driver_note_en,
+            )
+        else:
+            first = (
+                '请安装或更新系统的 VAAPI 驱动栈（libva 与显卡驱动）后重启程序'
+                + driver_note_zh,
+                'Install or update the system VAAPI stack (libva and the GPU driver), '
+                'then restart the app' + driver_note_en,
+            )
+        return [first, _GPU_CPU_FALLBACK]
+
+    # macOS VideoToolbox：由系统提供，升级 macOS 即升级编码实现
+    if reason == 'encoder_missing':
+        first = (
+            '当前 FFmpeg 未包含 VideoToolbox 硬件编码器，请换用系统包管理器安装的 FFmpeg，'
+            '或把 FFMPEG_PATH 指向它',
+            'The current FFmpeg build has no VideoToolbox encoder; use the FFmpeg from '
+            'your package manager, or point FFMPEG_PATH at it',
+        )
+    elif reason in ('driver_too_old', 'driver_missing', 'runtime_missing'):
+        first = (
+            '请升级 macOS 系统版本后重启程序（VideoToolbox 随系统更新）',
+            'Upgrade macOS, then restart the app (VideoToolbox ships with the OS)',
+        )
+    else:
+        first = (
+            '请升级 macOS 系统版本后重启程序，或关闭「GPU 加速」改用 CPU 编码',
+            'Upgrade macOS and restart the app, or turn off "GPU acceleration" '
+            'and use CPU encoding',
+        )
+    return [first, _GPU_CPU_FALLBACK]
 
 
 def gpu_advice_pairs(status: Optional[Dict]) -> List[Tuple[str, str]]:
@@ -309,16 +446,23 @@ def gpu_advice_pairs(status: Optional[Dict]) -> List[Tuple[str, str]]:
     driver = _gpu_text(data, 'driver_version')
     required = _gpu_text(data, 'required_version')
 
+    # macOS VideoToolbox / Linux VAAPI：系统级编码，建议与 Windows 驱动分开写
+    if hardware_type in _GPU_SYSTEM_HW_TYPES:
+        return _gpu_system_advice(hardware_type, reason, driver)
+
     vendor = _GPU_VENDORS.get(hardware_type)
     if vendor is not None:
-        family, vendor_name = vendor
+        family, vendor_name_zh, vendor_name_en = vendor
         # 带前导空格：与中文/英文句子拼接时自然分隔（'请安装或重装 NVIDIA 驱动'）
-        zh_driver_phrase = f' {vendor_name} 驱动'
-        en_driver_phrase = f' {vendor_name} driver'
-        zh_hw_phrase = f' {vendor_name} 显卡驱动'
-        en_hw_phrase = f' {vendor_name} graphics driver'
+        zh_driver_phrase = f' {vendor_name_zh} 驱动'
+        en_driver_phrase = f' {vendor_name_en} driver'
+        zh_hw_phrase = f' {vendor_name_zh} 显卡驱动'
+        en_hw_phrase = f' {vendor_name_en} graphics driver'
     else:
-        family = _GPU_GENERIC_NAME
+        # 未知厂商：先按 encoder 识别家族，仍识别不出时用通用「显卡驱动」措辞
+        encoder_family = _GPU_ENCODER_FAMILIES.get(
+            _gpu_text(data, 'encoder').lower())
+        family = encoder_family[0] if encoder_family is not None else _GPU_GENERIC_NAME
         zh_driver_phrase = '显卡驱动'
         en_driver_phrase = ' graphics driver'
         zh_hw_phrase = '显卡驱动'
@@ -1260,9 +1404,35 @@ def batch_requests_from_text(
     return requests, invalid
 
 
+def _install_failure_payload(converter) -> Dict:
+    """
+    安装失败时返回给 UI 的结果字典（与 :func:`bootstrap` 同结构）
+
+    Args:
+        converter: MediaConverter 实例
+
+    Returns:
+        Dict: ``ok=False`` / ``installed=False`` 以及当前 FFmpeg 与 GPU 状态
+    """
+    return {
+        'ok': False,
+        'installed': False,
+        'ffmpeg': converter.ffmpeg_path,
+        'source': None,
+        'gpu_type': converter.gpu_type,
+        'gpu_name': converter.gpu_name,
+        'gpu_status': _gpu_status_payload(converter),
+        'gpu_hint': _gpu_hint_text(converter),
+    }
+
+
 def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
     """
-    通过 winget 安装 FFmpeg 并重新初始化转换器（阻塞，需在工作线程调用）
+    应用内自动安装 FFmpeg（Windows：winget）并重新初始化转换器（阻塞，需在工作线程调用）
+
+    Linux / macOS 不代跑 ``brew`` / ``apt-get``（需要用户自己的终端与 sudo
+    交互），因此直接返回失败并给出可复制的安装命令；UI 只展示命令，不启动
+    任何安装子进程。
 
     安装过程中的 winget 输出会作为日志行送到 UI；完成后重新探测 FFmpeg
     （winget 装好的路径不必等新进程 PATH 刷新，探测函数会直接查 WinGet
@@ -1273,8 +1443,22 @@ def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
         events: 事件集合（用于日志/阶段提示）
 
     Returns:
-        Dict: 与 :func:`bootstrap` 相同结构，另含 ``installed`` 表示 winget 是否成功
+        Dict: 与 :func:`bootstrap` 相同结构，另含 ``installed`` 表示安装是否成功
     """
+    if not auto_install_supported():
+        if events is not None:
+            events.emit_log('error', t(
+                '当前平台不支持应用内自动安装 FFmpeg，请用系统包管理器安装，'
+                '或设置 FFMPEG_PATH 指向 ffmpeg 可执行文件',
+                'In-app FFmpeg installation is not supported on this platform; use your '
+                'system package manager or set FFMPEG_PATH to the ffmpeg binary',
+            ))
+            hint = manual_install_hint()
+            if hint:
+                events.emit_log('info', t('可手动安装: {cmd}',
+                                           'Install manually: {cmd}', cmd=hint))
+        return _install_failure_payload(converter)
+
     from core import ffmpeg_setup
 
     if events is not None:
@@ -1295,19 +1479,12 @@ def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
     if not installed:
         if events is not None:
             events.emit_log('error', t(
-                '自动安装 FFmpeg 失败，请手动安装或把 ffmpeg.exe 放到程序目录',
+                '自动安装 FFmpeg 失败，请手动安装或把 {exe} 放到程序目录',
                 'Automatic FFmpeg installation failed; install manually or put '
-                'ffmpeg.exe next to the program',
+                '{exe} next to the program',
+                exe=pc.FFMPEG_EXE,
             ))
-        return {
-            'ok': False,
-            'installed': False,
-            'ffmpeg': converter.ffmpeg_path,
-            'gpu_type': converter.gpu_type,
-            'gpu_name': converter.gpu_name,
-            'gpu_status': _gpu_status_payload(converter),
-            'gpu_hint': _gpu_hint_text(converter),
-        }
+        return _install_failure_payload(converter)
 
     # 安装成功后重新探测并初始化（本机优先、内置兜底）
     result = bootstrap(converter, events)
@@ -1407,6 +1584,80 @@ def winget_install_hint() -> str:
         return 'winget install --id {} -e'.format(ffmpeg_setup.WINGET_PACKAGE_ID)
     except (ImportError, OSError):
         return 'winget install --id Gyan.FFmpeg -e'
+
+
+def auto_install_supported() -> bool:
+    """
+    是否提供「应用内自动安装 FFmpeg」
+
+    只有 Windows 的 winget 能在程序内静默完成安装；Linux / macOS 的
+    ``brew`` / ``apt-get`` / ``dnf`` / ``pacman`` 需要用户自己的终端与 sudo
+    交互，程序只展示可复制的命令。
+
+    Returns:
+        bool: True 表示可以一键自动安装
+    """
+    return bool(pc.IS_WINDOWS)
+
+
+def install_command_text() -> str:
+    """
+    缺失 FFmpeg 时可复制的安装命令（按平台选包管理器）
+
+    Returns:
+        str: 形如 ``brew install ffmpeg`` / ``sudo apt-get install -y ffmpeg``；
+        Windows 无 winget 或 POSIX 无包管理器时返回空串
+    """
+    try:
+        command = pc.ffmpeg_install_command()
+    except (AttributeError, OSError, ValueError):
+        return ''
+    return pc.shell_join(command) if command else ''
+
+
+def install_hint_text() -> str:
+    """
+    缺失 FFmpeg 的完整安装提示（含命令或手动安装说明，当前界面语言）
+
+    Returns:
+        str: 一行提示文本（可直接展示给用户）
+    """
+    try:
+        return pc.ffmpeg_install_hint(get_language())
+    except (AttributeError, OSError, ValueError):
+        return t('未找到 FFmpeg，请安装后重试',
+                 'FFmpeg not found; install it and retry')
+
+
+def manual_install_hint() -> str:
+    """
+    缺失 FFmpeg 时给用户的手动安装提示（写入日志面板）
+
+    Windows 保持原有行为：只有 winget 可用时才返回 winget 命令（避免在
+    没有 winget 的机器上给出无法执行的提示）；Linux / macOS 返回包管理器
+    命令，没有包管理器时返回 ``FFMPEG_PATH`` 等手动安装说明。
+
+    Returns:
+        str: 可复制命令或安装说明；无可用提示时返回空串
+    """
+    if pc.IS_WINDOWS:
+        return winget_install_hint() if winget_available() else ''
+    return install_command_text() or install_hint_text()
+
+
+def install_modal_command() -> str:
+    """
+    安装询问窗里展示的可复制命令
+
+    Windows 固定展示 winget 命令（与旧行为一致，即使本机暂时没有 winget）；
+    Linux / macOS 展示包管理器命令或手动安装说明。
+
+    Returns:
+        str: 命令 / 说明文本；无内容时返回空串
+    """
+    if pc.IS_WINDOWS:
+        return winget_install_hint()
+    return install_command_text() or install_hint_text()
 
 
 def summary_lines(info: Dict) -> List[Tuple[str, str]]:

@@ -1,31 +1,25 @@
 import os
 import json
-import sys
 import threading
 import tempfile
 import logging
-from pathlib import Path
 from dataclasses import asdict
 from datetime import datetime
 from typing import Optional, List, Dict
 
 from .options import ConvertOptions
 from .constants import MAX_HISTORY_RECORDS
+from .paths import history_dir as runtime_history_dir
 
 logger = logging.getLogger('MediaConverter')
-
-
-
 
 
 class HistoryManager:
     """转换历史记录管理器"""
 
     def __init__(self):
-        if getattr(sys, 'frozen', False):
-            self.history_dir = Path(sys.executable).parent / "history"
-        else:
-            self.history_dir = Path(__file__).parent.parent / "history"
+        # 统一走 core.paths：程序目录不可写时（只读安装）自动回落用户数据目录
+        self.history_dir = runtime_history_dir()
         self.history_file = self.history_dir / "history.json"
         self.max_history = MAX_HISTORY_RECORDS
         self._lock = threading.Lock()

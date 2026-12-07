@@ -7,8 +7,6 @@ v2 变化
 * 空态区分「还没有记录」和「筛选后无结果」，避免用户以为记录丢了。
 """
 import os
-import sys
-import subprocess
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -19,6 +17,7 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QIcon
 
 from core.history import HistoryManager
+from core import platform_compat as pc
 from gui import design as D
 from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader
@@ -66,14 +65,14 @@ class HistoryTable(QWidget):
         self.header = PageHeader("转换历史", "最近 20 条记录，可一键按原参数重新转换")
         self.input_search = QLineEdit()
         self.input_search.setPlaceholderText("搜索文件名…")
-        self.input_search.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.input_search, D.H_INPUT)
         self.input_search.setFixedWidth(200)
         self.input_search.setClearButtonEnabled(True)
         self.input_search.textChanged.connect(lambda _: self.refresh())
         self.header.add_action(self.input_search)
 
         self.combo_filter = QComboBox()
-        self.combo_filter.setFixedHeight(D.H_INPUT)
+        D.apply_control_height(self.combo_filter, D.H_INPUT)
         self.combo_filter.setMinimumWidth(110)
         for label, _types in _MEDIA_FILTERS:
             self.combo_filter.addItem(label)
@@ -81,14 +80,14 @@ class HistoryTable(QWidget):
         self.header.add_action(self.combo_filter)
 
         self.btn_refresh = QPushButton("刷新")
-        self.btn_refresh.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_refresh, D.H_BUTTON)
         self.btn_refresh.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_refresh.clicked.connect(self.refresh)
         self.header.add_action(self.btn_refresh)
 
         self.btn_clear = QPushButton("清空历史")
         self.btn_clear.setObjectName("dangerBtn")
-        self.btn_clear.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_clear, D.H_BUTTON)
         self.btn_clear.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_clear.clicked.connect(self._clear_all)
         self.header.add_action(self.btn_clear)
@@ -224,13 +223,12 @@ class HistoryTable(QWidget):
         self.refresh()
 
     def _open_dir(self, dirpath: str):
-        if os.path.exists(dirpath):
-            if sys.platform == 'win32':
-                os.startfile(dirpath)
-            else:
-                subprocess.run(['xdg-open', dirpath])
-        else:
+        if not os.path.exists(dirpath):
             QMessageBox.warning(self, "提示", f"目录不存在:\n{dirpath}")
+            return
+        # 统一走跨平台封装：Windows os.startfile / macOS open / Linux xdg-open
+        if not pc.open_path(dirpath):
+            QMessageBox.warning(self, "提示", f"无法打开目录:\n{dirpath}")
 
     def _clear_all(self):
         reply = QMessageBox.question(
