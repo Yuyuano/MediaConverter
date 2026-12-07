@@ -24,7 +24,9 @@ class PlatformConstantTest(unittest.TestCase):
                        pc.PLATFORM_LINUX, pc.PLATFORM_OTHER))
 
     def test_executable_suffix(self):
-        expected = '.exe' if os.name == 'nt' else ''
+        # platform_compat 是唯一平台判断出口：期望值也从同一份平台标志推导，
+        # 这样在本机模拟其它平台的套件里仍然成立（不能读 os.name）
+        expected = '.exe' if pc.IS_WINDOWS else ''
         self.assertEqual(pc.EXE_SUFFIX, expected)
         self.assertEqual(pc.FFMPEG_EXE, 'ffmpeg' + expected)
         self.assertEqual(pc.FFPROBE_EXE, 'ffprobe' + expected)

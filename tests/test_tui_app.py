@@ -23,6 +23,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
 
 from textual.css.query import NoMatches  # noqa: E402
 from textual.widgets import (  # noqa: E402
@@ -53,6 +54,7 @@ from tui.app import (  # noqa: E402
     _build_kind_text,
 )
 from tui.i18n import configure_language, reset_language  # noqa: E402
+from platform_fixtures import windows_platform  # noqa: E402
 
 BOOTSTRAP_OK = {'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
                 'gpu_type': None, 'gpu_name': ''}
@@ -600,30 +602,36 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
             self.assertFalse(app._runtime_ready)
 
     async def test_install_choice_runs_worker_and_becomes_ready(self):
-        """选择安装 → 后台安装 → 成功后进入就绪状态"""
-        async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
-            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
-            result = dict(BOOTSTRAP_OK)
-            result['installed'] = True
-            with patch('tui.app.install_ffmpeg', return_value=result) as install:
-                await pilot.click('#install')
-                await _wait_until(
-                    pilot, lambda: install.called and not app._installing_ffmpeg)
-            self.assertTrue(install.called)
-            self.assertIn('install', [call.args[0] for call in marked.call_args_list])
-            self.assertTrue(app._runtime_ready)
+        """选择安装 → 后台安装 → 成功后进入就绪状态（安装按钮仅 Windows 提供）"""
+        # auto_install_supported() 还要求本机有 winget：CI runner 上没有，
+        # 这里一并 patch（winget 探测本身由 test_ffmpeg_setup 覆盖）
+        with windows_platform(), \
+                patch('tui.app.auto_install_supported', return_value=True):
+            async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
+                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                result = dict(BOOTSTRAP_OK)
+                result['installed'] = True
+                with patch('tui.app.install_ffmpeg', return_value=result) as install:
+                    await pilot.click('#install')
+                    await _wait_until(
+                        pilot, lambda: install.called and not app._installing_ffmpeg)
+                self.assertTrue(install.called)
+                self.assertIn('install', [call.args[0] for call in marked.call_args_list])
+                self.assertTrue(app._runtime_ready)
 
     async def test_install_failure_keeps_not_ready(self):
-        """安装失败时不进入就绪状态，也不崩溃"""
-        async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
-            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
-            failure = {'installed': False, 'ok': False, 'ffmpeg': None,
-                       'source': None, 'gpu_type': None, 'gpu_name': ''}
-            with patch('tui.app.install_ffmpeg', return_value=failure):
-                await pilot.click('#install')
-                await _wait_until(pilot, lambda: not app._installing_ffmpeg)
-            self.assertFalse(app._installing_ffmpeg)
-            self.assertFalse(app._runtime_ready)
+        """安装失败时不进入就绪状态，也不崩溃（安装按钮仅 Windows 提供）"""
+        with windows_platform(), \
+                patch('tui.app.auto_install_supported', return_value=True):
+            async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
+                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                failure = {'installed': False, 'ok': False, 'ffmpeg': None,
+                           'source': None, 'gpu_type': None, 'gpu_name': ''}
+                with patch('tui.app.install_ffmpeg', return_value=failure):
+                    await pilot.click('#install')
+                    await _wait_until(pilot, lambda: not app._installing_ffmpeg)
+                self.assertFalse(app._installing_ffmpeg)
+                self.assertFalse(app._runtime_ready)
 
     async def test_no_prompt_when_disabled(self):
         """winget 不可用 / 已询问过时不弹窗"""

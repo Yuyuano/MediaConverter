@@ -9,6 +9,7 @@ import contextlib
 import io
 import os
 import subprocess
+import sys
 import tarfile
 import tempfile
 import unittest
@@ -93,6 +94,15 @@ class TestArchiveNames(unittest.TestCase):
         self.assertEqual(name, 'MediaConverter/_internal/ffmpeg.exe')
         self.assertNotIn('\\', name)
 
+    def test_arcname_uses_forward_slashes_for_nested_path(self):
+        """跨平台：用 Path(a, b, c) 构造的分段在归档里一律用 '/' 连接"""
+        name = arcname_for('MediaConverter-slim',
+                           Path('_internal', 'sub', 'libav.so.60'))
+        self.assertEqual(name, 'MediaConverter-slim/_internal/sub/libav.so.60')
+        self.assertNotIn('\\', name)
+
+    @unittest.skipUnless(sys.platform == 'win32',
+                         '反斜杠只有 Windows 的 Path 才会解析成分隔符；POSIX 上它是合法文件名字符')
     def test_arcname_accepts_backslash_input(self):
         name = arcname_for('MediaConverter-slim', Path(r'_internal\sub\libav.so.60'))
         self.assertEqual(name, 'MediaConverter-slim/_internal/sub/libav.so.60')
@@ -174,13 +184,29 @@ class TestPackReleasePacking(unittest.TestCase):
                 self.assertEqual(handle.read(), b'so')
 
     def test_tar_gz_preserves_executable_bit(self):
-        """POSIX 发布包用 tar.gz 就是为了保留可执行权限位"""
+        """POSIX 发布包用 tar.gz 就是为了保留可执行权限位
+
+        Windows 主机没有真正的可执行位（``os.chmod`` 只切只读属性），因此在
+        模拟 POSIX 平台时伪造 ``lstat`` 的权限位：验证 tar 记录的就是源文件
+        的权限（``archive_mode`` 的 POSIX 分支），其余字段仍用真实值。
+        """
         product = self._make_product(self.tmp, 'MediaConverter', {'MediaConverter': 'bin'})
         exe = product / 'MediaConverter'
         os.chmod(exe, 0o755)
         tar_path = self.tmp / 'out' / 'MediaConverter-v9.9.9-full.tar.gz'
 
-        make_tar_gz(product, tar_path)
+        real_lstat = os.lstat
+        target = str(exe)
+
+        def fake_lstat(path, *args, **kwargs):
+            result = real_lstat(path, *args, **kwargs)
+            if os.fspath(path) == target:
+                # 只覆盖权限位，size / mtime 等保持真实值（tar 还要读文件内容）
+                return os.stat_result((result.st_mode | 0o755,) + tuple(result)[1:])
+            return result
+
+        with patch('os.lstat', side_effect=fake_lstat):
+            make_tar_gz(product, tar_path)
 
         with tarfile.open(tar_path) as tf:
             member = tf.getmember('MediaConverter/MediaConverter')

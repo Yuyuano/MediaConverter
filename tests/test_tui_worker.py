@@ -97,9 +97,10 @@ class TestOutputPath(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / 'movie.mp4'
             source.write_bytes(b'')
+            # 用 os.path.join 构造穿越路径：POSIX 上反斜杠是合法文件名字符
             request = worker.ConvertRequest(
                 input_file=str(source), media_type='video', output_format='mp4',
-                output_dir='..\\escape')
+                output_dir=os.path.join('..', 'escape'))
             self.assertEqual(_real(worker.output_path(request)), _real(Path(tmp) / 'movie_converted.mp4'))
             self.assertFalse(worker.is_output_dir_valid(request))
 

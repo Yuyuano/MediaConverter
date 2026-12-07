@@ -14,9 +14,11 @@ from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
 
-from core import updater
-from core.constants import APP_VERSION
+from core import updater  # noqa: E402
+from core.constants import APP_VERSION  # noqa: E402
+from platform_fixtures import WindowsBehaviorMixin  # noqa: E402
 
 
 class _FakeResponse:
@@ -175,8 +177,9 @@ class TestReleaseParsing(unittest.TestCase):
         self.assertFalse(result.ok)
 
 
-class TestBuildInfo(unittest.TestCase):
+class TestBuildInfo(WindowsBehaviorMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.tmp = Path(self._tmp.name)
 
@@ -223,8 +226,9 @@ class TestBuildInfo(unittest.TestCase):
         self.assertEqual(info.ui, 'tui')
 
 
-class TestUpdateSettings(unittest.TestCase):
+class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         self.path = self.dir / 'update.json'
@@ -312,7 +316,7 @@ class TestUpdateSettings(unittest.TestCase):
             self.assertTrue(updater.should_auto_check(settings, now=1_800_000_000.0))
 
 
-class TestAssetSelection(unittest.TestCase):
+class TestAssetSelection(WindowsBehaviorMixin, unittest.TestCase):
     def test_expected_names(self):
         self.assertEqual(
             updater.expected_asset_name('5.7.0', _build(installed=True)),
@@ -432,8 +436,9 @@ class TestDownload(unittest.TestCase):
         self.assertEqual(target.name, 'evil.zip')
 
 
-class TestUpdateScript(unittest.TestCase):
+class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         self.build = _build(program_dir=self.dir / 'MediaConverter')
@@ -485,8 +490,9 @@ class TestUpdateScript(unittest.TestCase):
 
 
 @unittest.skipUnless(os.name == 'nt', '自动更新启动仅支持 Windows')
-class TestApplyUpdate(unittest.TestCase):
+class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
     def setUp(self):
+        super().setUp()
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         self.updates = self.dir / 'updates'

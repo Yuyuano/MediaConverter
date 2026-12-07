@@ -13,6 +13,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
 
 from PyQt6.QtWidgets import QApplication
 
@@ -22,6 +23,7 @@ from gui.dialogs.about_dialog import AboutDialog
 from gui.dialogs.update_dialog import UpdateDialog
 from gui.widgets.sidebar import Sidebar
 from gui.workers.update_worker import UpdateCheckWorker, UpdateDownloadWorker
+from platform_fixtures import windows_platform  # noqa: E402
 
 
 def _asset(name='MediaConverter-v5.7.0-full.zip', size=1024):
@@ -82,16 +84,18 @@ class TestAboutDialog(_GuiTestBase):
         self.assertIn('源码运行', dialog.subtitle_label.text())
 
     def test_settings_toggle_persists(self):
-        dialog = self._dialog()
-        dialog.chk_auto_check.setChecked(False)
-        dialog.chk_browser.setChecked(True)
-        self.assertFalse(dialog.chk_auto_download.isEnabled())
-        loaded = updater.UpdateSettings.load(self.dir / 'update.json')
-        self.assertFalse(loaded.auto_check)
-        self.assertTrue(loaded.browser_on_update)
-        # 关闭浏览器模式后自动下载恢复可编辑
-        dialog.chk_browser.setChecked(False)
-        self.assertTrue(dialog.chk_auto_download.isEnabled())
+        # 自动更新开关只在 Windows 可用（POSIX runner 上会被置灰且不写盘）
+        with windows_platform():
+            dialog = self._dialog()
+            dialog.chk_auto_check.setChecked(False)
+            dialog.chk_browser.setChecked(True)
+            self.assertFalse(dialog.chk_auto_download.isEnabled())
+            loaded = updater.UpdateSettings.load(self.dir / 'update.json')
+            self.assertFalse(loaded.auto_check)
+            self.assertTrue(loaded.browser_on_update)
+            # 关闭浏览器模式后自动下载恢复可编辑
+            dialog.chk_browser.setChecked(False)
+            self.assertTrue(dialog.chk_auto_download.isEnabled())
 
     def test_manual_check_result_shown(self):
         dialog = self._dialog()
@@ -146,10 +150,12 @@ class TestUpdateDialog(_GuiTestBase):
         return dialog
 
     def test_shows_version_notes_and_package(self):
-        dialog = self._dialog()
-        self.assertIn('发现新版本 v5.7.0', dialog.title_label.text())
-        self.assertIn('自动更新', dialog.notes_edit.toPlainText())
-        self.assertEqual(dialog.btn_apply.text(), '下载并更新')
+        # 更新包选择 / 按钮文案按 Windows 行为断言
+        with windows_platform():
+            dialog = self._dialog()
+            self.assertIn('发现新版本 v5.7.0', dialog.title_label.text())
+            self.assertIn('自动更新', dialog.notes_edit.toPlainText())
+            self.assertEqual(dialog.btn_apply.text(), '下载并更新')
 
     def test_later_requested(self):
         dialog = self._dialog()
@@ -170,13 +176,14 @@ class TestUpdateDialog(_GuiTestBase):
         self.assertTrue(loaded.is_ignored('5.7.0'))
 
     def test_browser_mode_opens_release_page(self):
-        self.settings.browser_on_update = True
-        dialog = self._dialog()
-        self.assertEqual(dialog.btn_apply.text(), '打开下载页')
-        with patch.object(updater, 'open_url', return_value=True) as mocked:
-            dialog._on_apply()
-        mocked.assert_called_once()
-        self.assertIn('浏览器', dialog.status_label.text())
+        with windows_platform():
+            self.settings.browser_on_update = True
+            dialog = self._dialog()
+            self.assertEqual(dialog.btn_apply.text(), '打开下载页')
+            with patch.object(updater, 'open_url', return_value=True) as mocked:
+                dialog._on_apply()
+            mocked.assert_called_once()
+            self.assertIn('浏览器', dialog.status_label.text())
 
     def test_source_build_opens_release_page(self):
         build = updater.BuildInfo(
@@ -196,30 +203,32 @@ class TestUpdateDialog(_GuiTestBase):
         mocked.assert_called_once()
 
     def test_apply_emits_package(self):
-        dialog = self._dialog()
-        package = self.dir / 'MediaConverter-v5.7.0-full.zip'
-        package.write_bytes(b'zip')
-        dialog._package_path = package
-        dialog._refresh_actions()
-        captured = []
-        dialog.apply_requested.connect(captured.append)
-        dialog._on_apply()
-        self.assertEqual(captured, [str(package)])
-        self.assertTrue(dialog._applying)
+        with windows_platform():
+            dialog = self._dialog()
+            package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+            package.write_bytes(b'zip')
+            dialog._package_path = package
+            dialog._refresh_actions()
+            captured = []
+            dialog.apply_requested.connect(captured.append)
+            dialog._on_apply()
+            self.assertEqual(captured, [str(package)])
+            self.assertTrue(dialog._applying)
 
     def test_download_progress_and_success(self):
-        dialog = self._dialog()
-        dialog._on_progress(512, 1024)
-        self.assertEqual(dialog.progress.maximum(), 1024)
-        self.assertEqual(dialog.progress.value(), 512)
-        self.assertIn('50%', dialog.status_label.text())
+        with windows_platform():
+            dialog = self._dialog()
+            dialog._on_progress(512, 1024)
+            self.assertEqual(dialog.progress.maximum(), 1024)
+            self.assertEqual(dialog.progress.value(), 512)
+            self.assertIn('50%', dialog.status_label.text())
 
-        package = self.dir / 'MediaConverter-v5.7.0-full.zip'
-        package.write_bytes(b'zip')
-        dialog._on_downloaded(str(package))
-        self.assertIn('更新包已就绪', dialog.status_label.text())
-        self.assertEqual(dialog.btn_apply.text(), '立即更新')
-        self.assertTrue(dialog.btn_apply.isEnabled())
+            package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+            package.write_bytes(b'zip')
+            dialog._on_downloaded(str(package))
+            self.assertIn('更新包已就绪', dialog.status_label.text())
+            self.assertEqual(dialog.btn_apply.text(), '立即更新')
+            self.assertTrue(dialog.btn_apply.isEnabled())
 
     def test_download_failed_status(self):
         dialog = self._dialog()
@@ -229,13 +238,14 @@ class TestUpdateDialog(_GuiTestBase):
         self.assertTrue(dialog.btn_apply.isEnabled())
 
     def test_existing_download_reused(self):
-        package = self.dir / 'MediaConverter-v5.7.0-full.zip'
-        package.write_bytes(b'zip')
-        self.settings.remember_download('5.7.0', package)
-        dialog = self._dialog()
-        dialog._maybe_auto_download()
-        self.assertEqual(dialog._package_path, package)
-        self.assertEqual(dialog.btn_apply.text(), '立即更新')
+        with windows_platform():
+            package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+            package.write_bytes(b'zip')
+            self.settings.remember_download('5.7.0', package)
+            dialog = self._dialog()
+            dialog._maybe_auto_download()
+            self.assertEqual(dialog._package_path, package)
+            self.assertEqual(dialog.btn_apply.text(), '立即更新')
 
     def test_apply_failure_resets_buttons(self):
         dialog = self._dialog()
@@ -349,34 +359,38 @@ class TestUpdateWorkers(unittest.TestCase):
         worker.deleteLater()
 
     def test_download_worker_success(self):
-        worker = UpdateDownloadWorker(_asset())
-        captured = []
-        worker.downloaded.connect(captured.append)
-        with patch.object(updater, 'download_update',
-                          return_value=Path('C:/tmp/update.zip')):
-            worker.run()
-        self.assertEqual(captured, ['C:\\tmp\\update.zip'])
-        worker.deleteLater()
+        # 下载器只支持 Windows；路径字符串按本机 Path 语义断言（Windows 为反斜杠）
+        with windows_platform():
+            worker = UpdateDownloadWorker(_asset())
+            captured = []
+            worker.downloaded.connect(captured.append)
+            target = Path('C:/tmp/update.zip')
+            with patch.object(updater, 'download_update', return_value=target):
+                worker.run()
+            self.assertEqual(captured, [str(target)])
+            worker.deleteLater()
 
     def test_download_worker_failure(self):
-        worker = UpdateDownloadWorker(_asset())
-        captured = []
-        worker.failed.connect(captured.append)
-        with patch.object(updater, 'download_update',
-                          side_effect=updater.UpdateError('下载失败')):
-            worker.run()
-        self.assertEqual(captured, ['下载失败'])
-        worker.deleteLater()
+        with windows_platform():
+            worker = UpdateDownloadWorker(_asset())
+            captured = []
+            worker.failed.connect(captured.append)
+            with patch.object(updater, 'download_update',
+                              side_effect=updater.UpdateError('下载失败')):
+                worker.run()
+            self.assertEqual(captured, ['下载失败'])
+            worker.deleteLater()
 
     def test_download_worker_cancelled(self):
-        worker = UpdateDownloadWorker(_asset())
-        captured = []
-        worker.cancelled.connect(lambda: captured.append(True))
-        with patch.object(updater, 'download_update',
-                          side_effect=updater.UpdateCancelled()):
-            worker.run()
-        self.assertEqual(captured, [True])
-        worker.deleteLater()
+        with windows_platform():
+            worker = UpdateDownloadWorker(_asset())
+            captured = []
+            worker.cancelled.connect(lambda: captured.append(True))
+            with patch.object(updater, 'download_update',
+                              side_effect=updater.UpdateCancelled()):
+                worker.run()
+            self.assertEqual(captured, [True])
+            worker.deleteLater()
 
     def test_download_worker_refuses_non_windows(self):
         worker = UpdateDownloadWorker(_asset())

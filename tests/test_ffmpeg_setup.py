@@ -293,7 +293,8 @@ class TestPlatformInstallHelpers(unittest.TestCase):
     """跨平台安装辅助：自动安装仅在 Windows 提供，其它平台给命令提示"""
 
     def test_install_supported_windows_with_winget(self):
-        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, 'winget_available', return_value=True):
             self.assertTrue(ffmpeg_setup.install_supported())
 
     def test_install_supported_false_on_posix(self):

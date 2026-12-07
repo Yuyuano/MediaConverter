@@ -9,7 +9,10 @@ from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch, MagicMock
 
+sys.path.insert(0, str(Path(__file__).parent))
+
 import core.ffmpeg as ffmpeg_mod
+from core import platform_compat as pc
 from core.ffmpeg import (
     FFmpegManager,
     GPUStatus,
@@ -22,6 +25,7 @@ from core.ffmpeg import (
     GPU_RUNTIME_MISSING,
     GPU_VERIFY_FAILED,
 )
+from platform_fixtures import WindowsBehaviorMixin, windows_platform  # noqa: E402
 
 
 @contextmanager
@@ -93,7 +97,9 @@ class TestFFmpegManager(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=0, stdout='encoders\nh264_nvenc\nh264_amf\n')
         mgr = FFmpegManager()
         mgr.ffmpeg_path = '/fake/ffmpeg'
-        gpu_type, hwaccel = mgr.detect_gpu()
+        # NVENC / AMF / QSV 是 Windows 候选表语义，POSIX runner 上必须钉成 Windows
+        with windows_platform():
+            gpu_type, hwaccel = mgr.detect_gpu()
         self.assertEqual(gpu_type, 'nvidia')
         self.assertEqual(hwaccel, 'cuda')
 
@@ -102,7 +108,8 @@ class TestFFmpegManager(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=0, stdout='encoders\nh264_amf\n')
         mgr = FFmpegManager()
         mgr.ffmpeg_path = '/fake/ffmpeg'
-        gpu_type, hwaccel = mgr.detect_gpu()
+        with windows_platform():
+            gpu_type, hwaccel = mgr.detect_gpu()
         self.assertEqual(gpu_type, 'amd')
         self.assertEqual(hwaccel, 'd3d11va')
 
@@ -111,7 +118,8 @@ class TestFFmpegManager(unittest.TestCase):
         mock_run.return_value = MagicMock(returncode=0, stdout='encoders\nh264_qsv\n')
         mgr = FFmpegManager()
         mgr.ffmpeg_path = '/fake/ffmpeg'
-        gpu_type, hwaccel = mgr.detect_gpu()
+        with windows_platform():
+            gpu_type, hwaccel = mgr.detect_gpu()
         self.assertEqual(gpu_type, 'intel')
         self.assertEqual(hwaccel, 'qsv')
 
@@ -198,7 +206,8 @@ class TestFFmpegManager(unittest.TestCase):
 
         mock_run.return_value = MagicMock(returncode=0, stdout='ffmpeg version 7.0')
         with tempfile.TemporaryDirectory() as tmp:
-            exe = Path(tmp) / 'ffmpeg.exe'
+            # 文件名按平台：Windows 是 ffmpeg.exe，POSIX 是 ffmpeg
+            exe = Path(tmp) / pc.FFMPEG_EXE
             exe.write_bytes(b'')
             with patch.dict(os.environ, {'FFMPEG_PATH': tmp}, clear=False), \
                     patch('core.ffmpeg_setup.system_candidates', return_value=[]):
@@ -208,10 +217,15 @@ class TestFFmpegManager(unittest.TestCase):
         self.assertIn(tmp, result)
 
 
-class TestGPUStatusDetection(unittest.TestCase):
-    """GPU 检测结论（GPUStatus）：必须区分"没显卡"与"有显卡但不可用" """
+class TestGPUStatusDetection(WindowsBehaviorMixin, unittest.TestCase):
+    """GPU 检测结论（GPUStatus）：必须区分"没显卡"与"有显卡但不可用"
+
+    这些用例描述的是 NVENC / AMF / QSV 语义（Windows 候选表），因此在
+    Linux / macOS runner 上必须把平台标志钉成 Windows。
+    """
 
     def setUp(self):
+        super().setUp()
         clear_gpu_cache()
         self.mgr = FFmpegManager()
         self.mgr.ffmpeg_path = '/fake/ffmpeg'

@@ -95,7 +95,8 @@ class TestValidateOutputDir(unittest.TestCase):
         self.assertIsNotNone(result)
 
     def test_path_traversal_rejected(self):
-        result = MediaConverter._validate_output_dir("C:\\Users\\..\\..\\Windows")
+        # 用 os.path.join 构造，Windows / POSIX 上都能命中 '..' 段
+        result = MediaConverter._validate_output_dir(os.path.join("..", "..", "Windows"))
         self.assertIsNone(result)
 
     def test_empty_path(self):

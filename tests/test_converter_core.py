@@ -1,3 +1,4 @@
+import os
 import unittest
 import subprocess
 import sys
@@ -639,7 +640,9 @@ class TestBuildCommand(unittest.TestCase):
 
     @patch('os.path.exists', return_value=True)
     def test_build_command_invalid_output_dir(self, mock_exists):
-        opts = ConvertOptions(output_dir='..\\..\\Windows')
+        # 用 os.path.join 构造穿越路径：POSIX 上反斜杠是合法文件名字符，
+        # 硬编码 '..\\..\\Windows' 不会被判成路径穿越
+        opts = ConvertOptions(output_dir=os.path.join('..', '..', 'Windows'))
         cmd = self.conv.build_command('in.mp4', 'out.mp4', opts)
         self.assertIsNone(cmd)
 

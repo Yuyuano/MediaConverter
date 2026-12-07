@@ -27,6 +27,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
 
 from textual.widgets import Button, Static  # noqa: E402
 
@@ -36,6 +37,7 @@ from core.constants import APP_REPO_URL, APP_VERSION  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 from tui.app import AboutModal, MediaConverterTUI, UpdateModal  # noqa: E402
 from tui.i18n import configure_language, reset_language  # noqa: E402
+from platform_fixtures import windows_platform  # noqa: E402
 
 UPDATE_ENV = 'MEDIACONVERTER_NO_UPDATE_CHECK'
 
@@ -429,6 +431,7 @@ class TestUpdateModalActions(_UpdateCase):
 
     async def test_apply_portable_downloads_applies_and_exits(self):
         """便携版点「立即更新」→ 下载 → apply_update → 退出 App"""
+        # 应用内更新只支持 Windows，POSIX runner 上必须钉成 Windows
         settings = _settings(self.tmp, auto_check=False, auto_download=False)
         package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
         package.write_bytes(b'zip')
@@ -438,25 +441,26 @@ class TestUpdateModalActions(_UpdateCase):
                 progress(1024, 2048)
             return package
 
-        async with _app(settings) as (app, pilot):
-            modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
-            app.push_screen(modal)
-            await pilot.pause()
-            self.assertEqual(str(modal.query_one('#update-apply', Button).label),
-                             '下载并更新')
-            with patch('core.updater.download_update', side_effect=fake_download) as download, \
-                    patch('core.updater.apply_update') as apply_mock, \
-                    patch.object(app, 'exit') as quit_mock:
-                await pilot.click('#update-apply')
-                await _wait_until(pilot, lambda: apply_mock.called and quit_mock.called)
-            self.assertTrue(download.called)
-            self.assertTrue(apply_mock.called)
-            args = apply_mock.call_args.args
-            self.assertEqual(Path(args[0]), package)
-            self.assertEqual(args[1], modal._build_info)
-            self.assertEqual(args[2], os.getpid())
-            self.assertTrue(quit_mock.called)
-            self.assertEqual(settings.downloaded_version, '5.7.0')
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                app.push_screen(modal)
+                await pilot.pause()
+                self.assertEqual(str(modal.query_one('#update-apply', Button).label),
+                                 '下载并更新')
+                with patch('core.updater.download_update', side_effect=fake_download) as download, \
+                        patch('core.updater.apply_update') as apply_mock, \
+                        patch.object(app, 'exit') as quit_mock:
+                    await pilot.click('#update-apply')
+                    await _wait_until(pilot, lambda: apply_mock.called and quit_mock.called)
+                self.assertTrue(download.called)
+                self.assertTrue(apply_mock.called)
+                args = apply_mock.call_args.args
+                self.assertEqual(Path(args[0]), package)
+                self.assertEqual(args[1], modal._build_info)
+                self.assertEqual(args[2], os.getpid())
+                self.assertTrue(quit_mock.called)
+                self.assertEqual(settings.downloaded_version, '5.7.0')
 
     async def test_auto_download_reuses_existing_package(self):
         """已有下载包时打开即复用，不再下载"""
@@ -464,15 +468,16 @@ class TestUpdateModalActions(_UpdateCase):
         package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
         package.write_bytes(b'zip')
         settings.remember_download('5.7.0', package)
-        async with _app(settings) as (app, pilot):
-            modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
-            with patch('core.updater.download_update') as download:
-                app.push_screen(modal)
-                await _wait_until(pilot, lambda: modal._package_path is not None)
-            self.assertFalse(download.called)
-            self.assertEqual(modal._package_path, package)
-            self.assertIn('更新包已就绪', str(modal.query_one('#update-package', Static).content))
-            self.assertEqual(str(modal.query_one('#update-apply', Button).label), '立即更新')
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                with patch('core.updater.download_update') as download:
+                    app.push_screen(modal)
+                    await _wait_until(pilot, lambda: modal._package_path is not None)
+                self.assertFalse(download.called)
+                self.assertEqual(modal._package_path, package)
+                self.assertIn('更新包已就绪', str(modal.query_one('#update-package', Static).content))
+                self.assertEqual(str(modal.query_one('#update-apply', Button).label), '立即更新')
 
 
 class TestAutoUpdateCheck(_UpdateCase):
@@ -480,8 +485,9 @@ class TestAutoUpdateCheck(_UpdateCase):
 
     async def test_startup_auto_check_pushes_update_modal(self):
         """auto_check=True 且满足节流时，启动后自动检查并推 UpdateModal"""
+        # 自动检查只在 Windows 平台启用，POSIX runner 上必须钉成 Windows
         settings = _settings(self.tmp, auto_check=True, last_check=0.0)
-        with patch.dict(os.environ, {UPDATE_ENV: '0'}), \
+        with windows_platform(), patch.dict(os.environ, {UPDATE_ENV: '0'}), \
                 patch('core.updater.check_for_update', return_value=_update_result()) as check:
             async with _app(settings) as (app, pilot):
                 pushed = await _wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))

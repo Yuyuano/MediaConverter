@@ -34,6 +34,9 @@ def _args(ui: str, variant: str = 'full', binaries=None) -> list:
 def fake_platform(windows: bool = False, macos: bool = False, linux: bool = False):
     """把 core.platform_compat 的平台常量切到指定平台
 
+    ``path_sep()`` 的实现读的是本机 ``os.pathsep``，所以必须一并 patch，
+    否则在 POSIX runner 上模拟 Windows 仍会拿到 ``:``（反之亦然）。
+
     Args:
         windows: 是否模拟 Windows
         macos: 是否模拟 macOS
@@ -42,7 +45,8 @@ def fake_platform(windows: bool = False, macos: bool = False, linux: bool = Fals
     with patch.object(pc, 'IS_WINDOWS', windows), \
             patch.object(pc, 'IS_MACOS', macos), \
             patch.object(pc, 'IS_LINUX', linux), \
-            patch.object(pc, 'EXE_SUFFIX', '.exe' if windows else ''):
+            patch.object(pc, 'EXE_SUFFIX', '.exe' if windows else ''), \
+            patch.object(pc, 'path_sep', return_value=';' if windows else ':'):
         yield
 
 
@@ -56,7 +60,8 @@ class TestVariants(unittest.TestCase):
         self.assertEqual(build.output_name('tui', 'slim'), 'MediaConverterTUI-slim')
 
     def test_gui_full_args(self):
-        args = _args('gui', 'full', [('C:/ffmpeg/ffmpeg.exe', '.')])
+        with fake_platform(windows=True):
+            args = _args('gui', 'full', [('C:/ffmpeg/ffmpeg.exe', '.')])
         self.assertEqual(args[0], 'main.py')
         self.assertIn('--name=MediaConverter', args)
         self.assertIn('--windowed', args)
@@ -64,7 +69,8 @@ class TestVariants(unittest.TestCase):
         self.assertIn('--add-binary=C:/ffmpeg/ffmpeg.exe;.', args)
 
     def test_gui_slim_args(self):
-        args = _args('gui', 'slim')
+        with fake_platform(windows=True):
+            args = _args('gui', 'slim')
         self.assertEqual(args[0], 'main.py')
         self.assertIn('--name=MediaConverter-slim', args)
         self.assertIn('--windowed', args)
@@ -73,7 +79,9 @@ class TestVariants(unittest.TestCase):
                          'slim 版不能内置 ffmpeg')
 
     def test_tui_full_args(self):
-        args = _args('tui', 'full', [('C:/ffmpeg/ffmpeg.exe', '.'), ('C:/ffmpeg/ffprobe.exe', '.')])
+        with fake_platform(windows=True):
+            args = _args('tui', 'full',
+                         [('C:/ffmpeg/ffmpeg.exe', '.'), ('C:/ffmpeg/ffprobe.exe', '.')])
         self.assertEqual(args[0], 'tui.py')
         self.assertIn('--name=MediaConverterTUI', args)
         self.assertNotIn('--windowed', args)
