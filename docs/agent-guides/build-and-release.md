@@ -39,7 +39,7 @@ bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release
 
 - `gen_icon.py` 只用 PyQt6（不需要 Pillow / iconutil）。**必须用文件路径执行**：`python packaging/gen_icon.py`；不要 `python -m packaging.gen_icon`（PyPI 的 `packaging` 包会遮蔽这个隐式命名空间包），也不要在 `packaging/` 里加 `__init__.py`。
 - AppImage：脚本构造 AppDir（`usr/bin` 放整个 onedir、`.desktop`、256px 图标、`AppRun`），调用 `appimagetool`；CI 里用 `$APPIMAGETOOL` + `APPIMAGETOOL_EXTRACT=1`（无 FUSE 时 `--appimage-extract-and-run`）。
-- dmg：`hdiutil create -srcfolder ... -format UDZO`，仅 macOS（其它平台立即退出）。
+- dmg：`hdiutil create -srcfolder ... -format UDZO`，仅 macOS（其它平台立即退出）。版本号优先级：`APP_VERSION` 环境变量 → `core/constants.py` → `.app/Contents/Info.plist`（PyInstaller 默认写 `0.0.0`，所以 `build.py` 打包后会用 `_stamp_macos_bundle_version()` 把 Info.plist 改写成 `APP_VERSION`，否则包名会变成 `*-v0.0.0-*.dmg`、App 内版本也显示 0.0.0）。
 - **bash 变量陷阱**：变量紧跟中文/全角字符时必须写 `${VAR}`，macOS 自带 bash 3.2 会把多字节首字节吃进变量名（真实 CI 失败：`OUT_NAME<?>: unbound variable`）。`tests/test_packaging_scripts.py` 会静态扫描这条以及 shebang / `set -euo pipefail` / LF 换行。
 
 ## Inno Setup 安装包（仅 Windows）
@@ -68,7 +68,13 @@ python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-ful
 | `test` | windows + ubuntu + macos | 全量 unittest + legacy 测试 + `build.py --dry-run`；失败上传 `history/*.log` |
 | `package` | windows + ubuntu + macos（仅 main push） | Windows onedir、Linux AppImage、macOS `.app` + dmg，产物存 7 天 |
 
-`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 zip/tar.gz/AppImage/dmg 四类资产齐全 → `gh release create/upload --clobber`。
+`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 zip/tar.gz/AppImage/dmg 四类资产齐全 → 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
+
+**Release 说明规则**：正文直接取 `CHANGELOG.md` 中该版本的段落（`### 子标题` 与列表原样保留），首行是 `# MediaConverter v<版本>`，**底部固定一行**「**完整更新日志**：<仓库>/blob/main/CHANGELOG.md」（与 v5.6.0 及更早版本一致）。因此：
+
+- 发版前必须在 `CHANGELOG.md` 写好该版本段落，否则说明会退化为兜底文案（脚本会打 warning）；
+- 本地预览：`python scripts/release_notes.py`（默认取 `APP_VERSION`）；
+- 相关测试：`tests/test_release_notes.py`。
 
 CI 环境要点：
 

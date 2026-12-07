@@ -34,6 +34,7 @@
 
 import argparse
 import os
+import plistlib
 import shutil
 import sys
 import urllib.error
@@ -497,6 +498,35 @@ def find_product_executable(product_dir: Path, name: str) -> Optional[Path]:
     return None
 
 
+def _stamp_macos_bundle_version(app_dir: Path) -> bool:
+    """把 macOS ``.app`` 的 Info.plist 版本号写成 ``APP_VERSION``
+
+    PyInstaller 生成的 ``Info.plist`` 里 ``CFBundleShortVersionString`` /
+    ``CFBundleVersion`` 默认是 ``0.0.0``：不修正的话「关于本机」显示 0.0.0，
+    dmg 包名（``make_dmg.sh`` 读 Info.plist）也会变成 ``*-v0.0.0-*.dmg``。
+
+    Args:
+        app_dir: ``*.app`` 目录
+
+    Returns:
+        bool: 是否写入成功（非 .app 布局返回 False）
+    """
+    plist_path = Path(app_dir) / 'Contents' / 'Info.plist'
+    if not plist_path.is_file():
+        return False
+    try:
+        with open(plist_path, 'rb') as handle:
+            data = plistlib.load(handle)
+        data['CFBundleShortVersionString'] = APP_VERSION
+        data['CFBundleVersion'] = APP_VERSION
+        with open(plist_path, 'wb') as handle:
+            plistlib.dump(data, handle)
+        return True
+    except (OSError, ValueError) as exc:
+        print(f"[!] 写入 .app 版本号失败: {exc}")
+        return False
+
+
 def _copy_dist(name: str) -> bool:
     """把 ``dist/<名称>``（或 ``.app``）复制到项目根下的同名目录
 
@@ -531,6 +561,10 @@ def _copy_dist(name: str) -> bool:
             shutil.copy2(license_file, resources / "LICENSE")
         else:
             shutil.copy2(license_file, final_dir / "LICENSE")
+
+    # macOS：把 PyInstaller 默认的 0.0.0 换成真实版本（dmg 包名也读这里）
+    if final_dir.suffix == '.app' and _stamp_macos_bundle_version(final_dir):
+        print(f"[+] 已写入 .app 版本号: {APP_VERSION}")
 
     dir_size = sum(f.stat().st_size for f in final_dir.rglob('*') if f.is_file()) / 1024 / 1024
     exe_rel = exe_path.relative_to(product_dir).as_posix()

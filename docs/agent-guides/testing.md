@@ -3,7 +3,7 @@
 ## 命令
 
 ```bash
-# 全量（868 用例 / 32 文件；GUI 用例需要 offscreen）
+# 全量（883 用例 / 33 文件；GUI 用例需要 offscreen）
 $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
 
 # legacy CLI（19 用例，模块在 backup/）

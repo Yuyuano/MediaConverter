@@ -335,6 +335,17 @@ jobs:
           set -euo pipefail
           find dist-release -type f | sort
 
+      - name: 生成 Release 说明（取自 CHANGELOG）
+        # 说明正文 = CHANGELOG 里该版本的段落，底部保留完整 CHANGELOG 链接
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          python3 scripts/release_notes.py --version "$VERSION" --output release-notes.md
+          echo "---- release-notes.md ----"
+          cat release-notes.md
+
       - name: 创建 / 更新 GitHub Release
         shell: bash
         env:
@@ -418,13 +429,14 @@ jobs:
           echo "待上传发布资产（$count 个）:"
           printf '  %s\n' "${files[@]}"
 
-          # 已存在同名 Release 时改为补传文件，避免重跑失败
+          # 已存在同名 Release 时改为补传文件并刷新说明，避免重跑失败
           if gh release view "$tag" --json tagName >/dev/null 2>&1; then
-            echo "Release $tag 已存在，更新发布包..."
+            echo "Release $tag 已存在，更新发布包与说明..."
             gh release upload "$tag" "${files[@]}" --clobber
+            gh release edit "$tag" --notes-file release-notes.md
           else
             echo "创建 Release $tag ..."
             gh release create "$tag" "${files[@]}" \
               --title "MediaConverter v${VERSION}" \
-              --generate-notes
+              --notes-file release-notes.md
           fi

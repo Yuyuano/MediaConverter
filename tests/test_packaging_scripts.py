@@ -75,6 +75,18 @@ class TestPackagingScripts(unittest.TestCase):
         self.assertIn('hdiutil create', text)
         self.assertIn('-format UDZO', text)
 
+    def test_dmg_reads_version_from_project_not_plist(self):
+        """版本号唯一来源是 core/constants.py：Info.plist 默认 0.0.0 不能进包名"""
+        text = (ROOT / 'packaging' / 'macos' / 'make_dmg.sh').read_text(encoding='utf-8')
+        self.assertIn('core.constants import APP_VERSION', text)
+        self.assertLess(text.index('core.constants import APP_VERSION'),
+                        text.index('PlistBuddy'),
+                        '应先读项目 APP_VERSION，读不到才退回 Info.plist')
+
+    def test_appimage_reads_version_from_project(self):
+        text = (ROOT / 'packaging' / 'linux' / 'build_appimage.sh').read_text(encoding='utf-8')
+        self.assertIn('core.constants import APP_VERSION', text)
+
 
 if __name__ == '__main__':
     unittest.main()

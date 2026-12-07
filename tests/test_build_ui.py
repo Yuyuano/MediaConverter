@@ -13,6 +13,7 @@ Windows 本机验证 Linux / macOS 的命令行参数。
 import contextlib
 import io
 import os
+import plistlib
 import sys
 import tempfile
 import unittest
@@ -24,6 +25,7 @@ sys.path.insert(0, str(ROOT))
 
 import build  # noqa: E402
 import core.platform_compat as pc  # noqa: E402
+from core.constants import APP_VERSION  # noqa: E402
 
 
 def _args(ui: str, variant: str = 'full', binaries=None) -> list:
@@ -481,6 +483,48 @@ class TestNames(unittest.TestCase):
         self.assertEqual(build.UI_ENTRY['tui'], 'tui.py')
         self.assertEqual(build.UI_ENTRY['gui'], 'main.py')
         self.assertEqual(build.VARIANTS, ('slim', 'full'))
+
+
+class TestMacosBundleVersion(unittest.TestCase):
+    """macOS .app 的 Info.plist 版本号必须写成 APP_VERSION
+
+    PyInstaller 生成的 Info.plist 默认 ``0.0.0``：不修正会导致「关于本机」显示错误版本、
+    ``make_dmg.sh`` 读 plist 时产出 ``*-v0.0.0-*.dmg``（真实发布踩过）。
+    """
+
+    def _make_app(self, tmp: Path, version: str = '0.0.0') -> Path:
+        contents = tmp / 'MediaConverter-slim.app' / 'Contents'
+        contents.mkdir(parents=True)
+        plist = {
+            'CFBundleName': 'MediaConverter-slim',
+            'CFBundleShortVersionString': version,
+            'CFBundleVersion': version,
+        }
+        with open(contents / 'Info.plist', 'wb') as handle:
+            plistlib.dump(plist, handle)
+        return tmp / 'MediaConverter-slim.app'
+
+    def test_stamps_version_into_plist(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = self._make_app(Path(tmp))
+            self.assertTrue(build._stamp_macos_bundle_version(app_dir))
+            with open(app_dir / 'Contents' / 'Info.plist', 'rb') as handle:
+                data = plistlib.load(handle)
+        self.assertEqual(data['CFBundleShortVersionString'], APP_VERSION)
+        self.assertEqual(data['CFBundleVersion'], APP_VERSION)
+        self.assertEqual(data['CFBundleName'], 'MediaConverter-slim', '其他字段不能被破坏')
+
+    def test_missing_plist_is_noop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertFalse(build._stamp_macos_bundle_version(Path(tmp) / 'NotAnApp.app'))
+
+    def test_write_failure_is_reported_not_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_dir = self._make_app(Path(tmp))
+            with patch.object(build.plistlib, 'dump', side_effect=OSError('read-only')), \
+                    patch('sys.stdout', new_callable=io.StringIO) as out:
+                self.assertFalse(build._stamp_macos_bundle_version(app_dir))
+        self.assertIn('写入 .app 版本号失败', out.getvalue())
 
 
 if __name__ == '__main__':

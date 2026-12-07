@@ -20,7 +20,8 @@ usage() {
   <输出目录>                 dmg 输出目录（如 dist-release/）
 
 环境变量:
-  APP_VERSION  包名里的版本号（默认从 .app/Contents/Info.plist 读取，读不到用 unknown）
+  APP_VERSION  包名里的版本号（默认从 core/constants.py 读取，读不到再退回
+               .app/Contents/Info.plist，最后 unknown）
   VOL_NAME     挂载卷名（默认取 .app 去掉 .app 后缀的名字）
 EOF
 }
@@ -38,6 +39,9 @@ fi
 
 APP_PATH=$1
 OUT_DIR=$2
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+REPO_ROOT=$(cd -- "$SCRIPT_DIR/../.." && pwd)
 
 if [ ! -d "$APP_PATH" ]; then
     echo "[!] .app 包不存在: $APP_PATH" >&2
@@ -57,6 +61,11 @@ PRODUCT=${APP_NAME%.app}
 VOL_NAME=${VOL_NAME:-$PRODUCT}
 
 VERSION=${APP_VERSION:-}
+# 版本号唯一来源是 core/constants.py（PyInstaller 的 Info.plist 默认 0.0.0，
+# 只有读不到项目版本时才退回 plist）
+if [ -z "$VERSION" ] && command -v python3 >/dev/null 2>&1; then
+    VERSION=$(cd -- "$REPO_ROOT" && python3 -c 'from core.constants import APP_VERSION; print(APP_VERSION)' 2>/dev/null || true)
+fi
 if [ -z "$VERSION" ] && [ -f "$APP_PATH/Contents/Info.plist" ] \
         && command -v /usr/libexec/PlistBuddy >/dev/null 2>&1; then
     VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \

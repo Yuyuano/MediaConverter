@@ -284,7 +284,7 @@ MediaConverter/
 │   ├── worker.py                 # 只做业务：探测 / 转换 / 批量 / 命令预览
 │   ├── log_bridge.py             # 控制台日志闸门 + logging → 日志面板桥接
 │   └── i18n.py                   # t('中文','English') 成对文案
-├── tests/                        # unittest（868 用例 / 32 文件）
+├── tests/                        # unittest（883 用例 / 33 文件）
 ├── scripts/sim_posix_tests.py    # POSIX 平台预演（Windows 开发机上模拟 Linux 跑全量）
 ├── docs/agent-guides/            # Agent 主题指南：platform / ffmpeg-and-gpu / build-and-release / testing
 ├── installer/                    # Inno Setup 脚本（common.iss + 四个变体，仅 Windows）
@@ -298,7 +298,7 @@ MediaConverter/
 ### 🧪 测试
 
 ```bash
-# 核心 + GUI + TUI 测试（868 用例）
+# 核心 + GUI + TUI 测试（883 用例）
 .venv\Scripts\python -m unittest discover tests -v
 # Linux / macOS：
 # .venv/bin/python -m unittest discover tests -v
