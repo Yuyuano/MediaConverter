@@ -1,0 +1,85 @@
+# 打包、安装包与 CI
+
+## build.py（PyInstaller）
+
+```bash
+python build.py                      # 默认：Windows=GUI Full；POSIX=GUI Slim
+python build.py --ui gui|tui|both --variant full|slim|both
+python build.py --ui tui --variant slim --dry-run    # 只打印参数
+```
+
+- 变体：`full` 内置 FFmpeg（名字 `MediaConverter` / `MediaConverterTUI`），`slim` 不内置（`*-slim`）。
+- 平台差异（全部经 `core/platform_compat`）：
+  - `--add-data/--add-binary` 分隔符用 `path_sep()`（Windows `;`、POSIX `:`）；
+  - 图标：Windows `icon.ico`，macOS `build/icons/MediaConverter.icns`（先跑 `packaging/gen_icon.py`，存在才传），Linux 不传；
+  - GUI 在 macOS 用 `--windowed` 产出 `.app`；TUI 永远保留控制台；
+  - POSIX 的 full 只接受本地 ffmpeg/ffprobe（含 `.so*`/`.dylib`），**不支持自动下载**（Windows 才有 gyan.dev 下载）。
+- `import PyInstaller.__main__` 必须留在 `build_ui()` 内部（延迟导入），否则没装 PyInstaller 的环境无法 `import build`。
+- PyInstaller 成功时抛 `SystemExit(0)`，`build.py` 同时捕获 `RuntimeError` 与 `SystemExit`；`FFMPEG_SKIP_CONFIRM=true` 跳过交互确认。
+- 内置 FFmpeg 在 onedir 里位于 `_internal/`，`FFmpegManager.base_dir = sys._MEIPASS` 已指向它。
+
+## pack_release.py（发布包）
+
+```bash
+python pack_release.py [--dist dist-release] [--version 5.6.2]
+```
+
+- Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。
+- **归档内路径必须是 `/`**：用 `arcname_for()`，不要直接 `str(Path)`（Windows 反斜杠会让 Linux 解压出畸形文件名）。
+- 按**实际存在的**产物目录打包（缺的跳过并提示），四个都不存在才失败。
+- 纯函数 `package_name()` / `archive_suffix()` / `arcname_for()` 有单测，CI 与本地发版共用，不要各写一套命名。
+
+## packaging/（AppImage / dmg / 图标）
+
+```bash
+python packaging/gen_icon.py                      # -> build/icons/MediaConverter-256.png + .icns
+bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
+bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release
+```
+
+- `gen_icon.py` 只用 PyQt6（不需要 Pillow / iconutil）。**必须用文件路径执行**：`python packaging/gen_icon.py`；不要 `python -m packaging.gen_icon`（PyPI 的 `packaging` 包会遮蔽这个隐式命名空间包），也不要在 `packaging/` 里加 `__init__.py`。
+- AppImage：脚本构造 AppDir（`usr/bin` 放整个 onedir、`.desktop`、256px 图标、`AppRun`），调用 `appimagetool`；CI 里用 `$APPIMAGETOOL` + `APPIMAGETOOL_EXTRACT=1`（无 FUSE 时 `--appimage-extract-and-run`）。
+- dmg：`hdiutil create -srcfolder ... -format UDZO`，仅 macOS（其它平台立即退出）。
+- **bash 变量陷阱**：变量紧跟中文/全角字符时必须写 `${VAR}`，macOS 自带 bash 3.2 会把多字节首字节吃进变量名（真实 CI 失败：`OUT_NAME<?>: unbound variable`）。`tests/test_packaging_scripts.py` 会静态扫描这条以及 shebang / `set -euo pipefail` / LF 换行。
+
+## Inno Setup 安装包（仅 Windows）
+
+```bash
+python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-full] [--dry-run]
+```
+
+- 产物：`dist-release/installer/MediaConverter[-TUI]-v<版本>-<full|slim>-setup.exe`；非 Windows 直接提示并 `return 0`。
+- `installer/common.iss` 集中维护发布者 / 网址 / 版权 / 许可页 / 图标 / 安装范围 / 快捷方式；四个变体各自独立 `AppId`（可并存）。
+- 硬约束：
+  - `.iss` 与 `.isl` 必须是 **UTF-8 with BOM**（版权行含 `©` / `·`）；
+  - 版本通过 `ISCC /DAPP_VERSION=<ver>` 传入，**值不要加引号**（带引号会写进 `VersionInfoProductVersion` 报 invalid）；
+  - `AppId={{{#APP_ID}}` 展开成 `{GUID}`（`{{` 是字面花括号）；
+  - `{autopf}` 配合 `PrivilegesRequired=lowest` + `PrivilegesRequiredOverridesAllowed=dialog` 支持「当前用户 / 所有用户」；
+  - `{app}\history`、`{app}\tmp` 必须给 `users-modify`（运行期要写盘）；
+  - 中文语言文件随仓库提供（`installer/Languages/ChineseSimplified.isl`），`MessagesFile` 指相对路径，**不要**指 `compiler:Languages\...`（runner 没有）。
+
+## CI（GitHub Actions）
+
+`.github/workflows/ci.yml`（push main / PR / 手动）：
+
+| job | 平台 | 内容 |
+|---|---|---|
+| `lint` | windows + ubuntu | `ruff check .` |
+| `test` | windows + ubuntu + macos | 全量 unittest + legacy 测试 + `build.py --dry-run`；失败上传 `history/*.log` |
+| `package` | windows + ubuntu + macos（仅 main push） | Windows onedir、Linux AppImage、macOS `.app` + dmg，产物存 7 天 |
+
+`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 zip/tar.gz/AppImage/dmg 四类资产齐全 → `gh release create/upload --clobber`。
+
+CI 环境要点：
+
+- 三平台统一 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` / `QT_QPA_PLATFORM=offscreen` / `MEDIACONVERTER_NO_UPDATE_CHECK=1`；
+- Ubuntu 先装无头 Qt 依赖（`libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3 libfontconfig1 libglib2.0-0`，24.04 上 glib 包名是 `libglib2.0-0t64`，workflow 已双名 fallback）；
+- 测试不需要本机 FFmpeg（全 mock）；只有 Windows Full 打包用 `FFMPEG_AUTO_DOWNLOAD=true`；
+- 发版只需改 `core/constants.py` 的 `APP_VERSION` + 打 `v<版本>` 标签（tag 与版本不一致只告警）。
+
+## 发版流程
+
+1. 改 `core/constants.py` 的 `APP_VERSION` 与 `CHANGELOG.md`；
+2. 本地 `ruff check .` + 全量测试（+ POSIX 预演）；
+3. `git tag v<版本> && git push origin v<版本>` 触发 release 流水线；
+4. 在 Actions 页面核对三平台资产（zip / tar.gz / AppImage / dmg / setup.exe）。

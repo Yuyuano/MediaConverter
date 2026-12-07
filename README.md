@@ -242,6 +242,7 @@ set MEDIACONVERTER_LANG=en   # English
 
 ```
 MediaConverter/
+├── AGENTS.md                     # Agent 入口文档（概览 / 命令 / 护栏 / 上下文路由）
 ├── main.py                       # GUI 入口（PyQt6）
 ├── tui.py                        # TUI 入口（先关日志闸门、定语言，再 import App）
 ├── build.py                      # 打包脚本（--ui gui|tui|both × --variant slim|full，平台自适应）
@@ -254,6 +255,7 @@ MediaConverter/
 │   └── macos/make_dmg.sh         # .app → dmg（hdiutil）
 ├── LICENSE                       # GPLv3 许可全文（安装包 / 便携包都会附带）
 ├── core/                         # 业务逻辑层（无 Qt / Textual 依赖）
+│   ├── Agent.md                  # 本层 Agent 文档（引擎机制 / 队列 / 更新器 / 方法表）
 │   ├── platform_compat.py        # 跨平台兼容层（子进程标志/文件管理器/包管理器/语言/字体）
 │   ├── converter.py              # 转换引擎（组合 Probe/CommandBuilder/ProgressParser）
 │   ├── ffmpeg.py                 # FFmpeg 路径查找 + GPU 检测（NVENC/AMF/QSV/VideoToolbox/VAAPI）
@@ -268,6 +270,7 @@ MediaConverter/
 │   ├── validators.py             # 参数白名单 + 路径校验 + 尺寸解析
 │   └── paths.py                  # 运行时路径（frozen 适配；只读安装回落用户数据目录）
 ├── gui/                          # PyQt6 GUI 层
+│   ├── Agent.md                  # GUI Agent 文档（主题 / 控件 / 线程安全 / 平台适配）
 │   ├── main_window.py            # 主窗口（侧边栏 + QStackedWidget + 状态栏）
 │   ├── pages/convert_page.py     # 自包含转换页（实例化 3 次：视频/图片/音频）
 │   ├── widgets/                  # 参数面板 / 文件拖拽 / 格式选择 / 进度日志 / 历史表
@@ -276,11 +279,14 @@ MediaConverter/
 │   ├── theme.py                  # WinUI 3 双主题 token 管理器
 │   └── styles/material.qss       # WinUI 3 QSS 模板（{token} 占位符）
 ├── tui/                          # Textual TUI 层（与 gui/ 互不 import，只共享 core/）
+│   ├── Agent.md                  # TUI Agent 文档（分层 / 线程模型 / i18n / 布局回归）
 │   ├── app.py                    # 只做 UI：布局 / 快捷键 / @work(thread=True)
 │   ├── worker.py                 # 只做业务：探测 / 转换 / 批量 / 命令预览
 │   ├── log_bridge.py             # 控制台日志闸门 + logging → 日志面板桥接
 │   └── i18n.py                   # t('中文','English') 成对文案
-├── tests/                        # unittest（852 用例 / 28 文件）
+├── tests/                        # unittest（868 用例 / 32 文件）
+├── scripts/sim_posix_tests.py    # POSIX 平台预演（Windows 开发机上模拟 Linux 跑全量）
+├── docs/agent-guides/            # Agent 主题指南：platform / ffmpeg-and-gpu / build-and-release / testing
 ├── installer/                    # Inno Setup 脚本（common.iss + 四个变体，仅 Windows）
 ├── .github/workflows/            # CI（ci.yml）+ 发布（release.yml），三平台矩阵
 ├── docs/screenshots/             # README 截图
@@ -292,7 +298,7 @@ MediaConverter/
 ### 🧪 测试
 
 ```bash
-# 核心 + GUI + TUI 测试（852 用例）
+# 核心 + GUI + TUI 测试（868 用例）
 .venv\Scripts\python -m unittest discover tests -v
 # Linux / macOS：
 # .venv/bin/python -m unittest discover tests -v

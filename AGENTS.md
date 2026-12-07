@@ -1,263 +1,59 @@
-# AGENTS.md
+# Project Overview
 
-## Run / Test / Build
+MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与 Textual TUI 两套完全解耦的界面共享 `core/` 纯逻辑层，通过 FFmpeg / ffprobe 子进程完成视频、图片、音频互转（剪辑、裁剪、压缩、批量、拼接、硬件加速、自动更新），可打包为便携版 / 安装版，跨 **Windows / Linux / macOS**。技术栈：Python 3.12 · PyQt6 · Textual · FFmpeg · PyInstaller · GitHub Actions。
 
-```bash
-# All commands use the venv python directly (no activate needed)
-.venv\Scripts\python.exe main.py              # Run GUI
-.venv\Scripts\python.exe tui.py               # Run TUI (Textual terminal UI)
-.venv\Scripts\python.exe -m unittest discover tests -v  # Run all tests (852 tests across 28 files)
-.venv\Scripts\python.exe -m unittest backup.test_converter -v  # Run legacy CLI tests (19 tests; total 871)
-.venv\Scripts\python.exe build.py --ui gui --variant full   # GUI Full -> MediaConverter/ (bundled FFmpeg, Windows only)
-.venv\Scripts\python.exe build.py --ui gui --variant slim   # GUI Slim -> MediaConverter-slim/
-.venv\Scripts\python.exe build.py --ui tui --variant full   # TUI Full -> MediaConverterTUI/ (console kept)
-.venv\Scripts\python.exe build.py --ui tui --variant slim   # TUI Slim -> MediaConverterTUI-slim/
-.venv\Scripts\python.exe build.py --ui both --variant both  # All four packages (release)
-.venv\Scripts\python.exe build.py --ui tui --variant slim --dry-run  # Print PyInstaller args only
-.venv\Scripts\python.exe pack_release.py   # 产物目录 -> dist-release/*.zip（Windows）/ *.tar.gz（POSIX），与 CI 发版同一脚本
-.venv\Scripts\python.exe packaging\gen_icon.py  # ico/Miku.ico -> build/icons/MediaConverter-256.png + .icns
-.venv\Scripts\python.exe build_installer.py --iscc "D:\Inno Setup 7\ISCC.exe"  # 四个便携版 -> dist-release/installer/*-setup.exe（仅 Windows）
-```
-
-**Linux / macOS**（同一套脚本，只是 venv 路径与 arch 不同；`--variant` 缺省值在 POSIX 上是 `slim`）：
+## Essential Commands
 
 ```bash
-.venv/bin/python main.py / .venv/bin/python tui.py
-.venv/bin/python -m unittest discover tests -v
-.venv/bin/python build.py --ui both --variant slim        # -> MediaConverter-slim/、MediaConverterTUI-slim/
-.venv/bin/python build.py --ui gui --variant slim         # macOS 上 -> MediaConverter-slim.app（--windowed）
-.venv/bin/python packaging/gen_icon.py
-bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release   # -> *.AppImage
-bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release     # -> *.dmg
-bash 脚本在 Windows 上没有 bash 时无法执行，可只做静态检查（YAML/shellcheck 在 CI 里跑）
+# 依赖（Windows 用 .venv\Scripts\...，Linux / macOS 用 .venv/bin/...）
+.venv\Scripts\pip install -r requirements.txt
+
+# 运行
+.venv\Scripts\python main.py          # GUI
+.venv\Scripts\python tui.py           # TUI
+
+# 测试（改代码后必须跑；GUI 用例需要 offscreen）
+$env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
+.venv\Scripts\python -m unittest backup.test_converter -v
+.venv\Scripts\python scripts\sim_posix_tests.py    # POSIX 平台预演（跨平台改动必跑）
+
+# 静态检查（与 CI 同一配置：语法错误 + 未定义名称）
+.venv\Scripts\ruff check .
+
+# 打包（--ui gui|tui|both × --variant full|slim）
+.venv\Scripts\python build.py --ui both --variant slim
+.venv\Scripts\python build.py --ui tui --variant slim --dry-run
+.venv\Scripts\python pack_release.py          # -> dist-release/*.zip（Windows）/ *.tar.gz（POSIX）
+.venv\Scripts\python build_installer.py       # 仅 Windows：Inno Setup 安装包
+
+# 发版（版本号唯一来源：core/constants.py 的 APP_VERSION）
+git tag v5.6.2 && git push origin v5.6.2
 ```
 
-GUI 测试需要 `QT_QPA_PLATFORM=offscreen`（三平台通用）；Windows 下控制台日志还需 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8`。
+POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS dmg 见打包指南。
+**Windows 没有 `python` 在 PATH 上时**必须用完整 `.venv\Scripts\python.exe`。
 
-Install deps: `.venv\Scripts\pip.exe install -r requirements.txt`
-(colorama is now uncommented in requirements.txt for legacy backup tests)
-TUI deps: `textual` 已包含在 requirements.txt（运行 `tui.py` 必需，GUI 不需要）
-Build deps (optional): `.venv\Scripts\pip.exe install pyinstaller>=5.0`
+## Global Guardrails
 
-Create venv (if missing): `python -m venv .venv`
+- **平台专有调用只能走 `core/platform_compat.py`**：禁止 `subprocess.CREATE_NO_WINDOW`、`os.startfile`、`xdg-open`、`where`、`ffmpeg.exe` 字面量；改用 `no_window_kwargs()` / `open_path()` / `reveal_path()` / `shutil.which()` / `FFMPEG_EXE`。
+- **不写项目目录之外的文件**：日志 / 历史 / 临时文件只落 `history/`、`tmp/`（经 `core/paths.py`）；唯一例外是程序目录不可写时自动回落用户数据目录。
+- **不改系统环境**：不设/删环境变量、不改 PATH 与注册表、不装全局包；`pip` 只能装进项目 venv。
+- **未经用户明确要求，不做仓库级操作**：不 commit / push / tag / 改 `.git`，不改 `installer/*.iss` 的 UTF-8 BOM 与编码。
+- 异常必须写具体类型（`OSError` / `ValueError` / `SubprocessError` …），禁止裸 `except`。
+- GUI 文案中文；TUI 可见文案必须成对 `t('中文', 'English')`，**TUI 禁止 `print`**。
+- **不硬编码颜色**：QSS `{token}` 或 `theme_manager.tokens.get(key)`；不要新增内联样式。
+- 改代码后必须：`ruff check .` + 全量 `unittest discover tests`；跨平台改动还要按测试指南跑 POSIX 预演。
+- `build/`、`dist/`、`dist-release/`、`MediaConverter*/`、`ffmpeg/`、`history/`、`tmp/` 是生成物 / 运行时数据，不要手改或提交。
+- **文档规范**：根 `AGENTS.md` 只保留四段（Overview / Essential Commands / Global Guardrails / Context Routing）且 **≤200 行**；新的模块或主题知识必须写进对应 `Agent.md` 或 `docs/agent-guides/*.md`，并在 Context Routing 挂上链接（按需加载，禁止把细节堆回根文件）。`tests/test_agents_docs.py` 会校验行数、章节顺序与链接有效性。
 
-The venv python path must be the full `.venv\Scripts\python.exe` — do not rely on `python` being on PATH.
+## Context Routing
 
-**QSS theme uses WinUI theme resources pre-blended into solid colors** — no rgba translucency. WinUI fills are alpha-layered (`LayerFillColorDefault` = #80FFFFFF, `CardBackgroundFillColorDefault` = #B3FFFFFF …); `gui/theme.py` `_build_tokens(theme)` walks the official layering order (base → layer → card → control) and blends each resource onto the layer below via `_over()`/`_blend()`, since QSS cannot composite background layers. Token keys mirror the WinUI resource names (`card`, `control`, `stroke`, `stroke_strong`, `text_secondary`, `accent_fill` …). `material.qss` styles both `QPlainTextEdit` and `QTextEdit` (shared selector) since `ProgressPanel` and `BatchDialog` use `QTextEdit` for HTML-colored log output. **DO NOT add hardcoded color values inline in Python widgets** — use QSS ObjectName selectors or `theme_manager.tokens.get('key')` for dynamic colors. **Plain `QWidget` subclasses do NOT paint QSS backgrounds** — set `Qt.WidgetAttribute.WA_StyledBackground` (done for `Sidebar`, `sidebarSep`, main window `centralWidget`).
-
-**PyQt6 6.7+ removed `QTextEdit.appendHtml()`** — replace with `textCursor().movePosition(End) + insertHtml()` + `insertBlock()`.
-
-**Lint**: `ruff` 已配置（`ruff.toml`，只启用 E9/F63/F7/F82 —— 语法错误 + 未定义名称，不含风格规则，避免历史代码一次性大改）。运行 `.venv\Scripts\pip install ruff` 后 `.venv\Scripts\ruff check .`；CI 用同一配置，本地绿 = CI 绿。收紧规则时改 `ruff.toml` 的 `select` 并先本地跑通全量测试。
-
-**WinUI 3 / Fluent Theme System**: Dual light/dark themes via `gui/theme.py` ThemeManager — **default is light** (蓝白主色调). Accent is the Windows default blue ramp (`#0078D4`): light theme fills with `AccentDark1 #0067C0` + `AccentDark2 #003E92` text, dark theme with `AccentLight2 #4CC2FF` + `AccentLight3 #99EBFF`, text-on-accent white/black respectively. Radii follow `ControlCornerRadius=4` / `OverlayCornerRadius=8`; every edge is a 1px hairline; control height 32epx; type ramp Caption 12 / Body 14 / Body Strong 14 Semibold / Subtitle 20 Semibold (Segoe UI Variable + Microsoft YaHei UI fallback). QSS is a single template `gui/styles/material.qss` with `{token_name}` placeholders. At startup, `main.py` creates ThemeManager, calls `load_theme()`, which does `template.format(**tokens)` → `app.setStyleSheet()`. Theme toggle lives in the **sidebar footer** (`Sidebar.btn_theme` → `theme_toggle_requested`), not the status bar. Icons are per-theme SVG rendered by `ThemeManager.render_icons()` into `history/.icons/<theme>/` (fallback: system temp dir) and referenced from QSS via the injected `{icons_dir}` token / from Python via `tm.icon_path(name, variant)`; widgets that cache icons must expose `refresh_icons()` / `refresh_theme()` and be re-invoked after `toggle()`. Preference saved to `history/.theme_pref`. Token dicts (`DARK_TOKENS` / `LIGHT_TOKENS`) defined in theme.py with derived solid tokens auto-computed by `_derive_tokens()` (state layers pre-blended by `_blend()`). DO NOT add hardcoded colors inline in Python — use QSS ObjectName selectors instead. Dynamic colors (like status bar messages) must use `theme_manager.tokens.get('key')`. FileDropWidget's drop label uses dynamic property `state` (`""`/`"drag"`/`"selected"`) + `style().unpolish()/polish()` for its three visual states — never inline styles.
-
-## CI（GitHub Actions）与跨平台
-
-两条流水线，**测试与打包均为 Windows / Ubuntu / macOS 三平台矩阵**（`fail-fast: false`）：
-
-- `.github/workflows/ci.yml` —— 推 `main`、任意 PR、手动触发。三个 job：
-  - `lint`（`windows-latest` + `ubuntu-latest`）：`ruff check .`；
-  - `test`（三平台矩阵）：`python -m unittest discover tests -v` + `python -m unittest backup.test_converter -v` + `build.py --ui both --variant both --dry-run`，失败时上传 `history/*.log`；
-  - `package`（仅 `main` push）：三平台各打一轮 **Slim** 验证打包链路 —— Windows 出 onedir、Linux 出 `*.AppImage`（`packaging/linux/build_appimage.sh`）、macOS 出 `.app` + `*.dmg`（`packaging/macos/make_dmg.sh`），产物存 7 天。
-- `.github/workflows/release.yml` —— 推 `v*` 标签或手动触发。版本号用 `python -c` 读取（不再依赖 PowerShell）→ 三平台测试闸门 → `build` 矩阵：Windows `FFMPEG_AUTO_DOWNLOAD=true FFMPEG_SKIP_CONFIRM=true build.py --ui both --variant both` + `pack_release.py`（4 个 zip）+ Inno Setup（找 `ISCC.exe`，缺失时 `choco install innosetup`，仍失败只 `Write-Warning` 跳过）；Linux / macOS 打 Slim + `pack_release.py`（tar.gz）+ AppImage / dmg → 各平台 `upload-artifact` → `release-assets` job（ubuntu + bash）`download-artifact` 汇总后 `gh release create/upload --clobber`，**硬校验 zip/tar.gz/AppImage/dmg 四类资产齐全**（缺则失败），`setup.exe` 缺失只告警。
-- `.github/dependabot.yml` —— pip（周更）+ GitHub Actions（月更）自动升级 PR。
-- **CI 环境硬约束**：三平台统一 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` / `QT_QPA_PLATFORM=offscreen` / `MEDIACONVERTER_NO_UPDATE_CHECK=1`；Ubuntu 需先 `apt-get install` 无头 Qt 依赖（`libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3 libfontconfig1 libglib2.0-0`，24.04 上 glib 包名为 `libglib2.0-0t64`，workflow 已做双名 fallback）。
-- **路径断言必须归一化**：Windows runner 的 `%TEMP%` 是 8.3 短路径（`C:\Users\RUNNER~1\...`），而 `validate_output_dir()` 会 `realpath` 展开成长名，直接比字符串会误判。涉及临时目录的路径断言统一用 `_real()`：`os.path.normcase(os.path.realpath(...))`；POSIX 上同一套写法同样成立。
-- **测试不需要本机 FFmpeg**：测试全部 mock（删除 `ffmpeg/` 后 852 + 19 用例仍全绿）；只有 Windows Full 版打包才需要 FFmpeg，由 `FFMPEG_AUTO_DOWNLOAD=true` 下载。
-- 发版只需改 `core/constants.py` 的 `APP_VERSION` + 打 `v<版本>` 标签；tag 与 `APP_VERSION` 不一致时 release 流程只告警不失败。
-- **换行符**：仓库根 `.gitattributes` 强制 `*.sh` / `*.py` / `*.yml` / `*.md` / `*.desktop` 为 LF（CRLF 的 bash 脚本在 Linux/macOS 上会 `bad interpreter`），`*.ico/*.png/*.icns` 标记为 binary。
-
-## Architecture
-
-Three-layer design: `core/` (pure logic, no Qt), `gui/` (PyQt6 widgets + workers), `gui/pages/` (page-level composition).
-
-TUI 版本（`tui.py` + `tui/`）与 GUI 并列，复用同一套 `core/`，UI 层完全独立：`tui.py` 是入口（先关控制台日志闸门 → 装日志 → 定语言 → 再 import App）；`tui/app.py` 只做 UI（Textual App/ModalScreen/CSS/BINDINGS/`@work(thread=True)` 启动器/`call_from_thread` 落点）；`tui/worker.py` 只做业务（ffmpeg 初始化、探测、单文件与批量转换、命令预览、输出路径与选项构建，零 textual/PyQt 依赖）；`tui/log_bridge.py` 是控制台日志闸门 + logging→日志面板桥接（不依赖 textual，入口在 import App 之前就要能用）；`tui/i18n.py` 提供 `t('中文','English')` 成对文案与语言解析（环境变量 `MEDIACONVERTER_LANG` 或系统语言）。`gui/` 与 `tui/` 互不 import，只共享 `core/`；FFmpeg 检测/安装等共用逻辑放在 `core/ffmpeg_setup.py`，由 GUI 与 TUI 分别弹各自的询问 UI。**GPU 状态在 TUI 里必须中英成对**：`tui/worker.py` 的 `gpu_reason_pair()` / `gpu_status_message()` / `gpu_advice_pairs()` 把 `GPUStatus` 字典转成成对文案（core 的 `message/advice` 是中文单语，不进英文界面），`bootstrap()` 返回 `gpu_status`（`as_dict()`）与 `gpu_hint`；core `init()`/`convert()` 通过 `on_log`/logging 发出的中文 GPU 行由 `is_core_gpu_noise()` / `localize_core_gpu_log()` 丢弃或本地化，`_BootstrapLogFilter` 只在该段代理 `emit_log`（info 照旧、warning 丢弃），`tui/log_bridge.py` 的 `TUILogHandler(record_filter=...)` 同步过滤面板输出 —— **`history/converter.log` 永远保留完整原文**，不要连日志文件一起过滤。
-
-- `core/platform_compat.py` — **跨平台兼容层（唯一允许出现平台判断的地方）**：`IS_WINDOWS/IS_MACOS/IS_LINUX`、`EXE_SUFFIX/FFMPEG_EXE/FFPROBE_EXE`、`no_window_kwargs()`（Windows `CREATE_NO_WINDOW` / POSIX `{}`，用法 `subprocess.Popen(..., **pc.no_window_kwargs())`）、`detached_kwargs()`、`decode_console_output()`、`open_path()/reveal_path()`（`os.startfile` / `open` / `xdg-open` / `explorer /select`）、`package_manager()` + `ffmpeg_install_command()` + `ffmpeg_install_hint(lang)` + `system_ffmpeg_dirs()`、`auto_update_supported()`、`user_language()`（Win32 API / macOS `defaults` / `LANG` 环境变量）、`gui_font_family()/monospace_font_family()`、`app_executable()`、`path_sep()`（PyInstaller `--add-data` 分隔符）、`shell_join()`（`list2cmdline` / `shlex.join`）、`escape_concat_path()`（Windows 转义反斜杠、POSIX 保留）。**新增平台专有逻辑一律加到这里，不要在业务代码里散落 `os.name` 判断。**
-- `pack_release.py` — 发布包打包：Windows 压成 `dist-release/MediaConverter-v<ver>-full.zip` 等 4 个 zip；Linux / macOS 压成同名 `.tar.gz`（tar 保留可执行位）。**zip 内 `arcname` 必须是 `/` 分隔**（`str(Path)` 在 Windows 会写反斜杠，Linux 解压出一个畸形文件）；`package_name()` / `archive_suffix()` / `arcname_for()` 是纯函数（`tests/test_pack_release.py`），CI `release.yml` 与本地手工发版共用。
-- `packaging/` — 跨平台打包辅助：`packaging/gen_icon.py`（`ico/Miku.ico` → `build/icons/MediaConverter-256.png` + 手写 `icns`，不需要 Pillow/iconutil；**`python packaging/gen_icon.py` 执行，不要 `python -m packaging.gen_icon`** —— PyPI 的 `packaging` 包会遮蔽这个隐式命名空间包，也不要在 `packaging/` 里加 `__init__.py`）、`packaging/linux/build_appimage.sh <app-dir> <out-dir>`（AppDir + appimagetool，`$APPIMAGETOOL` / `$APPIMAGETOOL_EXTRACT=1` 可用）、`packaging/macos/make_dmg.sh <app-path> <out-dir>`（`hdiutil`）。
-- `build_installer.py` — **Inno Setup 安装包构建（仅 Windows）**：把四个便携版目录编译成 `dist-release/installer/MediaConverter[-TUI]-v<版本>-<full|slim>-setup.exe`。自动查找 `ISCC.exe`（`--iscc` / `ISCC_PATH` / 常见安装路径），版本号从 `APP_VERSION` 读取并通过 `/DAPP_VERSION=<ver>` 传给 ISCC；`--variant` 可只编译单个变体，`--dry-run` 只打印命令；**非 Windows 直接打印提示并 `return 0`**。产物命名 / 参数解析有单测（`tests/test_build_installer.py`）。
-- `installer/common.iss` + `installer/{gui,tui}-{full,slim}.iss` — Inno Setup 脚本：`common.iss` 集中维护发布者（遇缘）、项目网址、版权（`Copyright © 2026 遇缘 · GPLv3`）、GPLv3 许可页、图标、安装范围（默认当前用户，向导可选所有用户）、开始菜单 / 可选桌面快捷方式；四个变体脚本只声明 `AppId`（互相独立，可并存安装）与源目录 / 主程序名。脚本必须是 **UTF-8 with BOM**。**中文语言文件随仓库提供**（`installer/Languages/ChineseSimplified.isl`，取自 jrsoftware/issrc `is-6_2_2` 的 Unofficial 翻译，UTF-8 BOM），`MessagesFile` 指向该相对路径而**不是** `compiler:Languages\ChineseSimplified.isl` —— GitHub runner 的 Inno Setup 默认不带非官方语言文件，会直接编译失败。
-- `LICENSE` — GPLv3 全文（安装包内附带；`build.py` 也会把它复制进四个便携产物目录，随 `pack_release.py` 的 zip 分发）。
-- `main.py` — GUI entrypoint; `main()` function handles `sys.path` setup, logging config, QApplication creation, stylesheet loading, and MainWindow launch. No module-level side effects.
-- `core/constants.py` — shared file extension sets (`VIDEO_EXTS`, `IMAGE_EXTS`, `AUDIO_EXTS`, `ALL_MEDIA_EXTS`) + `APP_VERSION` + `DEFAULT_CRF`, `DEFAULT_AUDIO_BITRATE`, `DEFAULT_IMAGE_QUALITY`, `MAX_HISTORY_RECORDS`, `FFMPEG_SUBPROCESS_TIMEOUT`
-- `core/converter.py` — MediaConverter engine, **composes** `MediaProbe` + `CommandBuilder` + `ProgressParser`. Uses callbacks (`set_callbacks()` API) not print(). `convert()` validates `ffmpeg_path` before building command. Exposes `build_command(input, output, opts)` for preview. `_cancel_event` (threading.Event) checked inside `_process_lock` before Popen to prevent TOCTOU race. `_callback_lock` protects `set_callbacks()`. **`_run_ffmpeg()` reads stdout via a dedicated reader thread + `queue.Queue` with a deadline** (see Key gotchas) so timeout still fires when ffmpeg hangs with an open pipe. **读完管道后必须显式 `_wait_returncode()`**：读取线程在 EOF 先结束、`process.returncode` 仍是 `None`，旧实现据此误判"转换失败，返回码: None"（已修）。成功判定用 `_output_snapshot()`/`_output_produced()`（运行前后大小+mtime 比对）；失败走 `_explain_failure()` 归类中文原因（磁盘/权限/输入损坏/驱动/编码器…），并把**完整命令 + 返回码 + FFmpeg 输出尾部 20 行**写进 `history/converter.log`。GPU 路径失败时 `_retry_with_cpu()` 自动用 CPU 重试一次（磁盘/权限/输入损坏类失败不重试）。
-- `core/paths.py` — runtime path helpers (frozen-aware): `program_dir()` / `data_root()` / `history_dir()` / `tmp_dir()` / `user_data_dir()` / `reset_cache()`. **All temp products (concat filelist, thumbnails) MUST use `tmp_dir()`** — never system `%TEMP%` (hard constraint: everything stays inside the project). **唯一例外**：程序目录不可写时（Linux 装到 `/usr`、macOS 装到 `/Applications`、AppImage 只读挂载），`data_root()` 用写探针检测后回落到 `user_data_dir()`（Linux `~/.local/share/MediaConverter`、macOS `~/Library/Application Support/MediaConverter`、Windows `%LOCALAPPDATA%`），再不行才退到系统临时目录 —— 否则启动即崩。
-- `core/probe.py` — MediaProbe: ffprobe-based file probing (get_info/get_duration/get_file_summary/detect_crop/extract_thumbnail/export_file_info/estimate_output_size). `get_info()` uses **`-of json` + `json.loads`** (not fragile text parsing). Built-in `_info_cache` per filepath eliminates redundant ffprobe subprocess calls.
-- `core/command_builder.py` — CommandBuilder: all FFmpeg command-building logic extracted from MediaConverter (build_video_opts/build_gif_opts/build_audio_opts/build_image_opts/build_filter/build_img_to_video_cmd/build_stream_copy_cmd/get_gpu_encoder/map_gpu_preset). Stateless — reads GPU state from shared FFmpegManager.
-- `core/progress_parser.py` — ProgressParser: `parse_progress(line, total_duration)` and `compute_eta(line, total_duration)`. Microsecond parsing uses `rjust(6,'0')` (not the old buggy `ljust`). `parse_time_to_seconds()` for HH:MM:SS / MM:SS / plain seconds.
-- `core/queue.py` — batch queue with ThreadPoolExecutor; `_tasks_lock` protects task list mutations; results returned in **submission order** via `results_map[task.id]`; catches `TypeError` in addition to `OSError/ValueError/RuntimeError/SubprocessError`
-- `core/ffmpeg.py` — FFmpegManager (path finder + GPU detection + SHA256 fingerprint); `find_ffmpeg()` 复用 `core.ffmpeg_setup.candidate_paths()`，顺序为 **`FFMPEG_PATH` → 本机安装（各平台常见目录，见 `platform_compat.system_ffmpeg_dirs()`）→ 打包内置（程序目录 / `ffmpeg/` / `_MEIPASS`）**，兜底用 `shutil.which('ffmpeg')`（**不要用 `where`**，POSIX 没有这个命令）；`_find_ffprobe()` 先找同目录（`FFPROBE_EXE`），再用 `shutil.which('ffprobe')` 回退；`_verify_ffmpeg_hash()` 把 SHA256 指纹写到 **`history_dir()/ffmpeg.sha256`**（不写程序目录，只读安装前缀会失败）；读取 `FFMPEG_PATH` 环境变量。**GPU 检测的产出是 `GPUStatus`（frozen dataclass，`as_dict()` 供 TUI）**：`hardware_type/hardware_name/driver_version/required_version/encoder/hwaccel/usable/reason/message/advice/detail`，`reason` 取 `GPU_OK`/`GPU_NO_HARDWARE`/`GPU_ENCODER_MISSING`/`GPU_DRIVER_TOO_OLD`/`GPU_DRIVER_MISSING`/`GPU_RUNTIME_MISSING`/`GPU_VERIFY_FAILED`（`GPU_REASON_LABELS` 是中文短标签）。**候选表按平台**（`_gpu_candidates()`）：Windows = NVENC/AMF/QSV（hwaccel `cuda/d3d11va/qsv`），macOS = VideoToolbox（`h264_videotoolbox`/`hevc_videotoolbox`，hwaccel `videotoolbox`，`hardware_type` 固定为 `apple`），Linux = NVENC + VAAPI（`h264_vaapi`/`hevc_vaapi`/`av1_vaapi`，hwaccel `vaapi`）+ QSV；**VAAPI 额外要求真实渲染节点**（`vaapi_devices()`，`/dev/dri/renderD*`），并单列 `_verify_vaapi_encoder()` 用 `-vaapi_device ... -vf format=nv12,hwupload` 实测。流程 = `ffmpeg -encoders` 找候选 → 逐个 1 帧 lavfi 实测 → 失败时 `_probe_gpu_hardware()` 按平台探测真实显卡（Windows WMI `Get-CimInstance Win32_VideoController` + `wmic` 兜底；Linux `nvidia-smi` / `lspci -nn`；macOS `system_profiler SPDisplaysDataType -json`；`nvidia-smi` 在 POSIX 上兜底 `/usr/bin/nvidia-smi`）→ `_classify_gpu_failure()` 按 FFmpeg 原文归类（NVIDIA 驱动过旧、VAAPI/libva、VideoToolbox）→ `_build_message/_build_advice` 生成结论与平台化建议。**"本机有卡但不可用"必须用 WARNING 级别记录并给出建议**。`detect_gpu()` 缓存于 `_GPU_DETECT_CACHE`（键 = ffmpeg path + mtime_ns + size），`clear_gpu_cache()` 供测试使用；`gpu_type`/`hwaccel` 仅在 `usable=True` 时非空。
-- `core/ffmpeg_setup.py` — FFmpeg 来源探测 + 安装（纯业务、无 UI）：`candidate_paths()`（env → system → bundled）、`detect_ffmpeg()`（返回 `path/source/ffprobe/winget/install_hint`）、`winget_available()` / `winget_install_command()` / `install_ffmpeg_via_winget(on_log)`（流式输出、超时 kill；**仅 Windows**）、`install_supported()`（应用内自动安装能力 = Windows + winget）、`install_hint_available()` / `install_hint(lang)` / `install_command_text()`（Linux/macOS 给 `brew` / `sudo apt-get` 等可复制命令）、`should_prompt_install()` / `mark_prompted(choice)`（状态存 `history/ffmpeg_setup.json`，**只询问一次**）、`reset_prompt_state()`、`describe_unavailable()`（按平台给中文排查提示）。GUI 与 TUI 共用这一份逻辑，不要各自实现。
-- `core/updater.py` — **更新检查与自动更新（纯业务、无 Qt / Textual，GUI 与 TUI 共用）**：版本解析与比较（`parse_version` / `compare_versions` / `is_newer`）；`check_for_update()` 查询 GitHub `releases/latest` 并把网络 / API / 解析错误统一转成 `UpdateCheckResult(ok=False)`（**不向 UI 抛异常**）；`detect_build_info()` 探测构建形态（`ui` / `variant` full|slim|source / `frozen` / `installed`（有 `unins*.exe`）/ `program_dir`）；`expected_asset_name()` + `find_update_asset()` / `update_asset_for()` 按构建形态选包（**安装版 `*-setup.exe`、便携版 `*.zip`、源码运行返回 None**）；`download_update()` 下载到 `tmp/updates/`（进度回调 + 取消事件，取消抛 `UpdateCancelled`）；`UpdateSettings` 持久化到 `history/update.json`（原子写，字段 `auto_check` / `auto_download` / `browser_on_update` / `ignored_version` / `last_check` / `downloaded_version` / `downloaded_path`，损坏回退默认；`should_auto_check()` 做 24h 节流、`ignore_version()` 实现「不再提醒」、`existing_download()` 复用已下载包）；`build_update_script()` 生成 PowerShell 更新器（**等待主进程退出 → 安装版静默运行 setup.exe / 便携版 Expand-Archive + robocopy 覆盖并排除 `history/`、`tmp/` → 重启新程序 → 清理暂存**，日志写 `tmp/updates/apply_update.log`），`apply_update()` 落盘脚本并以分离进程启动 `powershell.exe`，调用方随后退出程序；`open_url()` / `format_bytes()` / `format_check_time()` 供 UI 复用。
-- `gui/workers/install_ffmpeg_worker.py` — QThread 包装 `install_ffmpeg_via_winget`：`log(str)` 实时输出、`done(bool)` 结果；`gui/main_window.py` 在 `_on_gpu_detected` 后调用 `_maybe_prompt_install_ffmpeg()`（QMessageBox 询问一次）→ `_start_install_ffmpeg()`，安装完成重新 `init()` 三个转换器。
-- `core/history.py` — HistoryManager (conversion records in program dir `history/`); **frozen-aware** (uses `sys.executable.parent` when bundled); `add_record()` accepts optional `output_file` parameter to store output path; thread-safe via `_lock`; supports `delete_record(index)` and `clear_history()`; uses **atomic writes** (`tempfile.mkstemp` + `os.replace`) to prevent corruption on crash
-- `core/options.py` — ConvertOptions dataclass (fields: width, height, **fps: Optional[float]**, quality, bitrate, audio_bitrate, audio_codec, codec, preset, extra_args, output_dir, start_time, trim_duration, use_gpu, **rotate: Optional[int]**, **flip_h: bool**, **flip_v: bool**). `crop_*` fields are `Optional[int] = None`. `__post_init__` validates: quality >= 0, fps > 0, codec in `_VALID_CODECS`, preset in `_VALID_PRESETS`, **audio_codec in `_VALID_AUDIO_CODECS`**, **bitrate/audio_bitrate regex**, **start_time/trim_duration regex**, **width/height/crop_* non-negative**.
-- `core/validators.py` — extra_args whitelist (`SAFE_FFMPEG_FLAGS`) + value blacklist (`_EXTRA_ARG_DENY_RE` blocks `;&|`$(){}\n\r=<>`), output_dir validation (resolves symlinks via `os.path.realpath`), `SIZE_PRESETS` (4K/2K/1080p/720p/480p), precompiled `_SIZE_RE`, `parse_size` supports height-only (`x720`), **rejects zero dimensions**
-- `gui/main_window.py` — main window with sidebar + QStackedWidget layout; thin shell (~150 lines); **creates independent MediaConverter per page** (3 instances, not shared) for callback/process isolation; status bar has `_status_label` (level driven by the QSS dynamic property `level`, no inline stylesheet), a permanent GPU badge `_gpu_badge` (objectName switches between `badge`/`badgeSuccess`/`badgeWarning`) and `_ver_label`; `_apply_responsive()` implements the breakpoints — sidebar collapses to a 64px rail below `design.BP_RAIL` (unless the user collapsed it manually) and convert pages stack vertically below `design.BP_STACK`; `Ctrl+1..4` switch pages; `_on_gpu_status(status)` 把 GPUStatus 落成状态栏文案（`GPU: <型号>（未启用：驱动过旧）`）+ tooltip（message + advice）+ 视频页日志面板的 warning 建议（`_gpu_warning_logged`/`_gpu_advice_shown` 保证只写一次）；`_on_replay` calls `page.param_panel.apply_options()` to restore parameters **and restores the output directory from `record['output']` (or `options.output_dir`)**; 启动约 **2.5s** 后经带父对象的 `QTimer` 触发一次自动更新检查（`UpdateSettings.should_auto_check()` 做 24h 节流，实际网络请求在 `UpdateWorker` 后台线程），侧栏「关于」与 `F1` 打开 `AboutDialog`；`closeEvent` uses `requestInterruption()` (not `quit()`) with 5000ms wait for `_detect_worker` before page cleanup, also cleans up `self._converters`
-- `gui/pages/convert_page.py` — self-contained conversion page widget; instantiated 3× (video/image/audio), each with its own FileDropWidget, FormatSelector, ParamPanel, ProgressPanel, and worker management. **Layout (v2)**: `PageHeader` (title + flow hint + 批量转换/视频拼接) → `QSplitter` with a scrollable left column (源文件 / 输出格式 / 输出位置 cards) and a right column (转换参数 card, internal scroll) → a full-bleed **action bar** holding `ProgressPanel` + 预览命令 + 开始转换 so the primary action and progress are always visible. Completion no longer pops a modal: it sets the progress badge to 完成 and reveals an 「打开输出目录」 button; shortcuts Ctrl+O / Ctrl+Enter / Ctrl+P / Ctrl+B / Ctrl+L; `set_stacked(bool)` switches to the vertical layout, `refresh_theme()` re-renders icons; single `QApplication` import; `_get_output_path` validates output directory via `validate_output_dir()` to prevent path traversal; **`_run_compress()` floors the derived video bitrate at 64k** (short video + small target would otherwise yield 0k and fail silently) and emits a status message when clamped
-- `gui/widgets/sidebar.py` — WinUI NavigationView-style drawer with 4 items (themed SVG icons, grouped 转换 / 记录), 208px wide; `set_collapsed(True)` switches to a 64px icon rail (`[collapsed="true"]` QSS centres the icon) and emits `collapse_toggled`; footer holds the theme toggle + version and the About entry (bottom-left 「关于」 button, emits an about-request signal); `refresh_icons()` must be called after a theme switch (active item uses the `onsc` variant, others `muted`)
-- `gui/widgets/param_panel.py` — three collapsible sub-panels (video/image/audio), switched by `set_media_type()`. Output directory is handled by `convert_page.py`, NOT inside param_panel. Has `apply_options(dict)` method for restoring historical parameters:
-  - **GPU 状态展示**：`set_gpu_available(...)` 向后兼容地接收 `hardware_name/reason/required_version/advice`；`set_gpu_status(status)` 接收 `core.ffmpeg.GPUStatus` 并把"识别到显卡但编码不可用（驱动过旧等）"的原因写进 GPU 复选框 tooltip（不可用时控件保持禁用、GPU 编码器不入下拉）。**硬件编码可用时 `set_gpu_available(True, ...)` 会默认勾选 GPU 加速**（用户仍可手动取消；不可用时强制取消勾选），`apply_options()` 按历史记录的 `use_gpu` 还原（GPU 不可用时保持未勾选）。**不要硬编码颜色 / 不新增 QSS。**
-  - **Video**: resolution, fps, quality/CRF, bitrate, codec, preset, GPU, trim (checks `check_trim` when start/duration present), **stream_copy/remove_audio/replace_audio_file/rotate/flip** (v5.3 restored), audio codec+bitrate
-  - **Image**: quality (1-100 unified scale), resize (width/height)
-  - **Audio**: audio codec, audio bitrate — **audio page `get_options()` writes `opts.audio_codec` (NOT `opts.codec`)**; `apply_options` reads `audio_codec` with fallback to legacy `codec` key; bitrate goes to `combo_audio_only_bitrate` (not the video-panel `combo_audio_bitrate`)
-- `gui/widgets/progress_panel.py` — status badge + progress bar + ETA + **collapsible** log + cancel; log is hidden by default and auto-expands on `warning`/`error` (`toggle_log()` / `set_log_visible()`); `set_status(text, level)` swaps the badge objectName (`badge`/`badgeSuccess`/`badgeWarning`/`badgeError`); muted progress colour comes from the theme token instead of a hardcoded hex; `append_progress` shows ffmpeg real-time lines (**html.escape'd before insertHtml**), `set_progress_pct` receives parsed percentage; uses `QPropertyAnimation` for smooth bar transitions (old anim is `deleteLater`'d before creating new one to prevent leak); `_animate_progress` guards `state()`/`stop()`/`deleteLater()` with `try/except RuntimeError` to survive C++ object deletion races; uses `QTextEdit.appendHtml()` for colored log output via `gui.theme.format_log_html()`
-- `gui/widgets/format_selector.py` — format selection with optional `media_type` filter; chip-style buttons laid out in a 4-column `QGridLayout` (never a flow layout — Qt caches `heightForWidth` and chips overlapped the hint label); each chip carries a usage hint in `FORMAT_HINTS`, shown in the tooltip and in the `hint_label` under the chips; `select_format(fmt)` for programmatic selection
-- `gui/widgets/file_drop.py` — drag & drop file selector; the **whole dashed zone** (`QWidget#dropZone`, dynamic property `state`) is a click target plus `select_file()` for Ctrl+O; selected state shows a type badge + file name + one-line media meta row with 「媒体信息」/「清除」 ghost buttons; `clear()` emits `file_selected('')` to notify pages; `info_requested(str)` emitted for info dialog; `set_file_info()` displays codec, resolution, **FPS**, duration, and size; changes border color on dragEnter for visual feedback; `dropEvent` picks the **first media file** from the URL list (skips directories, v5.3)
-- `gui/widgets/history_table.py` — conversion history page: `PageHeader` with search box + media-type filter + 刷新 + 清空历史, table (时间/文件/格式/操作) inside a `Card` (`objectName="plainTable"` drops the double border). Filtering keeps a `_row_to_index` map so `_delete_row(row)` still deletes the right record from `HistoryManager`; the empty state distinguishes 「暂无转换记录」 from 「没有匹配的记录」
-- `gui/dialogs/batch_dialog.py` — standalone batch conversion dialog (uses shared `BatchWorker`); has its own `QTextEdit` log panel with colored log levels (via `gui.theme.format_log_html()`); per-row format QComboBox **filtered by input type** (`_VIDEO_FORMATS`/`_IMAGE_FORMATS`/`_AUDIO_FORMATS` — no cross-type silent failures); filename template with quick-insert variable buttons; `_render_template` sanitizes the template literal first, then substitutes each variable with `_safe_name_part()` (illegal Windows chars + `..` → `_`), so `{原路径}` expands to a legal filename; `_start_batch` skips tasks whose output type mismatches input; `_append_log` uses `appendHtml()` for HTML-colored output; `closeEvent` cancels worker on dialog close; `_cancel_batch` calls `wait(3000)` before nullifying worker
-- `gui/dialogs/concat_dialog.py` — video concatenation dialog with draggable file list, stream copy toggle, per-item file picker, and integrated ProgressPanel for real-time progress; uses shared `MediaConverter` from parent (not creating new one — prevents constructor arg type crash); has `_on_concat_done` callback and `closeEvent` override to cancel worker on dialog close
-- `gui/dialogs/info_dialog.py` — media info dialog using QFormLayout; shows codec, resolution, fps, duration, bitrate, file size + thumbnail preview; supports exporting info as TXT/JSON; `closeEvent` **never calls `QThread.terminate()`** — disconnects signals, `requestInterruption()`, `wait(2000)`, then parks still-running workers (keeps reference + `finished → deleteLater`) until they finish naturally; `ThumbnailWorker` cleans up temp file on extraction failure to prevent file leak
-- `gui/dialogs/about_dialog.py` — **关于 / 更新设置对话框**（侧栏「关于」按钮与 `F1` 共用）：展示作者（`APP_AUTHOR` = 遇缘）、`APP_VERSION`、构建类型（`core.updater.detect_build_info()` 的 GUI/TUI × Full/Slim × 安装版/便携版/源码运行）、仓库与 GPLv3 信息；内含更新设置开关（自动检查 / 自动下载 / 用浏览器打开下载页），改动直接写入 `UpdateSettings`（`history/update.json`），并提供「检查更新」按钮；只做 UI，版本比较 / 网络请求全部走 `core.updater`。
-- `gui/dialogs/update_dialog.py` — **更新提醒窗口**：显示新版本号、发布说明与包大小，三个动作「立即更新 / 下次再说 / 不再提醒」（后者写 `UpdateSettings.ignore_version()`），下载与安装进度复用 `UpdateWorker` 的信号；源码运行时只提供「打开 Release 页面」。
-- `gui/workers/` — QThread wrappers that bridge core callbacks to Qt signals
-  - `ConvertWorker` — single file conversion; emits `progress`, `progress_pct`, `eta`, `log`, `finished`
-  - `BatchWorker` — batch conversion (shared by main window and batch dialog); emits `task_done`, `all_done`, `log`, `progress`, `progress_pct`, `eta`; `cancel()` calls `_queue.cancel()` which invokes `converter.cleanup()`
-  - `DetectWorker` — GPU detection on startup; emits `detected(gpu_type, gpu_name)` **and** `gpu_status(object)`（`core.ffmpeg.GPUStatus`，取不到时为 `None`，供 UI 展示"识别到显卡但编码不可用"的确切原因）；checks `isInterruptionRequested()` for clean shutdown
-  - `CropWorker` — async crop detection; emits `crop_ready(dict)`; used by ConvertPage to avoid blocking main thread
-  - `InfoWorker` — async file info loading (replaces sync `get_file_summary` in main thread); emits `info_ready(dict)`
-  - `ConcatWorker` — video concatenation worker (moved from concat_dialog); emits `log`, `progress`, `progress_pct`, `eta`, `finished`
-  - `ThumbnailWorker` — thumbnail extraction worker (moved from info_dialog); emits `thumb_ready(str)`; writes temp JPG to `tmp_dir()` (project-local, never %TEMP%) and unlinks it on failure or interruption
-  - InstallFFmpegWorker — runs core.ffmpeg_setup.install_ffmpeg_via_winget on a QThread; emits log(str) per winget output line and done(bool); MainWindow re-init()s the converters on success
-  - `UpdateWorker`（`gui/workers/update_worker.py`）— 更新检查 / 下载的后台线程封装：`check_for_update()` 与 `download_update()` 都在线程里跑，结果与进度经信号回主线程，UI 不阻塞；取消走 `threading.Event`（`core.updater.UpdateCancelled`）。
-- `gui/styles/material.qss` — **WinUI 3 / Fluent dual-theme template** (400+ lines). All colors are `{token_name}` placeholders rendered by `ThemeManager.render_qss()`. Covers: QMainWindow, QPushButton (base/checkable/convertBtn/formatChip/presetBtn), QLineEdit/SpinBox, QComboBox, QGroupBox, QCheckBox, QSlider, QProgressBar, QPlainTextEdit/TextEdit, QTableWidget, QListWidget, QStatusBar, QDialog, QMessageBox, sidebar (#sidebarBtn), labels (#dropZone/#dropTitle/#dropSub/#sectionLabel/#fieldLabel/#cardTitle/#pageTitle/#badge*), section toggle (#sectionToggle). Design rules baked in: radius 14/12/10/8 (card/group/control/chip), heights 40/32/34/30 (primary/button/input/chip), and **primary colour is reserved for the page title, the primary CTA and selection accents** — group titles use `on_surface_variant`.
-- `gui/theme.py` — **ThemeManager** (singleton, set by main.py). Dual-theme token system: `LIGHT_TOKENS` + `DARK_TOKENS` built by `_build_tokens()` from the official WinUI resource table `_WINUI_RESOURCES` + `_ACCENT_RAMP`. API: `load_theme(name)`, `toggle()`, `color(key)`, `log_colors`. Persists user preference to `history/.theme_pref`; `_load_pref()` defaults to **light** on missing/corrupt/invalid preference (`ThemeManager.DEFAULT_THEME`; 蓝白主色调). Also contains legacy `LOG_COLORS`/`format_log_html()` for backward compat, and `format_log_html_md3()` for new code. `render_icons(tokens, out_dir)` writes the themed SVG set (`_ICON_BODIES` × `ICON_VARIANTS`); `load_theme()` injects `icons_dir` into the QSS template. `icon_path(name, variant)` returns '' when icons are unavailable, so widgets degrade to text-only.
-- `gui/design.py` — **single source of truth for layout numbers**: spacing scale (4/8/12/16/20/24/32 — WinUI: 8 between buttons, 12 control↔label, 16 surface↔text), radii (control 4 / overlay 8), control heights (32epx, nav item 36epx, progress 4epx) and the responsive breakpoints (`BP_RAIL=1040`, `BP_STACK=940`). Widgets must import `gui.design as D` instead of hardcoding `setFixedHeight(30)` / `setContentsMargins(12, ...)`.
-- `gui/widgets/card.py` — shared `Card` (title + hint + body layout) and `PageHeader` (title + subtitle + action area) containers, plus `field_label()`; every page and dialog composes these so padding and title hierarchy stay identical.
-- `gui/widgets/responsive.py` — **防裁断三件套**：`ResponsiveRow`（宽度不足时并排→堆叠）、`ResponsiveGrid`（等宽控件自动折行，显式 `setFixedHeight` + `minimumSizeHint` 返回 0，避免 Qt 缓存 `heightForWidth` 造成的重叠）、`ElidedLabel`（超长文本省略号而非被切掉）。
-- `gui/anim.py` — 统一动画工具：时长三档（120/180/260ms）+ `OutCubic`；`fade_in`/`fade_out`/`animate_height`/`animate_fixed_width`。`_run()` 保证同一属性上的旧动画被停掉并**执行 on_cancel**（`stop()` 不会发 `finished`，否则被中断的淡入会把控件留在半透明状态）。
-- `ico/Miku.ico` — app icon, referenced by main.py
-- `icon.ico` — app icon copy at project root; used by build.py to avoid Chinese path issues with PyInstaller
-
-## Key gotchas
-
-- `pip install` sometimes installs to a different venv at `D:\MediaConverter\.venv` instead of the project's `.venv`. If import fails after install, use `pip install --target .venv\Lib\site-packages`.
-- PyQt6 is ~80MB. The venv at `.venv` is not committed (`.gitignore`).
-- `build.py` reads FFmpeg path from `FFMPEG_PATH`（或把二进制放进 `ffmpeg/`），Windows Full 版还可用 `FFMPEG_AUTO_DOWNLOAD=true` 自动下载；`--add-data/--add-binary` 用 `platform_compat.path_sep()`（Windows `;`、POSIX `:`），图标用 `['--icon', path]` 列表形式（macOS 追加 `.icns`、Linux 不传），可执行名走 `app_executable()`；`--variant` 缺省在 POSIX 上是 `slim`。PyInstaller 成功时抛 `SystemExit(0)`，`build.py` 同时捕获 `RuntimeError` 与 `SystemExit`；`FFMPEG_SKIP_CONFIRM=true` 跳过交互确认。
-- **平台专有调用必须走 `core/platform_compat`（硬约束）**：不要在新代码里写 `subprocess.CREATE_NO_WINDOW`（POSIX 上不存在，会 AttributeError）、`os.startfile`、`xdg-open`、`where`、`ffmpeg.exe` 字面量；统一用 `no_window_kwargs()` / `open_path()` / `reveal_path()` / `shutil.which()` / `FFMPEG_EXE`。`sys.platform`/`os.name` 判断只允许出现在 `platform_compat.py`（`core/constants.py` 的超时取值除外）。
-- `core/converter.py` `convert()` validates `self.ffmpeg_path` is not `None` before building command to prevent `TypeError`. Also exposes `build_command(input, output, opts)` for command preview (UI "预览命令" button).
-- `core/converter.py` `_run_ffmpeg()` wraps `subprocess.Popen` in `_process_lock` to prevent race with `cleanup()`. The process is added to `_active_processes` atomically after Popen under the same lock. **`_cancel_event` is checked inside the same lock before Popen** to prevent TOCTOU race where a new process escapes cancellation.
-- `core/converter.py` `_run_ffmpeg()` `finally` block terminates orphaned subprocesses (if still running after exception) before discarding from `_active_processes`. **Timeout protection**: a dedicated daemon reader thread drains stdout into a `queue.Queue`; the main loop polls with `queue.get(timeout=0.1)` and checks `time.monotonic()` against `deadline = now + duration*10 + 120` (no hard 300s cap — long videos must not be killed). If ffmpeg hangs with the pipe open, `get()` times out → deadline fires → `process.kill()`. The reader thread makes timeout work where `for line in stdout` + `wait(timeout=...)` never would. stderr error lines (matched by `_FFMPEG_ERROR_RE`) are forwarded to `_on_log('error', ...)`; `getsize` failure only warns on success path; image inputs with unknown duration get a 5s estimate for progress. **每次运行都会 `logger.debug` 完整命令**（写进 `history/converter.log`）。
-- **成功/失败判定（修复"转换完成却提示失败"）**：读完管道后必须 `_wait_returncode()` 显式 `wait()` —— 读取线程在管道 EOF 先结束，`process.returncode` 还是 `None`，旧实现直接拿它比较 0，于是每次正常运行都可能报 `转换失败，返回码: None`（v5.5 修复，回归测试 `test_wait_called_and_returncode_none_still_succeeds`）。`_output_snapshot()`/`_output_produced()` 用运行前后 (size, mtime_ns) 判断输出是否真的写出（有旧文件残留时不能只看"文件存在"）。返回码 `None` 但输出确实生成 → 判成功并 WARNING 说明；取消后的进程即使留下文件也绝不算成功（先查 `_cancel_event`/`gen`）。
-- **失败日志要可排查**：失败走 `_report_failure()` → `_explain_failure()` 归类中文原因（磁盘/权限/输入损坏/编码器/驱动…）+ 日志面板前 5 行 + 日志文件里的**返回码、完整命令、输出文件大小、FFmpeg 输出尾部 20 行**。不要退回"只写一行 `转换失败，返回码: X`"。
-- **GPU 失败自动 CPU 重试**：`convert()` 里 GPU 命令失败后调用 `_retry_with_cpu()`（`_cpu_fallback_opts()` 关闭 `use_gpu` 并清除 `h264_nvenc` 等硬件编码器），只重试一次；超时、已取消、`_NO_GPU_RETRY_RE`（磁盘/权限/输入损坏）不重试。现实案例：`-hwaccel qsv` 能通过 1 帧实测、却对具体视频解码失败，自动回退保证用户不会白等一场。
-- `core/converter.py` `cleanup()` sets `_cancel_event`, then calls `proc.wait(timeout=2)` after `proc.kill()` to reap zombie processes.
-- `core/converter.py` `set_callbacks()` is protected by `_callback_lock` to prevent mixed old/new callback states during concurrent conversions.
-- `core/converter.py` `_build_stream_copy_cmd(opts)` handles `remove_audio` and generic `-c:v copy -c:a copy`; the `replace_audio_file` branch was dead code (handled in `convert()` before reaching stream_copy) and has been removed. `output_ext` parameter was unused and has been removed.
-- `core/converter.py` `_build_img_to_video_cmd()` respects `preset` when GPU is enabled (maps via `_map_gpu_preset()`).
-- `core/converter.py` `_parse_ffmpeg_progress()` and ETA calculation divide the fractional seconds part by 1000000 (FFmpeg outputs 6-digit microseconds, not centiseconds). ETA uses `divmod(remaining, 3600)` for hours (not 60).
-- `core/converter.py` `get_audio_duration()` renamed to `get_duration()` — it uses ffprobe's `format.duration` which works for any media type.
-- `core/converter.py` `get_default_opts()` has an `audio` branch now (returns sensible defaults for mp3/wav/aac/flac/ogg/m4a/wma).
-- `core/converter.py` `codec_map` uses `'libx264'` for `.m2ts` (not `'h264'`, which is not a valid FFmpeg encoder name).
-- `core/converter.py` `concat_videos()` 用 `platform_compat.escape_concat_path()` 生成文件清单行（Windows 转义反斜杠、POSIX 保留反斜杠，两端都替换换行），并 `tmp_dir()` 写清单。
-- `core/queue.py` uses `_tasks_lock` to protect `self.tasks` mutations (`add_task`/`reset`/`process`). `_do_convert` catches `TypeError` in addition to `OSError/ValueError/RuntimeError/SubprocessError`.
-- Worker lifecycle: **always** set `self._worker = None` in `_on_convert_done`, `_on_cancel`, and `cleanup`. Never rely solely on `deleteLater` — it defers C++ deletion, leaving a dangling Python reference. When disconnecting old worker signals, catch both `TypeError` and `RuntimeError` to handle already-deleted C++ objects. **Use `requestInterruption()` + `wait(10000)` instead of `terminate()`** — `QThread.terminate()` can permanently hold locks and leak subprocesses. ConvertPage has `_stop_worker(worker, wait_ms)` helper: on wait timeout it parks the worker in `_pending_workers` and connects `finished → deleteLater` (never delete a running QThread); it returns the still-running worker so callers can abort their flow.
-- Tests in `tests/` 覆盖 `core/`、GUI worker/widget、TUI 分层与布局回归、打包/发布命名、安装包参数、更新器、平台兼容层（`test_platform_compat.py` / `test_paths.py` / `test_gui_platform.py`）—— 共 **852 用例 / 28 文件**（另有 19 个 legacy 用例）。`_run_ffmpeg` 超时回归测试 `test_run_ffmpeg_timeout_kills_hung_process` 用 `patch('queue.Queue.get', side_effect=Empty())` + 伪造 `time.monotonic` 模拟挂起 —— **不要用无限 stdout 迭代器模拟**（读取线程会被喂饱，永远到不了截止分支，实测会死锁）。`test_ffmpeg.py` 在 `setUp` 调 `clear_gpu_cache()`。
-- `tests/test_imports.py` verifies ALL modules (core + gui, including all 9 workers and gui.theme) can be imported without error. Any structural change that breaks imports will fail this test immediately.
-- Tests in `backup/test_converter.py` test the legacy CLI module `backup/converter.py` — 19 tests. Both test suites should pass.
-- `backup/cli-v2/` was removed (isolated dead code). `backup/__init__.py` exists — required for `python -m unittest backup.test_converter` discovery.
-- `MediaConverter.spec` was deleted — build.py builds PyInstaller args inline and does NOT use a spec.
-- `build.py` 变体：`--variant full`（Windows 默认，内置 FFmpeg，名字 `MediaConverter` / `MediaConverterTUI`，POSIX 上默认 `slim`）与 `--variant slim`（不内置，名字加 `-slim`）；Windows Full 版需要 `ffmpeg/` 中有 ffmpeg.exe，可用 `FFMPEG_PATH` 或 `FFMPEG_AUTO_DOWNLOAD=true` 准备，**POSIX 不支持自动下载**。**PyInstaller 6 onedir 会把 `--add-binary` 内的文件放进 `<app>/_internal/`**（不是 exe 同目录）；冻结运行时 `FFmpegManager.base_dir = sys._MEIPASS` 正指向该目录，所以内置 FFmpeg 能被 `core/ffmpeg_setup.bundled_candidates()` 识别，不要按“exe 同目录”去改探测逻辑。
-- Cancellation is **one-way** in `MediaConverter`: `cleanup()`/`cancel()` sets `_cancel_event` and increments `_cancel_gen`; `convert()`/`_run_ffmpeg()` refuse to start new processes once cancelled (checked under `_process_lock`), so a `convert()` call must snapshot `gen` at entry and pass it to `_run_ffmpeg()`. `reset_cancellation()` (also increments gen + clears event) authorizes new tasks — called by `ConvertWorker`/`BatchWorker`/`ConcatWorker` at `run()` start. `queue.process()` no longer clears its cancel event (each BatchWorker builds a fresh queue).
-- **GPU 状态在 TUI 里必须中英成对** — 见上文 TUI 段；`gpu_reason_pair` 需容忍 `apple`/`vaapi` 厂商与新硬件名（未知值有兜底文案）。
-- `core/validators.py` `validate_output_dir()` 在 Windows 上把 `/` 归一成 `os.sep` 再检查 `..`（POSIX 只按原生分隔符切分，反斜杠是合法字符），再用 `os.path.realpath` 展开符号链接。`parse_size()` 支持仅高/仅宽，拒绝 0 尺寸。`SIZE_PRESETS` 含 4K/2K/1080p/720p/480p。`SAFE_FFMPEG_FLAGS`（带值）与 `SAFE_FFMPEG_BOOL_FLAGS`（`-an`/`-sn`/`-dn`）分开维护 —— bool 标志不得吃掉下一个参数。
-- `core/history.py` deduplicates by **file + format** (not just file), so converting the same file to different formats keeps separate records. History stored in program directory `history/history.json`. Writes are **atomic** (temp file + `os.replace`). `load_history()` catches `AttributeError` in addition to `JSONDecodeError`/`OSError`/`KeyError` to handle corrupted JSON arrays.
-- `core/options.py` `fps` is `Optional[float]` (supports `29.97`); `crop_w/h/x/y` are `Optional[int]` defaulting to `None`.
-- `gui/widgets/param_panel.py` quality/preset buttons now **toggle off** on re-click (consistent with resolution/FPS/bitrate groups). All buttons are set to `setChecked(False)` on uncheck (not `setChecked(btn is clicked)` which kept the clicked button re-checked). FPS input supports float values (e.g. `29.97`). `CollapsibleSection` uses `_current_anim` to prevent animation re-entry races.
-- **Inno Setup 安装包（v5.6.1）**：`installer/*.iss` 必须是 **UTF-8 with BOM**（版权行含 `©`/`·`）；`APP_VERSION` 通过 `ISCC /DAPP_VERSION=<ver>` 传入，**值不要加引号**（`/DAPP_VERSION="5.6.1"` 会让 `VersionInfoProductVersion` 带引号而报 invalid）；`AppId={{{#APP_ID}}` 会展开成 `{GUID}`（`{{` 是 Inno 的字面花括号转义）；`{autopf}` 在“仅当前用户 / 所有用户”两种安装模式下分别落到 `%LOCALAPPDATA%\Programs` / `Program Files`（由 `PrivilegesRequired=lowest` + `PrivilegesRequiredOverridesAllowed=dialog` 提供选择）；安装包必须给 `{app}\history`、`{app}\tmp` 加 `users-modify`（程序运行期要写日志 / 历史 / 临时文件），否则“所有用户”安装后写盘失败；四个变体使用独立 `AppId`，可并存安装；`build.py` 会把 `LICENSE` 复制进四个便携产物目录。
-- **无父控件的 QWidget 本身就是顶层窗口**：构造期间对还没 `addWidget` / `setParent` 的控件调用 `setVisible(True)` / `show()`，Windows 会立刻映射出一个标题为应用名的独立小窗口（随后 reparent 又销毁），启动时就会连续闪窗。`Card` 的标题行、`PageHeader` 副标题、`CollapsibleSection` 内容区都必须**先挂进布局获得父控件、再控制可见性**（v5.6.0 修复，启动瞬时顶层窗口 22 → 0）。
-- `gui/widgets/file_drop.py` `dragEnterEvent` filters by `ALL_MEDIA_EXTS`；`btn_file` → `_select_file()`；`os.path.getsize()` 包 `try/except OSError`（文件可能已被删除）。
-- `gui/widgets/progress_panel.py` `append_progress` replaces last block text in-place instead of removing+appending, avoiding blank line accumulation. **ffmpeg 原始进度行在 insertHtml 前必须 `html.escape`**（文件名可能含 `<>&`）。`set_progress` and `set_progress_pct` share the same `_animate_progress` implementation. Old `QPropertyAnimation` objects are `deleteLater`'d before creating new ones to prevent memory leak. `state()`/`stop()`/`deleteLater()` are wrapped in `try/except RuntimeError` to handle edge case where C++ object was already deleted. `clear()` stops animation before resetting. `set_converting(True)` resets progress to 0. `label_eta` 显示 ETA。
-- `gui/workers/convert_worker.py` / `detect_worker.py` 的 `run()` 用 try/except 保证 `finished`/`detected` 一定发出；`detect_worker` 在 `init()` 后检查 `isInterruptionRequested()`。
-- `gui/widgets/param_panel.py` `CollapsibleSection` 用 `QPropertyAnimation` 动画 `maximumHeight`（不要动 `QScrollArea` 高度）。
-- `gui/widgets/progress_panel.py` uses `QTextEdit` + `insertHtml()`/`insertBlock()`（`appendHtml()` 已在 PyQt6 6.7 移除；`QPlainTextEdit` 不支持 HTML）。`batch_dialog` 的彩色日志同理，`_cancel_batch` 先 `wait(3000)` 再置空 worker。
-- `gui/widgets/file_drop.py` 用 `dragEnterEvent`/`dragLeaveEvent` 切换 `drop_label` 的边框/文案（`os.path.getsize()` 已包 `try/except OSError`）。
-- `gui/dialogs/concat_dialog.py` 自己跑 `ConcatWorker`（避免与进行中的转换冲突），复用父页的 `MediaConverter`（不新建，曾因构造参数类型崩过）；`_cancel_concat` 与 `closeEvent` 都要置空/取消 worker。
-- **自动更新（`core/updater.py`）**：自动检查默认开启，但必须经 `UpdateSettings.should_auto_check()`（24h 节流）并在后台线程执行网络请求；测试统一设 `MEDIACONVERTER_NO_UPDATE_CHECK=1` 关闭自动检查（手动检查不受影响）。`build_update_script()` 用 f-string 生成 PowerShell 脚本：PS 的 `{0}` / `{1}` 格式化占位符必须写成 `{{0}}` / `{{1}}`，否则会被 Python f-string 吞掉（回归测试 `test_portable_script`）。便携版更新器用 `Expand-Archive` + `robocopy /E /XD history tmp` 覆盖后重启，**绝不能覆盖 `history/` 与 `tmp/`**；安装版静默运行 setup.exe 后重启并清理更新包；`apply_update()` 启动分离进程后调用方必须退出程序（GUI `close()` / TUI `app.exit()`）。
-
-## Conventions
-
-- **Hard constraints on side effects**:
-  - **Never modify the system-wide environment**: do not set/delete environment variables, modify PATH, touch the registry, or install/uninstall global packages. `pip` is only allowed with `--target .venv\Lib\site-packages` to write into the project venv (see Key gotchas below).
-  - **Never modify files outside the project directory** (`MediaConverter/`): do not write, delete, or create any file outside it (including `%LOCALAPPDATA%`, `%TEMP%`, `C:\`, etc.).
-  - **All files produced by the project must stay inside the project directory**: logs, history, caches, and temp files must land inside the project (`history/` + `tmp/` via `core/paths.py`); tests must create their own temp dirs with `tempfile.TemporaryDirectory()` and clean up in `tearDown`. Note: importing `backup/converter.py` creates a log dir at `%LOCALAPPDATA%\FFmpegConverter` — since v5.3 the mkdir is guarded and falls back to the project `history/` dir when unwritable (legacy module, do not extend beyond its scope).
-- Chinese UI text throughout (buttons, labels, messages). Keep it Chinese.
-- All error handling must use specific exceptions (`OSError`, `ValueError`, `SubprocessError`), never bare `except:`.
-- FFmpeg extra args are whitelisted in `core/validators.py` `SAFE_FFMPEG_FLAGS`. Add new flags there, not inline.
-- Output files use `_converted`, `_compressed` suffixes before the extension (batch also uses `_converted` — `_batch` suffix is not used in current code).
-- Use `from core.constants import APP_VERSION, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS, ALL_MEDIA_EXTS` instead of defining constants inline.
-- Codec selector in `param_panel.py` stores codec name in `combo_codec.itemData()`; GPU codecs (`h264_nvenc`/`h264_amf`/`h264_qsv`) are dynamically added/removed in `set_gpu_available()`.
-- Version is defined once in `core/constants.py:5` (`APP_VERSION`). Reference it everywhere else.
-- Never assign `converter._on_progress` / `converter._on_log` directly. Use `converter.set_callbacks(on_log=..., on_progress=..., on_progress_pct=...)` instead.
-- **TUI 入口顺序（硬约束）**：`tui.py` 必须在 `from tui.app import ...` **之前**调用 `log_bridge.set_console_enabled(False)`；语言（`configure_language()`）也要先于导入 App —— `BINDINGS` 文案在类定义时生成，且启动空窗期产生的日志会覆盖终端界面。
-- **TUI 线程模型（硬约束）**：所有耗时动作（bootstrap / probe / convert / batch / crop detect）必须 `@work(thread=True)`；后台线程更新 UI 只能经 `call_from_thread`（统一走 `App._post()` 投递），不得直接改控件。
-- **TUI 禁止 `print`（硬约束）**：`tui/` 与 `tui.py` 零 `print`，输出一律走 `RichLog` / `notify` / `logging`（`tests/test_tui_layers.py` 静态扫描兜底）。
-- **TUI 文案成对**：新增用户可见文案一律 `t('中文', 'English')`，不要硬编码单语；GUI 文案保持中文不变。
-- **`build.py` 的 PyInstaller 必须延迟导入（硬约束）**：`import PyInstaller.__main__` 只能留在 `build_ui()` 内部，不要提到模块顶层 —— 否则未安装 PyInstaller 的环境无法 `import build`（`tests/test_build_ui.py` 依赖这一点）。
-- **FFmpeg 获取顺序（硬约束）**：FFMPEG_PATH → 本机安装（PATH/WinGet/Scoop/Chocolatey）→ 打包内置；三者都无时才询问安装。检测/安装统一走 core/ffmpeg_setup.py，GUI（QMessageBox + InstallFFmpegWorker）与 TUI（InstallFFmpegModal）不得各自实现一套。
-- **安装询问只提醒一次**：`core.ffmpeg_setup.mark_prompted(choice)` 在弹窗/对话框**显示前**就写入 `history/ffmpeg_setup.json`（用户直接关窗也不会重复打扰）；`reset_prompt_state()` 供测试与「重新询问」使用。
-- **TUI 安装期间闸门**：`app._installing_ffmpeg=True` 时转换/批量/探测/退出都会被拦截提示；`install_ffmpeg()` 失败必须给出可复制的 `winget install --id Gyan.FFmpeg -e` 提示。
-- **TUI 左栏布局（容易回归，改前先看测试）**：侧栏固定 50 列（`#sidebar { width: 50 }`），因此
-  - 每个参数 `Select` 前面必须有 `Label(classes='info param-label')`（`#lbl-codec` / `#lbl-preset` / `#lbl-v-audio-codec` / `#lbl-v-audio-bitrate` / `#lbl-rotate` / `#lbl-a-audio-codec` / `#lbl-a-audio-bitrate`）—— 否则只显示「自动」/「默认」，用户分不清对应哪一项；
-  - 操作按钮分**两行**（`#btn-row` 是 `Vertical`，内部两个 `.button-row`：开始转换/取消、批量/预览）。4 个按钮挤一行会超出侧栏右边界，**「批量」文字被裁切**；
-  - 回归测试：`tests/test_tui_app.py::test_param_selects_have_labels`、`::test_action_buttons_not_clipped`（校验控件 `region.right <= sidebar.region.right`）。
-
-## Batch conversion concurrency model
-
-- `ConversionQueue.process()` ensures `converter.init()` has been called (callbacks are set by the caller, typically `BatchWorker.run()`). Qt signals are thread-safe for cross-thread emission.
-- Worker threads in the pool call `converter.convert()` directly without overwriting callbacks.
-- `MediaConverter` tracks all active subprocesses in `_active_processes` (thread-safe set). `cleanup()` terminates all of them.
-- Cancellation uses `threading.Event` for reliable signaling across threads.
-- Results are returned in **submission order**: collected via `results_map[task.id]` dict, then mapped back by task index.
-- History writes are protected by `threading.Lock` to prevent concurrent `load→modify→save` races.
-
-## MainWindow / ConvertPage thread safety
-
-- **Each `ConvertPage` has its own independent `MediaConverter` instance** — callbacks and `_active_processes` are fully isolated between pages. Converting a video does not block image or audio pages.
-- Each `ConvertPage` manages its own `_worker`, `_batch_worker`, and `_crop_worker` independently.
-- When starting a new conversion while an old one is running: disconnect old `finished` signal, call `converter.cleanup()` to kill ffmpeg, `requestInterruption()`, `wait(10000)`, then set `self._worker = None`.
-- After worker completes/cancels, ALWAYS set `self._worker = None` to prevent dangling C++ object crash (`RuntimeError: wrapped C/C++ object has been deleted`).
-- `finished` signal is connected to `self._worker.deleteLater` for automatic cleanup, but this is deferred — relying on `self._worker = None` for immediate safety.
-- Each page's `cleanup()` calls `converter.cleanup()` to terminate ffmpeg, `requestInterruption()`, `wait(10000)`, then nullifies `_worker`, `_crop_worker`, and `_batch_worker`.
-- `_open_batch()` and `_open_concat()` check `is_converting()` before opening dialog to prevent overlapping conversions.
-- Batch dialog disables `btn_add`/`btn_remove`/`btn_clear` during processing and checks `_is_running` flag.
-- Dialog `closeEvent` handlers now disconnect all signals (`log`/`progress`/`progress_pct`/`eta`/`finished`) before canceling workers to prevent signal delivery to deleted objects.
-
-## Converter methods reference
-
-Core converter methods and their purposes:
-
-| Method | Purpose |
-|--------|---------|
-| `convert()` | Main entry: validates `ffmpeg_path` first, then routes video/video, video/image, video/audio, image/image, image/video, audio/audio; adds `-y` and stream-copy flag unconditionally; supports `remove_audio` and `replace_audio_file` |
-| `build_command()` | Public API to build FFmpeg command list without executing (used by UI "预览命令" button); returns `List[str]` or `None` on validation failure |
-| `set_callbacks()` | Public API to set `_on_log`, `_on_progress`, `_on_progress_pct`, `_on_eta`; protected by `_callback_lock` |
-| `get_file_summary()` | Returns file info dict (codec, format_name, width, height, **fps**, duration, size_mb, bitrate) parsed from ffprobe |
-| `get_duration()` | Returns container duration via ffprobe `format.duration` (works for all media types; renamed from `get_audio_duration()`) |
-| `estimate_output_size()` | Estimates output file size based on bitrate/quality |
-| `detect_crop()` | Auto-detects crop area via ffmpeg cropdetect filter; returns `{'w','h','x','y'}` or None |
-| `extract_thumbnail()` | Extracts a single frame as JPG at given time_sec |
-| `export_file_info()` | Exports file info to TXT or JSON file |
-| `concat_videos()` | Concatenates 2+ video files using `-f concat` demuxer; supports stream copy; escapes newlines in filenames |
-| `_build_stream_copy_cmd()` | Builds stream-copy command (video+audio passthrough, only container change); takes only `opts` (unused `output_ext` param removed); `replace_audio_file` branch removed (dead code — handled in `convert()` before reaching stream_copy) |
-| `_build_video_opts()` | Builds video encoding args (codec, quality, bitrate, preset, audio) |
-| `_build_gif_opts()` | Builds GIF-specific filter chain (scale + fps + palettegen + paletteuse) |
-| `_build_audio_opts()` | Builds audio encoding args per format (WebM→libopus, WMV→wmav2, MP3→libmp3lame, etc.); respects `opts.audio_codec` |
-| `_build_image_opts()` | Builds image encoding args (JPG/PNG/WEBP quality, resize filter); quality is **1-100 unified scale** (higher=better) |
-| `_build_filter()` | Builds scale/fps/crop/rotate/flip filter for non-GIF video |
-| `_build_img_to_video_cmd()` | Builds image→video ffmpeg command; accepts `prefix` for shared flags (`-hwaccel`, `-ss`); respects `preset` when GPU is enabled |
-| `_map_gpu_preset()` | Maps x264 preset names to GPU-native values (NVIDIA→p1-p7, AMD→speed/balanced/quality, Intel→veryfast/medium/slow) |
-| `_parse_ffmpeg_progress()` | Parses `time=HH:MM:SS.µs` from ffmpeg stderr to compute progress percentage (divides microsecond part by 1000000, not 100); delegates to `ProgressParser.parse_progress()` |
-| `_parse_time_to_seconds()` | Converts time string (`"00:01:30"` or `"90"`) to float seconds; delegates to `ProgressParser` |
-| `_run_ffmpeg()` | Executes ffmpeg subprocess, tracks in `_active_processes`, uses trimmed duration for progress when `opts.trim_duration` is set; emits `_on_eta` with `ETA H:MM:SS`; has **timeout protection**; **`_wait_returncode()` 取真实返回码**；`_output_snapshot/_output_produced` 判定输出；失败走 `_report_failure`（面板 + 日志文件全量诊断）；`failure_sink` 供上层决定是否 CPU 重试 |
-| `_wait_returncode()` | 管道 EOF 后显式 `wait()` 取返回码（超时 kill 后可能为 None）；修复 "返回码: None" 误报 |
-| `_output_produced()` / `_output_snapshot()` | 运行前后 (size, mtime_ns) 比对，判断输出是否真的写出来（防旧文件残留误判） |
-| `_explain_failure()` | 按 FFmpeg 输出关键字给出中文可读失败原因（磁盘/权限/输入损坏/编码器/驱动/轨道缺失…） |
-| `_retry_with_cpu()` / `_cpu_fallback_opts()` | GPU 命令失败时自动生成 CPU 命令重试一次（超时/取消/磁盘权限类失败不重试） |
-| `cleanup()` | Terminates all active ffmpeg subprocesses; sets `_cancel_event` before killing processes |
-
-
-
-
-
+| 要改的东西 | 先读 |
+|---|---|
+| 转换引擎与失败诊断、队列 / 历史 / 参数校验、更新器降级 | [`core/Agent.md`](core/Agent.md) |
+| FFmpeg 探测顺序、GPU 硬件编码（NVENC/AMF/QSV/VideoToolbox/VAAPI）、命令构建 | [`docs/agent-guides/ffmpeg-and-gpu.md`](docs/agent-guides/ffmpeg-and-gpu.md) |
+| 跨平台契约、只读安装回落、字体栈、非 Windows 安装/更新降级 | [`docs/agent-guides/platform.md`](docs/agent-guides/platform.md) |
+| GUI：主窗口 / 页面 / 控件 / 主题 QSS / design / 线程安全 | [`gui/Agent.md`](gui/Agent.md) |
+| TUI：分层、线程模型、i18n、日志闸门、布局回归 | [`tui/Agent.md`](tui/Agent.md) |
+| 打包（PyInstaller / AppImage / dmg）、Inno Setup 安装包、CI 与发版 | [`docs/agent-guides/build-and-release.md`](docs/agent-guides/build-and-release.md) |
+| 测试布局、平台夹具、POSIX 预演、CI 失败排查 | [`docs/agent-guides/testing.md`](docs/agent-guides/testing.md) |

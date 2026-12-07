@@ -22,6 +22,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 ### 工程 / CI
 
+- **Agent 文档规范化**：根 `AGENTS.md` 收敛为「项目概览 / 必备命令 / 全局护栏 / 上下文路由」四段（57 行），细节拆到 `core/Agent.md`、`gui/Agent.md`、`tui/Agent.md` 与 `docs/agent-guides/{platform,ffmpeg-and-gpu,build-and-release,testing}.md`，agent 按需加载；新增 `tests/test_agents_docs.py` 约束根文档 ≤200 行、章节顺序、路由链接有效，新增 `scripts/sim_posix_tests.py` 供 Windows 开发机做 POSIX 平台预演。
 - **修复 Release 流水线测试闸门未真正生效**：`release.yml` 的测试闸门把单元测试与 legacy 测试写在同一个 `run` 块里，PowerShell 只按最后一条命令的退出码判定，单元测试失败时仍会继续打包。现拆成两个独立 step，任一失败即终止。
 - **测试补齐到 852 用例（28 文件）**：新增 `test_platform_compat.py`（兼容层 API 与三平台分支）、`test_paths.py`（只读安装回落）、`test_gui_platform.py`（GUI 平台行为），并为 ffmpeg / command_builder / options / converter / build / pack_release / build_installer / updater / TUI 补齐平台参数化用例；`test_ffmpeg_setup.py` 的 winget 用例改为显式 patch 平台标志，可在 POSIX runner 上通过。
 
