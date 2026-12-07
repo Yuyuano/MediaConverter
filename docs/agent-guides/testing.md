@@ -24,6 +24,18 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 | `test_tui_app.py` / `test_tui_worker.py` / `test_tui_layers.py` / `test_tui_i18n.py` / `test_tui_update.py` / `test_tui_log_bridge.py` | TUI 分层、线程约束、布局回归、双语文案、更新降级、日志闸门引用计数 |
 | `test_build_ui.py` / `test_pack_release.py` / `test_build_installer.py` / `test_packaging_scripts.py` | 打包参数、归档命名、Inno 参数、shell 脚本静态契约 |
 | `test_imports.py` | 全模块导入冒烟（结构改动的第一道闸） |
+| `test_e2e_smoke.py` | `scripts/e2e_smoke.py` 的可导入性与"无 FFmpeg 时优雅退出"（真实转换不在 CI 跑） |
+
+## 真实 FFmpeg 冒烟（可选，非 CI）
+
+`scripts/e2e_smoke.py` 用真实 ffmpeg 跑通各条转换链路（视频→mp4/gif、音频、图片、拼接、SHA256 校验）。
+CI 没有 ffmpeg，所以它不进流水线；发版前或换 FFmpeg 大版本后手动跑：
+
+```bash
+.venv\Scripts\python scripts\e2e_smoke.py
+```
+
+退出码 0 即全通过；产物在 `tmp/e2e/`。
 
 ## 平台夹具（tests/platform_fixtures.py）
 

@@ -116,6 +116,20 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 提交 PR 后 GitHub Actions 会跑同一套检查（`lint` + 三平台 `test` + 打包自检）；
 `main` 上的检查与打包自检通过后再合并更稳妥。
 
+## 真实 FFmpeg 冒烟（发版前手动跑，不进 CI）
+
+单元测试全部 mock 掉 FFmpeg，只能证明逻辑正确。发版前或换 FFmpeg 大版本后，建议在真实环境跑一次端到端：
+
+```bash
+# 需要 PATH 上有真实的 ffmpeg / ffprobe
+.venv\Scripts\python scripts\e2e_smoke.py      # Windows
+# .venv/bin/python scripts/e2e_smoke.py        # Linux / macOS
+```
+
+它会用 ffmpeg 自己生成测试素材，然后真实跑通：视频→mp4、视频→gif（并断言基线 **480 宽 / 15fps** 生效）、
+音频→mp3、图片→jpg、视频拼接、智能压缩反推码率、更新包 SHA256 解析与篡改检测、命令构建。
+产物落在 `tmp/e2e/`（gitignore 覆盖），退出码 0 表示全部通过。
+
 ## 打包与发版
 
 不在本文件展开，见：
