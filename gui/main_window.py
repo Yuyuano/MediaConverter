@@ -486,7 +486,7 @@ class MainWindow(QMainWindow):
         self._set_status(f"已忽略 v{version} 的更新提醒")
 
     def _apply_update(self, package_path: str):
-        """启动更新器；安装版静默安装，便携版解压覆盖后重启。"""
+        """启动更新器；安装版拉起可见安装向导，便携版显示覆盖进度后重启。"""
         if not pc.auto_update_supported():
             # 更新脚本依赖 PowerShell，只有 Windows 支持应用内自动更新；
             # Linux / macOS 引导用户去 Release 页手动下载。
@@ -498,7 +498,11 @@ class MainWindow(QMainWindow):
             self._set_status("当前平台需手动更新，请从 Release 页下载")
             return
         try:
-            updater.apply_update(package_path, self._build_info, os.getpid())
+            # 安装前再复核一次 SHA256（纵深防御：缓存文件可能在下载与安装之间被替换）
+            settings = getattr(self, '_update_settings', None)
+            expected = getattr(settings, 'downloaded_sha256', '')
+            updater.apply_update(package_path, self._build_info, os.getpid(),
+                                 expected_sha256=expected)
         except updater.UpdateError as exc:
             logger.warning(f"启动更新失败: {exc}")
             if self._update_dialog is not None:

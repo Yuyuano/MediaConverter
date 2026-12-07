@@ -19,7 +19,6 @@ f 过滤、r 刷新历史、q 退出。
 """
 
 import logging
-import os
 import threading
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
@@ -28,7 +27,6 @@ from textual import work
 from textual.app import App, ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
-from textual.screen import ModalScreen
 from textual.widgets import (
     Button,
     DataTable,
@@ -43,19 +41,15 @@ from textual.widgets import (
     Switch,
     TabPane,
     TabbedContent,
-    TextArea,
 )
 
+from core import paths as app_paths
 from core import platform_compat as pc
+from core import presets as preset_store
 from core import updater
-from core.constants import (
-    APP_AUTHOR,
-    APP_LICENSE,
-    APP_RELEASES_URL,
-    APP_REPO_URL,
-    APP_VERSION,
-)
+from core.constants import APP_VERSION
 from core.converter import MediaConverter
+from core.options import MAX_LOOKAHEAD
 
 from .i18n import t
 from .log_bridge import (
@@ -66,12 +60,12 @@ from .log_bridge import (
     restore_console_logging,
 )
 from .worker import (
-    AUDIO_BITRATE_CHOICES,
     AUDIO_CODEC_CHOICES,
     CODEC_CHOICES,
     FORMATS,
     MEDIA_TYPES,
     PRESET_CHOICES,
+    RATE_CONTROL_CHOICES,
     RESOLUTION_CHOICES,
     ROTATE_CHOICES,
     ConvertRequest,
@@ -79,7 +73,9 @@ from .worker import (
     auto_install_supported,
     batch_requests_from_text,
     bootstrap,
+    build_options,
     command_preview,
+    concat_videos,
     detect_crop,
     ffmpeg_source_label,
     gpu_advice_pairs,
@@ -87,7 +83,6 @@ from .worker import (
     gpu_status_message,
     history_rows,
     install_ffmpeg,
-    install_modal_command,
     is_core_gpu_log,
     is_core_gpu_noise,
     is_output_dir_valid,
@@ -105,1025 +100,65 @@ from .worker import (
     unique_path,
 )
 
+
+# 弹窗与界面辅助函数已拆分到 tui/modals_*.py 与 tui/ui_helpers.py；
+# 这里 re-export，保持既有 from tui.app import ... 的引用路径不变。
+from .modals_files import (  # noqa: F401
+    BatchModal,
+    CommandModal,
+    ConcatModal,
+    OverwriteModal,
+    TextPromptModal,
+)
+from .modals_install import InstallFFmpegModal  # noqa: F401
+from .modals_update import AboutModal, UpdateModal  # noqa: F401
+from .ui_helpers import (  # noqa: F401
+    ASCII_SYMBOLS_ENV,
+    _TRUE_VALUES,
+    _audio_bitrate_options,
+    _auto_update_supported,
+    _build_kind_text,
+    _level_prefix,
+    _select_options,
+    _use_ascii_symbols,
+)
+
 logger = logging.getLogger('MediaConverter')
 
 # 结果表列数（时间 / 文件 / 格式 / 输出或状态）
 _RESULT_COLUMNS = 4
 
-# 缺字终端（未配置 UTF-8 字体的控制台、LANG=C 的 SSH 会话等）会把 ✖ / ⚠
-# 画成豆腐块；设置该环境变量后日志前缀切换为 ASCII 的 x / !。
-ASCII_SYMBOLS_ENV = 'MEDIACONVERTER_ASCII'
 
-# 视为「开启」的布尔文本
-_TRUE_VALUES = ('1', 'true', 'yes', 'on')
-
-
-def _use_ascii_symbols() -> bool:
-    """
-    是否使用 ASCII 符号代替 ✖ / ⚠（缺字终端兜底）
-
-    Returns:
-        bool: True 表示 ``MEDIACONVERTER_ASCII`` 已开启
-    """
-    return os.environ.get(ASCII_SYMBOLS_ENV, '').strip().lower() in _TRUE_VALUES
-
-
-def _level_prefix(level: str) -> str:
-    """
-    日志级别前缀（默认 ✖ / ⚠；ASCII 模式下为 x / !）
-
-    Args:
-        level: info / warning / error
-
-    Returns:
-        str: 前缀文本（info 为空串）
-    """
-    if _use_ascii_symbols():
-        return {'error': 'x ', 'warning': '! ', 'info': ''}.get(str(level), '')
-    return {'error': '✖ ', 'warning': '⚠ ', 'info': ''}.get(str(level), '')
-
-
-def _auto_update_supported() -> bool:
-    """
-    当前平台是否支持应用内自动更新
-
-    更新器是 PowerShell 脚本，仅 Windows 可用；Linux / macOS 只提示用户
-    打开 Release 页面手动下载。这里同时校验 ``platform_compat`` 的 Windows
-    标志，便于测试通过 patch ``core.platform_compat.IS_WINDOWS`` 模拟非 Windows。
-
-    Returns:
-        bool: True 表示可下载更新包并交给应用内更新器
-    """
-    return bool(updater.auto_update_supported() and pc.IS_WINDOWS)
-
-
-def _select_options(choices: Sequence[Tuple[str, str, str]]) -> List[Tuple[str, str]]:
-    """
-    把 (取值, 中文, English) 三元组转成 Select 使用的 (显示文案, 取值)
-
-    Args:
-        choices: 取值与中英文案三元组
-
-    Returns:
-        List[Tuple[str, str]]: Textual Select 选项列表
-    """
-    return [(t(zh, en), value) for value, zh, en in choices]
-
-
-def _audio_bitrate_options() -> List[Tuple[str, str]]:
-    """
-    音频码率选项：首项「自动」对应空串
-
-    Returns:
-        List[Tuple[str, str]]: Textual Select 选项列表
-    """
-    labels = {
-        '': t('自动', 'Auto'),
-        '64k': '64k',
-        '96k': '96k',
-        '128k': '128k',
-        '192k': '192k',
-        '256k': '256k',
-        '320k': '320k',
-    }
-    return [(labels[value], value) for value in AUDIO_BITRATE_CHOICES]
-
-
-def _build_kind_text(build_info: updater.BuildInfo) -> str:
-    """
-    当前构建类型文案（源码运行 / 便携版 Full|Slim / 安装版 Full|Slim）
-
-    Args:
-        build_info: :func:`core.updater.detect_build_info` 的结果
-
-    Returns:
-        str: 当前语言下的构建类型描述
-    """
-    if build_info.is_source:
-        return t('源码运行', 'Source run')
-    # 安装版判定依赖 Inno Setup 的 unins*.exe（Windows 专有）；其它平台一律按便携版展示
-    installed = bool(build_info.installed and pc.is_windows())
-    kind = t('安装版', 'Installed') if installed else t('便携版', 'Portable')
-    if build_info.variant == 'full':
-        return t('{kind} · Full（内置 FFmpeg）', '{kind} · Full (bundled FFmpeg)', kind=kind)
-    return t('{kind} · Slim（使用本机 FFmpeg）', '{kind} · Slim (system FFmpeg)', kind=kind)
-
-
-# ==================== 弹窗 ====================
-
-
-class OverwriteModal(ModalScreen[str]):
-    """输出文件已存在：覆盖 / 自动改名 / 取消"""
-
-    CSS = """
-    OverwriteModal { align: center middle; }
-    #overwrite-box { width: 68; height: auto; padding: 1 2;
-                     border: round $warning; background: $surface; }
-    #overwrite-box .title { text-style: bold; }
-    #overwrite-path { color: $text-muted; margin: 1 0; }
-    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
-    .button-row Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'cancel', t('取消', 'Cancel'))]
-
-    def __init__(self, target: str):
-        super().__init__()
-        self._target = target
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id='overwrite-box'):
-            yield Static(t('输出文件已存在', 'Output file already exists'), classes='title')
-            yield Static(self._target, id='overwrite-path')
-            with Horizontal(classes='button-row'):
-                yield Button(t('覆盖', 'Overwrite'), variant='warning', id='overwrite')
-                yield Button(t('自动改名', 'Auto rename'), variant='primary', id='rename')
-                yield Button(t('取消', 'Cancel'), id='cancel')
-
-    def action_cancel(self) -> None:
-        """Esc 视为取消"""
-        self.dismiss('cancel')
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """按钮 → 返回选择"""
-        self.dismiss(event.button.id or 'cancel')
-
-
-class BatchModal(ModalScreen[Optional[str]]):
-    """批量转换：多行粘贴文件路径（每行一个）"""
-
-    CSS = """
-    BatchModal { align: center middle; }
-    #batch-box { width: 90%; height: 80%; padding: 1 2;
-                 border: round $primary; background: $surface; }
-    #batch-box .title { text-style: bold; }
-    #batch-hint { color: $text-muted; margin-bottom: 1; }
-    #batch-input { height: 1fr; }
-    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
-    .button-row Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'cancel', t('取消', 'Cancel'))]
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id='batch-box'):
-            yield Static(t('批量转换', 'Batch conversion'), classes='title')
-            yield Static(
-                t('每行一个文件路径；使用左栏当前的格式与参数。',
-                  'One file path per line; current format and options are used.'),
-                id='batch-hint',
-            )
-            yield TextArea(
-                id='batch-input',
-                placeholder=t('粘贴文件路径，每行一个', 'Paste file paths, one per line'),
-            )
-            with Horizontal(classes='button-row'):
-                yield Button(t('开始转换', 'Start'), variant='primary', id='go')
-                yield Button(t('取消', 'Cancel'), id='cancel')
-
-    def action_cancel(self) -> None:
-        """Esc 视为取消"""
-        self.dismiss(None)
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """开始 → 返回文本；取消 → None"""
-        if event.button.id == 'go':
-            self.dismiss(self.query_one('#batch-input', TextArea).text)
-        else:
-            self.dismiss(None)
-
-
-class CommandModal(ModalScreen[None]):
-    """FFmpeg 命令预览（只读）"""
-
-    CSS = """
-    CommandModal { align: center middle; }
-    #cmd-box { width: 90%; height: 80%; padding: 1 2;
-               border: round $accent; background: $surface; }
-    #cmd-box .title { text-style: bold; }
-    #cmd-scroll { height: 1fr; margin: 1 0; border: round $panel; padding: 0 1; }
-    .button-row { height: auto; align-horizontal: center; }
-    .button-row Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'close', t('关闭', 'Close'))]
-
-    def __init__(self, command_text: str):
-        super().__init__()
-        self._command_text = command_text
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id='cmd-box'):
-            yield Static(t('FFmpeg 命令预览', 'FFmpeg command preview'), classes='title')
-            with VerticalScroll(id='cmd-scroll'):
-                yield Static(self._command_text, id='cmd-text')
-            with Horizontal(classes='button-row'):
-                yield Button(t('关闭', 'Close'), id='close')
-
-    def action_close(self) -> None:
-        """Esc 关闭"""
-        self.dismiss(None)
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """任意按钮关闭"""
-        self.dismiss(None)
-
-
-class InstallFFmpegModal(ModalScreen[str]):
-    """未检测到 FFmpeg：询问是否自动安装（只询问一次）
-
-    - **Windows**：提供「自动安装 (winget)」按钮（行为与旧版一致）；
-    - **Linux / macOS**：不提供应用内自动安装（包管理器需要用户自己的终端与
-      sudo 交互），只展示可复制的 ``brew`` / ``sudo apt-get`` / ``dnf`` /
-      ``pacman`` 命令，并说明可用 ``FFMPEG_PATH`` 指定已有 FFmpeg。
-
-    返回 ``'install'`` 或 ``'skip'``；Esc 等同跳过。
-    """
-
-    CSS = """
-    InstallFFmpegModal { align: center middle; }
-    #install-box { width: 78; height: auto; padding: 1 2;
-                   border: round $warning; background: $surface; }
-    #install-box .title { text-style: bold; }
-    #install-hint { color: $text-muted; margin-top: 1; }
-    #install-cmd { color: $accent; margin-top: 1; }
-    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
-    .button-row Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'skip', t('跳过', 'Skip'))]
-
-    def compose(self) -> ComposeResult:
-        """按平台渲染安装询问内容（Windows 可自动安装，其它平台只给命令）"""
-        can_install = auto_install_supported()
-        if can_install:
-            body = t(
-                '本机与程序内置都没有找到 FFmpeg。\n'
-                '是否使用 winget 自动安装？（只询问一次）',
-                'No FFmpeg was found on this PC or bundled with the app.\n'
-                'Install it automatically via winget? (asked only once)',
-            )
-            hint = t(
-                '也可以手动安装，或把 {exe} 放到程序目录：',
-                'You can also install it manually, or place {exe} next to the app:',
-                exe=pc.FFMPEG_EXE,
-            )
-        else:
-            body = t(
-                '本机与程序内置都没有找到 FFmpeg。\n'
-                '请在终端执行下面的命令安装，然后重新启动程序。',
-                'No FFmpeg was found on this PC or bundled with the app.\n'
-                'Run the command below in a terminal, then restart the app.',
-            )
-            hint = t(
-                '也可以把 {exe} 放到程序目录，或设置 FFMPEG_PATH 指向它：',
-                'You can also place {exe} next to the app, or point FFMPEG_PATH at it:',
-                exe=pc.FFMPEG_EXE,
-            )
-        command = install_modal_command()
-        with Vertical(id='install-box'):
-            yield Static(t('未检测到 FFmpeg', 'FFmpeg not found'), classes='title')
-            yield Static(body)
-            yield Static(hint, id='install-hint')
-            if command:
-                yield Static(command, id='install-cmd')
-            with Horizontal(classes='button-row'):
-                if can_install:
-                    yield Button(t('自动安装 (winget)', 'Auto-install (winget)'),
-                                 variant='primary', id='install')
-                yield Button(t('跳过', 'Skip'), id='skip')
-
-    def action_skip(self) -> None:
-        """Esc 视为跳过"""
-        self.dismiss('skip')
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """返回用户选择"""
-        self.dismiss('install' if event.button.id == 'install' else 'skip')
-
-
-class AboutModal(ModalScreen[None]):
-    """关于：版本 / 作者 / 仓库 / 许可证 / 构建类型 + 手动检查更新
-
-    手动检查在后台线程执行，结果就地回填；发现新版本且未被忽略时出现
-    「查看更新」按钮，点击打开 :class:`UpdateModal`。Esc 关闭。
-    """
-
-    CSS = """
-    AboutModal { align: center middle; }
-    #about-box { width: 92; height: auto; max-height: 90%; padding: 1 2;
-                 border: round $accent; background: $surface; }
-    #about-box .title { text-style: bold; }
-    #about-info { margin: 1 0; }
-    #about-update-row { height: auto; margin-top: 1; }
-    #about-update { width: 1fr; color: $text-muted; }
-    #about-update-row Button { margin-left: 1; }
-    #about-last-check { color: $text-muted; }
-    #about-ignored-row { height: auto; margin-top: 1; }
-    #about-ignored { width: 1fr; color: $text-muted; }
-    #about-ignored-row Button { margin-left: 1; }
-    #about-actions { height: auto; align-horizontal: center; margin-top: 1; }
-    #about-actions Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'close', t('关闭', 'Close'))]
-
-    def __init__(self, settings: Optional[updater.UpdateSettings] = None,
-                 build_info: Optional[updater.BuildInfo] = None):
-        """
-        初始化关于窗
-
-        Args:
-            settings: 更新设置（默认从 history/update.json 读取）
-            build_info: 构建形态（默认探测 TUI 构建）
-        """
-        super().__init__()
-        self._settings = settings if settings is not None else updater.UpdateSettings.load()
-        self._build_info = build_info if build_info is not None else updater.detect_build_info('tui')
-        self._checking = False
-        self._result: Optional[updater.UpdateCheckResult] = None
-
-    def compose(self) -> ComposeResult:
-        """版本 / 作者 / 仓库 / 许可证 / 构建类型 + 更新状态与按钮"""
-        info_lines = [
-            t('作者：{author}', 'Author: {author}', author=APP_AUTHOR),
-            t('项目仓库：{url}', 'Repository: {url}', url=APP_REPO_URL),
-            t('许可证：{license}', 'License: {license}', license=APP_LICENSE),
-            t('构建类型：{kind}', 'Build: {kind}', kind=_build_kind_text(self._build_info)),
-        ]
-        with Vertical(id='about-box'):
-            yield Static(
-                t('关于 MediaConverter v{version}', 'About MediaConverter v{version}',
-                  version=APP_VERSION),
-                classes='title',
-            )
-            yield Static('\n'.join(info_lines), id='about-info')
-            with Horizontal(id='about-update-row'):
-                yield Static('', id='about-update')
-                yield Button(t('查看更新', 'View update'), variant='primary', id='about-view')
-            yield Static('', id='about-last-check')
-            with Horizontal(id='about-ignored-row'):
-                yield Static('', id='about-ignored')
-                yield Button(t('恢复提醒', 'Restore reminders'), id='about-restore')
-            with Horizontal(id='about-actions'):
-                yield Button(t('打开仓库', 'Open repository'), id='about-repo')
-                yield Button(t('检查更新', 'Check for updates'), id='about-check')
-                yield Button(t('打开下载页', 'Open downloads'), id='about-releases')
-                yield Button(t('关闭', 'Close'), id='about-close')
-
-    def on_mount(self) -> None:
-        """挂载后刷新更新状态（上次检查时间 / 已忽略版本）"""
-        self._refresh_update_status()
-
-    # ---------------- 状态刷新 ----------------
-
-    def _refresh_update_status(self) -> None:
-        """按当前检查结果刷新状态行、查看更新与已忽略提示（UI 线程）"""
-        result = self._result
-        if result is None:
-            status = t('检查 GitHub 上的最新版本。', 'Check the latest release on GitHub.')
-        elif not result.ok:
-            status = t('检查失败：{error}', 'Check failed: {error}', error=result.error)
-        elif result.update_available:
-            version = result.latest_version
-            if self._settings.is_ignored(version):
-                status = t('发现新版本 v{version}（已忽略该版本的更新提醒）',
-                           'New version v{version} found (its reminders are ignored)',
-                           version=version)
-            else:
-                status = t('发现新版本 v{version}，当前版本 v{current}',
-                           'New version v{version} found; current version v{current}',
-                           version=version, current=APP_VERSION)
-        else:
-            status = t('已是最新版本（v{version}）', 'You are on the latest version (v{version})',
-                       version=APP_VERSION)
-        self._set_static('#about-update', status)
-
-        last = updater.format_check_time(self._settings.last_check)
-        self._set_static(
-            '#about-last-check',
-            t('上次检查：{time}', 'Last check: {time}', time=last) if last
-            else t('尚未检查过更新', 'No update check yet'),
-        )
-
-        has_update = bool(
-            result is not None and result.ok and result.update_available
-            and not self._settings.is_ignored(result.latest_version)
-        )
-        try:
-            self.query_one('#about-view', Button).display = has_update
-        except NoMatches:
-            logger.debug('关于窗「查看更新」按钮尚未挂载')
-
-        ignored = self._settings.ignored_version
-        try:
-            self.query_one('#about-ignored-row').display = bool(ignored)
-        except NoMatches:
-            logger.debug('关于窗忽略提示行尚未挂载')
-        if ignored:
-            self._set_static(
-                '#about-ignored',
-                t('已忽略 v{version} 的更新提醒，更高版本仍会提醒。',
-                  'Reminders for v{version} are ignored; newer versions will still notify.',
-                  version=ignored),
-            )
-
-    def _set_static(self, selector: str, text: str) -> None:
-        """
-        更新 Static 文案（控件不存在时静默忽略）
-
-        Args:
-            selector: CSS 选择器
-            text: 新文案
-        """
-        try:
-            self.query_one(selector, Static).update(text)
-        except NoMatches:
-            logger.debug('关于窗控件不存在: %s', selector)
-
-    # ---------------- 手动检查更新 ----------------
-
-    def _start_check(self) -> None:
-        """开始手动检查更新（UI 线程只置状态并派发后台任务）"""
-        if self._checking:
-            return
-        self._checking = True
-        try:
-            button = self.query_one('#about-check', Button)
-            button.disabled = True
-            button.label = t('检查中…', 'Checking…')
-        except NoMatches:
-            logger.debug('关于窗检查按钮尚未挂载')
-        self._set_static('#about-update', t('正在检查更新…', 'Checking for updates…'))
-        self._check_job()
-
-    @work(thread=True, exit_on_error=False)
-    def _check_job(self) -> None:
-        """后台：查询 GitHub 最新 Release（网络错误由 core 转成结果对象）"""
-        try:
-            result = updater.check_for_update(current_version=APP_VERSION)
-        except Exception:  # noqa: BLE001 - 后台检查失败不能拖垮 TUI
-            logger.error('检查更新异常', exc_info=True)
-            result = updater.UpdateCheckResult(False, APP_VERSION, error='')
-        self._deliver(self._on_checked, result)
-
-    def _deliver(self, callback, *args) -> None:
-        """
-        把后台线程结果安全投递到 UI 线程
-
-        Args:
-            callback: 在 UI 线程执行的回调
-            *args: 回调参数
-        """
-        try:
-            self.app.call_from_thread(callback, *args)
-        except (RuntimeError, AttributeError):
-            logger.debug('更新检查结果投递失败（应用可能已退出）')
-
-    def _on_checked(self, result: object) -> None:
-        """手动检查完成（UI 线程）"""
-        self._checking = False
-        if not self.is_mounted:
-            return
-        try:
-            button = self.query_one('#about-check', Button)
-            button.disabled = False
-            button.label = t('检查更新', 'Check for updates')
-        except NoMatches:
-            logger.debug('关于窗检查按钮已卸载')
-        if not isinstance(result, updater.UpdateCheckResult):
-            return
-        self._result = result
-        if result.ok:
-            self._settings.mark_checked()
-        self._refresh_update_status()
-
-    def _on_view_update(self) -> None:
-        """打开更新提醒窗（仅在有未忽略的新版本时可用）"""
-        result = self._result
-        if not isinstance(result, updater.UpdateCheckResult) or not result.update_available:
-            return
-        self.app.push_screen(
-            UpdateModal(result, self._settings, self._build_info),
-            self._on_update_closed,
-        )
-
-    def _on_update_closed(self, _result: object = None) -> None:
-        """更新提醒窗关闭后刷新状态（可能刚写了 / 清了忽略版本）"""
-        self._refresh_update_status()
-
-    def _restore_ignored(self) -> None:
-        """恢复被忽略版本的提醒"""
-        previous = self._settings.ignored_version
-        self._settings.clear_ignored_version()
-        self._refresh_update_status()
-        if previous:
-            self.notify(
-                t('已恢复 v{version} 的更新提醒', 'Reminders restored for v{version}',
-                  version=previous),
-                title=t('更新', 'Updates'),
-            )
-
-    def _open_url(self, url: str) -> None:
-        """
-        用系统浏览器打开链接（失败时提示可复制的地址）
-
-        Args:
-            url: 目标地址
-        """
-        if not url:
-            return
-        if updater.open_url(url):
-            self.notify(t('已用系统浏览器打开链接', 'Opened the link in your browser'))
-        else:
-            self.notify(
-                t('无法打开浏览器，请手动访问：{url}',
-                  'Cannot open a browser; visit: {url}', url=url),
-                severity='warning',
-                title=t('打开链接失败', 'Cannot open link'),
-            )
-
-    # ---------------- 动作 / 按钮 ----------------
-
-    def action_close(self) -> None:
-        """Esc 关闭"""
-        self.dismiss(None)
-
-    def action_check(self) -> None:
-        """检查更新"""
-        self._start_check()
-
-    def action_restore_ignored(self) -> None:
-        """恢复提醒"""
-        self._restore_ignored()
-
-    def action_open_repo(self) -> None:
-        """打开项目仓库"""
-        self._open_url(APP_REPO_URL)
-
-    def action_open_releases(self) -> None:
-        """打开下载页"""
-        self._open_url(APP_RELEASES_URL)
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """按钮 → 对应动作"""
-        mapping = {
-            'about-close': self.action_close,
-            'about-check': self.action_check,
-            'about-restore': self.action_restore_ignored,
-            'about-repo': self.action_open_repo,
-            'about-releases': self.action_open_releases,
-            'about-view': self._on_view_update,
-        }
-        action = mapping.get(event.button.id or '')
-        if action is not None:
-            action()
-
-
-class UpdateModal(ModalScreen[None]):
-    """发现新版本：版本对比 / Release 说明 / 更新包下载进度与三个动作
-
-    动作语义
-    --------
-    * **立即更新**：安装版 / 便携版下载更新包后交给 ``core.updater.apply_update``，
-      随后退出 App 由更新脚本完成替换并重启；浏览器模式 / 源码运行 / 无匹配
-      更新包 / **Linux、macOS**（更新器是 PowerShell 脚本）时改为打开 Release
-      页面手动下载。
-    * **下次再说**：本次会话不再提醒（不写盘）；Esc 等同此动作。
-    * **不再提醒**：永久忽略该版本（``UpdateSettings.ignore_version``）。
-    """
-
-    CSS = """
-    UpdateModal { align: center middle; }
-    #update-box { width: 96; height: 80%; padding: 1 2;
-                  border: round $primary; background: $surface; }
-    #update-box .title { text-style: bold; }
-    #update-subtitle { color: $text-muted; }
-    #update-notes-scroll { height: 1fr; margin: 1 0; border: round $panel; padding: 0 1; }
-    #update-notes { height: auto; }
-    #update-package { color: $text-muted; margin-top: 1; }
-    #update-progress { margin-top: 1; }
-    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
-    .button-row Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'later', t('下次再说', 'Later'))]
-
-    def __init__(self, result: updater.UpdateCheckResult,
-                 settings: Optional[updater.UpdateSettings] = None,
-                 build_info: Optional[updater.BuildInfo] = None):
-        """
-        初始化更新提醒窗
-
-        Args:
-            result: 检查结果（应带 ``update_available=True``）
-            settings: 更新设置（默认从 history/update.json 读取）
-            build_info: 构建形态（默认探测 TUI 构建）
-        """
-        super().__init__()
-        self._result = result
-        self._settings = settings if settings is not None else updater.UpdateSettings.load()
-        self._build_info = build_info if build_info is not None else updater.detect_build_info('tui')
-        self._asset = updater.update_asset_for(result, self._build_info)
-        self._version = result.latest_version
-        self._package_path: Optional[Path] = None
-        self._downloading = False
-        self._apply_after_download = False
-        self._applying = False
-        self._decided = False
-
-    def compose(self) -> ComposeResult:
-        """版本对比 / 发布说明 / 更新包状态 + 进度 + 动作按钮"""
-        latest = self._result.latest
-        version = self._version
-        published = latest.published_at[:10] if latest is not None and latest.published_at else ''
-        subtitle = t('当前版本 v{version}', 'Current version v{version}',
-                     version=self._result.current_version)
-        if published:
-            subtitle = f'{subtitle} · ' + t('发布于 {date}', 'published {date}', date=published)
-        notes = (latest.notes if latest is not None else '').strip()
-        if not notes:
-            notes = t('该版本没有提供更新说明。', 'This release has no notes.')
-        with Vertical(id='update-box'):
-            yield Static(
-                t('发现新版本 v{version}', 'New version v{version} available', version=version),
-                classes='title',
-            )
-            yield Static(subtitle, id='update-subtitle')
-            with VerticalScroll(id='update-notes-scroll'):
-                yield Static(notes, id='update-notes')
-            yield Static(self._package_hint(), id='update-package')
-            yield ProgressBar(total=100, show_eta=False, id='update-progress')
-            with Horizontal(classes='button-row'):
-                yield Button(t('立即更新', 'Update now'), variant='primary', id='update-apply')
-                yield Button(t('下次再说', 'Later'), id='update-later')
-                yield Button(t('不再提醒', 'Never remind'), id='update-never')
-                yield Button(t('打开下载页', 'Open download page'), id='update-page')
-
-    def on_mount(self) -> None:
-        """挂载后隐藏进度条、按设置决定是否自动下载更新包"""
-        try:
-            self.query_one('#update-progress', ProgressBar).display = False
-        except NoMatches:
-            logger.debug('更新窗进度条尚未挂载')
-        self._refresh_actions()
-        self._maybe_auto_download()
-
-    # ---------------- 更新包状态 ----------------
-
-    def _package_hint(self) -> str:
-        """更新包说明（源码运行 / 匹配包名与大小 / 无匹配包）"""
-        if self._build_info.is_source:
-            return t('更新包：源码运行', 'Package: source run')
-        if self._asset is None:
-            return t('更新包：无匹配项', 'Package: no matching asset')
-        size = updater.format_bytes(self._asset.size) if self._asset.size else t('未知大小', 'unknown size')
-        return t('更新包：{name}（{size}）', 'Package: {name} ({size})',
-                 name=self._asset.name, size=size)
-
-    def _set_status(self, text: str) -> None:
-        """
-        更新包状态行
-
-        Args:
-            text: 状态文案
-        """
-        try:
-            self.query_one('#update-package', Static).update(text)
-        except NoMatches:
-            logger.debug('更新窗状态行尚未挂载')
-
-    def _refresh_actions(self) -> None:
-        """按浏览器模式 / 下载状态刷新「立即更新」按钮文案与可用性"""
-        browser_mode = self._browser_mode()
-        try:
-            button = self.query_one('#update-apply', Button)
-        except NoMatches:
-            logger.debug('更新窗更新按钮尚未挂载')
-            return
-        if browser_mode:
-            button.label = t('打开下载页', 'Open download page')
-            button.disabled = False
-        elif self._package_path is not None:
-            button.label = t('立即更新', 'Update now')
-            button.disabled = False
-        elif self._downloading:
-            button.label = t('下载中…', 'Downloading…')
-            button.disabled = True
-        else:
-            button.label = t('下载并更新', 'Download and update')
-            button.disabled = False
-
-    def _browser_mode(self) -> bool:
-        """是否只能通过浏览器手动更新（浏览器模式 / 源码运行 / 无匹配包 / 非 Windows）"""
-        return bool(
-            self._settings.browser_on_update
-            or self._build_info.is_source
-            or self._asset is None
-            or not _auto_update_supported()
-        )
-
-    def _maybe_auto_download(self) -> None:
-        """默认设置下打开即后台下载；已有下载包直接复用"""
-        if self._applying or self._decided:
-            return
-        if not _auto_update_supported():
-            self._set_status(t(
-                '当前平台不支持应用内自动更新：请打开下载页手动下载最新版本。',
-                'In-app updates are not supported on this platform: '
-                'download the latest version from the release page.',
-            ))
-            return
-        if self._build_info.is_source:
-            self._set_status(t(
-                '源码运行：请打开下载页手动更新，或使用 Git 拉取最新代码。',
-                'Source run: open the download page to update manually, '
-                'or pull the latest code with Git.',
-            ))
-            return
-        if self._settings.browser_on_update:
-            self._set_status(t(
-                '已设置为用浏览器打开下载页，不会自动下载更新包。',
-                'Set to open the download page in a browser; the package will not download.',
-            ))
-            return
-        if self._asset is None:
-            self._set_status(t(
-                '该版本未提供与当前程序匹配的更新包，请打开下载页手动下载。',
-                'No package matches this build; download it manually from the release page.',
-            ))
-            return
-        existing = self._settings.existing_download(self._version)
-        if existing is not None:
-            self._use_package(existing, already_saved=True)
-            return
-        if self._settings.auto_download:
-            self._start_download()
-            return
-        self._set_status(t('点击「下载并更新」获取更新包。',
-                           'Click "Download and update" to fetch the package.'))
-
-    def _use_package(self, path: Path, already_saved: bool) -> None:
-        """
-        采用已就绪的更新包（复用已下载文件 / 下载完成）
-
-        Args:
-            path: 更新包本地路径
-            already_saved: True 表示该包已在设置里记录过，无需再次落盘
-        """
-        self._package_path = Path(path)
-        try:
-            size = self._package_path.stat().st_size
-        except OSError:
-            size = 0
-        if not already_saved:
-            self._settings.remember_download(self._version, self._package_path)
-        if size:
-            self._set_status(t(
-                '更新包已就绪：{name}（{size}）',
-                'Update package ready: {name} ({size})',
-                name=self._package_path.name, size=updater.format_bytes(size),
-            ))
-        else:
-            self._set_status(t(
-                '更新包已就绪：{name}', 'Update package ready: {name}',
-                name=self._package_path.name,
-            ))
-        self._refresh_actions()
-
-    # ---------------- 下载 ----------------
-
-    def _start_download(self) -> None:
-        """启动后台下载（UI 线程只置状态并派发任务）"""
-        if self._asset is None or self._downloading:
-            return
-        self._downloading = True
-        self._set_status(t('正在下载更新包…', 'Downloading the update package…'))
-        try:
-            progress = self.query_one('#update-progress', ProgressBar)
-            progress.update(total=100, progress=0)
-            progress.display = True
-        except NoMatches:
-            logger.debug('更新窗进度条尚未挂载')
-        self._refresh_actions()
-        self._download_job()
-
-    @work(thread=True, exit_on_error=False)
-    def _download_job(self) -> None:
-        """后台：下载更新包（进度经 call_from_thread 回填）"""
-        asset = self._asset
-        if asset is None:
-            return
-        try:
-            path = updater.download_update(
-                asset,
-                progress=lambda done, total: self._deliver(
-                    self._on_download_progress, done, total),
-            )
-        except updater.UpdateCancelled:
-            self._deliver(self._on_download_failed,
-                          t('已取消下载更新包。', 'Update download cancelled.'))
-        except updater.UpdateError as exc:
-            self._deliver(self._on_download_failed, str(exc))
-        except Exception:  # noqa: BLE001 - 后台下载失败必须回报
-            logger.error('更新包下载异常', exc_info=True)
-            self._deliver(self._on_download_failed,
-                          t('下载更新包失败', 'Failed to download the update package'))
-        else:
-            self._deliver(self._on_downloaded, path)
-
-    def _deliver(self, callback, *args) -> None:
-        """
-        把后台线程结果安全投递到 UI 线程
-
-        Args:
-            callback: 在 UI 线程执行的回调
-            *args: 回调参数
-        """
-        try:
-            self.app.call_from_thread(callback, *args)
-        except (RuntimeError, AttributeError):
-            logger.debug('更新下载结果投递失败（应用可能已退出）')
-
-    def _on_download_progress(self, done: int, total: int) -> None:
-        """下载进度（UI 线程）"""
-        if not self.is_mounted:
-            return
-        try:
-            progress = self.query_one('#update-progress', ProgressBar)
-        except NoMatches:
-            return
-        if total > 0:
-            percent = max(0, min(100, int(int(done) * 100 / int(total))))
-            progress.update(total=100, progress=percent)
-            self._set_status(t(
-                '正在下载更新包… {percent}%（{done} / {total}）',
-                'Downloading the update package… {percent}% ({done} / {total})',
-                percent=percent,
-                done=updater.format_bytes(done),
-                total=updater.format_bytes(total),
-            ))
-            return
-        progress.update(total=100, progress=0)
-        self._set_status(t(
-            '正在下载更新包… {done}',
-            'Downloading the update package… {done}',
-            done=updater.format_bytes(done),
-        ))
-
-    def _on_downloaded(self, path: Path) -> None:
-        """下载完成（UI 线程）：记录路径并启用「立即更新」"""
-        self._downloading = False
-        try:
-            self._settings.remember_download(self._version, path)
-        except OSError:
-            logger.warning('记录更新包路径失败', exc_info=True)
-        if not self.is_mounted:
-            return
-        try:
-            self.query_one('#update-progress', ProgressBar).display = False
-        except NoMatches:
-            pass
-        self._use_package(Path(path), already_saved=True)
-        if self._apply_after_download:
-            self._apply_after_download = False
-            self._apply_now()
-
-    def _on_download_failed(self, message: str) -> None:
-        """下载失败 / 取消（UI 线程）"""
-        self._downloading = False
-        if not self.is_mounted:
-            return
-        try:
-            self.query_one('#update-progress', ProgressBar).display = False
-        except NoMatches:
-            pass
-        self._set_status(str(message))
-        self._refresh_actions()
-
-    # ---------------- 动作 ----------------
-
-    def _open_page(self) -> bool:
-        """
-        用系统浏览器打开 Release 页面
-
-        Returns:
-            bool: True 表示已成功交给浏览器
-        """
-        url = self._result.page_url
-        if updater.open_url(url):
-            self._set_status(t('已用系统浏览器打开下载页。',
-                               'Opened the download page in your browser.'))
-            return True
-        self._set_status(t(
-            '无法打开浏览器，请手动访问：{url}',
-            'Cannot open a browser; visit: {url}', url=url,
-        ))
-        return False
-
-    def _on_apply(self) -> None:
-        """「立即更新」：浏览器模式打开下载页，否则确保包已下载后启动更新器"""
-        if self._applying or self._decided:
-            return
-        if self._browser_mode():
-            if self._open_page():
-                self.notify(
-                    t('已打开下载页，请手动下载并安装更新',
-                      'Download page opened; please download and update manually'),
-                    title=t('更新', 'Updates'),
-                )
-            return
-        if self._package_path is not None:
-            self._apply_now()
-            return
-        self._apply_after_download = True
-        self._start_download()
-
-    def _apply_now(self) -> None:
-        """启动更新器并退出 App（脚本会等待本进程退出后替换并重启）
-
-        非 Windows 平台没有可用的更新器（脚本依赖 PowerShell）：这里不调用
-        ``updater.apply_update``（它也会抛 ``UpdateError``），改为打开 Release
-        页面并提示手动下载。
-        """
-        if self._applying or self._package_path is None:
-            return
-        if not _auto_update_supported():
-            self._set_status(t(
-                '当前平台不支持应用内自动更新，请打开下载页手动下载最新版本。',
-                'In-app updates are not supported on this platform; '
-                'download the latest version from the release page.',
-            ))
-            if self._open_page():
-                self.notify(
-                    t('已打开下载页，请手动下载并安装更新',
-                      'Download page opened; please download and update manually'),
-                    title=t('更新', 'Updates'),
-                )
-            else:
-                self.notify(
-                    t('当前平台不支持应用内自动更新，请手动下载最新版本',
-                      'In-app updates are not supported on this platform; '
-                      'download the latest version manually'),
-                    severity='warning',
-                    title=t('更新', 'Updates'),
-                )
-            return
-        self._applying = True
-        self._decided = True
-        for button_id in ('#update-apply', '#update-later', '#update-never', '#update-page'):
-            try:
-                self.query_one(button_id, Button).disabled = True
-            except NoMatches:
-                continue
-        self._set_status(t(
-            '正在启动更新程序，程序即将退出并完成更新…',
-            'Starting the updater; the app will exit to finish updating…',
-        ))
-        try:
-            updater.apply_update(self._package_path, self._build_info, os.getpid())
-        except updater.UpdateError as exc:
-            self._applying = False
-            self._decided = False
-            self._set_status(str(exc))
-            self._refresh_actions()
-            self.notify(
-                t('更新失败：{error}', 'Update failed: {error}', error=exc),
-                severity='error',
-                title=t('更新失败', 'Update failed'),
-            )
-            return
-        logger.info('已启动更新程序，退出 TUI 以完成更新')
-        self.app.exit()
-
-    def _mark_session_skipped(self) -> None:
-        """会话级去重：同一版本本次会话不再自动提醒"""
-        marker = getattr(self.app, '_mark_update_skipped', None)
-        if callable(marker):
-            marker(self._version)
-
-    def action_later(self) -> None:
-        """「下次再说」/ Esc：本次会话不再提醒，不退出 App"""
-        if self._decided:
-            return
-        self._decided = True
-        self._mark_session_skipped()
-        self.dismiss(None)
-
-    def action_never(self) -> None:
-        """「不再提醒」：永久忽略该版本"""
-        if self._decided:
-            return
-        self._decided = True
-        self._settings.ignore_version(self._version)
-        self._mark_session_skipped()
-        self.dismiss(None)
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        """按钮 → 对应动作"""
-        mapping = {
-            'update-apply': self._on_apply,
-            'update-later': self.action_later,
-            'update-never': self.action_never,
-            'update-page': self._open_page,
-        }
-        action = mapping.get(event.button.id or '')
-        if action is not None:
-            action()
+# TUI 主题：只提供与 GUI 对应的明暗两套（Textual 内置主题）
+THEME_DARK = 'textual-dark'
+THEME_LIGHT = 'textual-light'
+_THEME_NAMES = (THEME_LIGHT, THEME_DARK)
+
+
+def _theme_pref_path() -> Path:
+    """TUI 主题偏好文件（与历史记录同一运行时数据目录）。"""
+    return app_paths.history_dir() / '.tui_theme_pref'
+
+
+def _load_theme_pref() -> str:
+    """读取主题偏好；缺失 / 非法时返回深色（终端默认观感）。"""
+    try:
+        text = _theme_pref_path().read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeDecodeError):
+        return THEME_DARK
+    return text if text in _THEME_NAMES else THEME_DARK
+
+
+def _save_theme_pref(name: str) -> None:
+    """持久化主题偏好（失败只记 debug 日志）。"""
+    if name not in _THEME_NAMES:
+        return
+    try:
+        path = _theme_pref_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(name, encoding='utf-8')
+    except OSError as exc:
+        logger.debug('TUI 主题偏好保存失败: %s', exc)
 
 
 # ==================== 主应用 ====================
@@ -1163,6 +198,9 @@ class MediaConverterTUI(App):
     #ffmpeg-line { color: $text-muted; height: 1; }
     #tabs { height: 1fr; }
     #log { height: 1fr; }
+    #result-tools { height: auto; }
+    #result-tools Input { width: 1fr; }
+    #result-tools Button { margin-left: 1; }
     #filter { margin-bottom: 1; }
     #results { height: 1fr; }
     """
@@ -1175,6 +213,10 @@ class MediaConverterTUI(App):
         ('d', 'detect_crop', t('检测黑边', 'Detect crop')),
         ('f', 'focus_filter', t('过滤结果', 'Filter results')),
         ('r', 'refresh_history', t('刷新历史', 'Refresh history')),
+        ('ctrl+r', 'replay_history', t('回放选中历史', 'Replay selected history')),
+        ('j', 'concat', t('视频拼接', 'Concatenate')),
+        ('t', 'toggle_theme', t('切换主题', 'Toggle theme')),
+        ('z', 'toggle_pause', t('暂停/恢复队列', 'Pause/resume queue')),
         ('f1', 'about', t('关于', 'About')),
         ('q', 'quit', t('退出', 'Quit')),
     ]
@@ -1225,6 +267,15 @@ class MediaConverterTUI(App):
         self._notified_versions: set[str] = set()
         # 自动检查每会话最多触发一次（避免安装 FFmpeg 后重新初始化时重复请求）
         self._auto_check_started = False
+        # 主题（明 / 暗）与历史记录回放
+        self._theme_name = _load_theme_pref()
+        self._history_records: List[Dict] = []
+        self._row_records: List[Optional[Dict]] = []
+        self._visible_records: List[Optional[Dict]] = []
+        # 批量队列（暂停 / 恢复）与预设
+        self._batch_queue = None
+        self._batch_paused = False
+        self._preset_choices: List[Dict] = []
 
     # ---------------- 布局 ----------------
 
@@ -1287,6 +338,14 @@ class MediaConverterTUI(App):
                                 id='lbl-preset')
                     yield Select(_select_options(PRESET_CHOICES), value='', allow_blank=False,
                                  id='preset')
+                    yield Label(t('码率控制', 'Rate control'), classes='info param-label',
+                                id='lbl-rate-control')
+                    yield Select(_select_options(RATE_CONTROL_CHOICES),
+                                 value='', allow_blank=False, id='rate-control')
+                    yield Input(
+                        placeholder=t(f'lookahead 帧数 0-{MAX_LOOKAHEAD}；留空=自动',
+                                      f'Lookahead frames 0-{MAX_LOOKAHEAD}; empty = auto'),
+                        id='lookahead')
                     with Horizontal(classes='switch-row'):
                         yield Switch(value=False, id='use-gpu')
                         yield Label(t('GPU 加速', 'GPU acceleration'))
@@ -1351,6 +410,18 @@ class MediaConverterTUI(App):
                     id='output-dir',
                 )
 
+                yield Static(t('参数预设', 'Presets'), classes='section')
+                yield Select(
+                    [(t('（暂无预设）', '(no presets)'), '')],
+                    value='', allow_blank=False, id='preset-scheme',
+                )
+                with Horizontal(classes='button-row'):
+                    yield Button(t('应用预设', 'Apply preset'), id='btn-preset-apply')
+                    yield Button(t('保存预设…', 'Save preset…'), id='btn-preset-save')
+                with Horizontal(classes='button-row'):
+                    yield Button(t('导入预设…', 'Import presets…'), id='btn-preset-import')
+                    yield Button(t('导出预设…', 'Export presets…'), id='btn-preset-export')
+
                 with Vertical(id='btn-row'):
                     with Horizontal(classes='button-row'):
                         yield Button(t('开始转换 (c)', 'Convert (c)'), variant='primary',
@@ -1359,6 +430,12 @@ class MediaConverterTUI(App):
                     with Horizontal(classes='button-row'):
                         yield Button(t('批量 (b)', 'Batch (b)'), id='btn-batch')
                         yield Button(t('预览 (p)', 'Preview (p)'), id='btn-preview')
+                    with Horizontal(classes='button-row'):
+                        yield Button(t('暂停队列 (z)', 'Pause queue (z)'),
+                                     id='btn-pause', disabled=True)
+                        yield Button(t('视频拼接 (j)', 'Concatenate (j)'), id='btn-concat')
+                    with Horizontal(classes='button-row'):
+                        yield Button(t('切换主题 (t)', 'Toggle theme (t)'), id='btn-theme')
 
             with Vertical(id='main'):
                 yield Static(t('就绪 — 选择文件后按 c 开始转换', 'Ready — pick a file, then press c'),
@@ -1370,10 +447,13 @@ class MediaConverterTUI(App):
                     with TabPane(t('📋 日志', '📋 Log'), id='pane-log'):
                         yield RichLog(wrap=True, markup=False, max_lines=2000, id='log')
                     with TabPane(t('📊 结果', '📊 Results'), id='pane-result'):
-                        yield Input(
-                            placeholder=t('过滤结果（f 聚焦）…', 'Filter results (press f)…'),
-                            id='filter',
-                        )
+                        with Horizontal(id='result-tools'):
+                            yield Input(
+                                placeholder=t('过滤结果（f 聚焦）…', 'Filter results (press f)…'),
+                                id='filter',
+                            )
+                            yield Button(t('回放选中 (Ctrl+R)', 'Replay selected (Ctrl+R)'),
+                                         id='btn-replay')
                         yield DataTable(cursor_type='row', id='results')
         yield Footer()
 
@@ -1388,6 +468,9 @@ class MediaConverterTUI(App):
         )
         self._apply_media_type('video')
         self._set_display('#size-row', False)   # 自定义分辨率输入默认隐藏
+        self.theme = self._theme_name
+        self._refresh_theme_label()
+        self._refresh_presets()
         self._load_history_rows()
         self._log_handler = attach_tui_log_handler(
             self._on_log_record, record_filter=self._keep_log_record)
@@ -1571,7 +654,10 @@ class MediaConverterTUI(App):
     def _batch_job(self, requests: Sequence[ConvertRequest]) -> None:
         """后台：执行批量转换"""
         try:
-            success_count, total = run_batch(self.converter, requests, self._events())
+            success_count, total = run_batch(
+                self.converter, requests, self._events(),
+                on_queue=lambda queue: self._deliver(self._set_batch_queue, queue),
+            )
         except Exception:  # noqa: BLE001 - 工作线程必须回报结果
             logger.error('批量工作线程异常', exc_info=True)
             success_count, total = 0, len(requests)
@@ -1584,6 +670,14 @@ class MediaConverterTUI(App):
             self.converter.cleanup()
         except (OSError, RuntimeError):
             logger.error('取消任务时清理失败', exc_info=True)
+
+    @work(thread=True, exit_on_error=False)
+    def _cancel_batch_queue_job(self, queue) -> None:
+        """后台：取消批量队列（同时置位队列取消事件并终止 FFmpeg）。"""
+        try:
+            queue.cancel()
+        except (OSError, RuntimeError):
+            logger.error('取消批量队列失败', exc_info=True)
 
     @work(thread=True, exit_on_error=False)
     def _detect_crop_job(self, path: str) -> None:
@@ -1963,7 +1057,12 @@ class MediaConverterTUI(App):
         self._cancel_requested = True
         self._write_log(t('已请求取消，正在终止 FFmpeg…',
                           'Cancellation requested, stopping FFmpeg…'))
-        self._cancel_job()
+        # 批量任务必须同时取消队列：暂停中的队列需要置位 _cancel_event 并唤醒
+        # 等待线程，否则 ThreadPoolExecutor 退出时会一直等它们。
+        if self._mode == 'batch' and self._batch_queue is not None:
+            self._cancel_batch_queue_job(self._batch_queue)
+        else:
+            self._cancel_job()
 
     def action_batch(self) -> None:
         """批量转换（b）"""
@@ -1994,6 +1093,8 @@ class MediaConverterTUI(App):
         self._cancel_requested = False
         self._batch_total = len(requests)
         self._batch_done = 0
+        self._batch_queue = None
+        self._batch_paused = False
         self._set_running(True)
         self.query_one('#tabs', TabbedContent).active = 'pane-log'
         self._progress_bar().update(total=self._batch_total, progress=0)
@@ -2039,6 +1140,365 @@ class MediaConverterTUI(App):
         self._load_history_rows()
         self.notify(t('历史记录已刷新', 'History refreshed'),
                     title=t('结果', 'Results'))
+
+    def action_replay_history(self) -> None:
+        """把结果表中选中的历史记录还原到左侧表单（Ctrl+R）。"""
+        try:
+            table = self.query_one('#results', DataTable)
+        except NoMatches:
+            return
+        row = table.cursor_row
+        record = None
+        if 0 <= row < len(self._visible_records):
+            record = self._visible_records[row]
+        if not isinstance(record, dict):
+            self._warn(t('请先在结果表中选择一条历史记录',
+                         'Select a history row in the results table first'))
+            return
+        self._apply_record(record)
+        self.notify(t('已回放历史参数: {name}', 'Replayed history: {name}',
+                      name=Path(str(record.get('file') or '')).name),
+                    title=t('历史记录', 'History'))
+
+    def action_concat(self) -> None:
+        """视频拼接（j）"""
+        if not self._ensure_idle():
+            return
+        initial = self._input_path()
+        self.push_screen(ConcatModal(initial), self._on_concat_result)
+
+    def _on_concat_result(self, result: Optional[Tuple[List[str], str, bool]]) -> None:
+        """拼接弹窗返回：启动后台任务。"""
+        if not result:
+            return
+        inputs, output, stream_copy = result
+        if not self._ensure_idle():
+            return
+        self._mode = 'single'
+        self._busy = True
+        self._cancel_requested = False
+        self._set_running(True)
+        self.query_one('#tabs', TabbedContent).active = 'pane-log'
+        self._progress_bar().update(total=100, progress=0)
+        self._set_text('#phase', phase_label('concat'))
+        self._set_text('#eta', '')
+        ensure_tui_log_handler(self._log_handler)
+        self._concat_job(inputs, output, stream_copy)
+
+    @work(thread=True, exit_on_error=False)
+    def _concat_job(self, inputs: List[str], output: str, stream_copy: bool) -> None:
+        """后台：执行视频拼接"""
+        try:
+            success = concat_videos(
+                self.converter, inputs, output, stream_copy, self._events())
+        except Exception:  # noqa: BLE001 - 工作线程必须回报结果
+            logger.error('拼接工作线程异常', exc_info=True)
+            success = False
+        self._deliver(self._on_concat_done, success, output)
+
+    def _on_concat_done(self, success: bool, output: str) -> None:
+        """拼接完成（UI 线程）"""
+        self._busy = False
+        self._mode = None
+        self._set_running(False)
+        if success:
+            self._progress_bar().update(progress=100)
+            self._set_text('#phase', phase_label('done'))
+            self._append_result(self._now(), Path(output).name, 'CONCAT',
+                                Path(output).name)
+            self.query_one('#tabs', TabbedContent).active = 'pane-result'
+            self.notify(t('拼接完成: {name}', 'Concatenated: {name}',
+                          name=Path(output).name), title=t('完成', 'Done'))
+        elif self._cancel_requested:
+            self._set_text('#phase', phase_label('cancelled'))
+        else:
+            self._set_text('#phase', phase_label('failed'))
+            self.notify(t('拼接失败，详见日志', 'Concatenation failed, see the log'),
+                        severity='error', title=t('失败', 'Failed'))
+        self._cancel_requested = False
+
+    def action_toggle_theme(self) -> None:
+        """在终端明 / 暗主题之间切换（t），并持久化偏好。"""
+        self._theme_name = (
+            THEME_LIGHT if self._theme_name == THEME_DARK else THEME_DARK)
+        self.theme = self._theme_name
+        _save_theme_pref(self._theme_name)
+        self._refresh_theme_label()
+        self.notify(
+            t('已切换到{name}主题', 'Switched to the {name} theme',
+              name=t('浅色', 'light') if self._theme_name == THEME_LIGHT
+              else t('深色', 'dark')),
+            title=t('主题', 'Theme'),
+        )
+
+    def _refresh_theme_label(self) -> None:
+        try:
+            button = self.query_one('#btn-theme', Button)
+        except NoMatches:
+            return
+        button.label = (
+            t('切换主题 (t) · 浅色', 'Toggle theme (t) · Light')
+            if self._theme_name == THEME_LIGHT
+            else t('切换主题 (t) · 深色', 'Toggle theme (t) · Dark')
+        )
+
+    def action_toggle_pause(self) -> None:
+        """暂停 / 恢复批量队列（z）。"""
+        if self._mode != 'batch' or self._batch_queue is None:
+            self._warn(t('当前没有可暂停的批量队列',
+                         'There is no batch queue to pause'))
+            return
+        if self._batch_paused:
+            self._batch_queue.resume()
+            self._batch_paused = False
+            self._set_text('#phase', phase_label('batch'))
+        else:
+            self._batch_queue.pause()
+            self._batch_paused = True
+            self._set_text('#phase', t(
+                '批量队列已暂停（当前任务完成后不再启动新任务）',
+                'Batch queue paused (no new tasks start until resumed)'))
+        self._update_pause_button()
+
+    def _set_batch_queue(self, queue) -> None:
+        """工作线程创建队列后回填引用（UI 线程）。"""
+        if self._mode != 'batch':
+            return
+        self._batch_queue = queue
+        self._batch_paused = queue.is_paused() if queue is not None else False
+        self._update_pause_button()
+
+    def _update_pause_button(self) -> None:
+        try:
+            button = self.query_one('#btn-pause', Button)
+        except NoMatches:
+            return
+        active = self._mode == 'batch' and self._batch_queue is not None
+        button.disabled = not active
+        if self._batch_paused:
+            button.label = t('恢复队列 (z)', 'Resume queue (z)')
+        else:
+            button.label = t('暂停队列 (z)', 'Pause queue (z)')
+
+    # ---------------- 参数预设 ----------------
+
+    def _refresh_presets(self) -> None:
+        """刷新当前媒体类型的预设下拉框。"""
+        try:
+            selector = self.query_one('#preset-scheme', Select)
+        except NoMatches:
+            return
+        self._preset_choices = preset_store.presets_for(self._media_type)
+        if not self._preset_choices:
+            selector.set_options([(t('（暂无预设）', '(no presets)'), '')])
+            selector.value = ''
+            return
+        options = []
+        for index, record in enumerate(self._preset_choices):
+            name = str(record.get('name') or '')
+            fmt = str(record.get('format') or '')
+            label = f'{name} ({fmt.upper()})' if fmt else name
+            options.append((label, str(index)))
+        selector.set_options(options)
+        selector.value = '0'
+
+    def _selected_preset(self) -> Optional[Dict]:
+        try:
+            value = self.query_one('#preset-scheme', Select).value
+        except NoMatches:
+            return None
+        try:
+            index = int(str(value))
+        except (TypeError, ValueError):
+            return None
+        if 0 <= index < len(self._preset_choices):
+            return self._preset_choices[index]
+        return None
+
+    def _apply_selected_preset(self) -> None:
+        record = self._selected_preset()
+        if record is None:
+            self._warn(t('请先选择一个预设', 'Select a preset first'))
+            return
+        self._apply_record(record)
+        self.notify(t('已应用预设: {name}', 'Applied preset: {name}',
+                      name=record.get('name', '')), title=t('预设', 'Presets'))
+
+    def _save_current_preset(self) -> None:
+        form = self._collect_form()
+        if not form['format']:
+            self._warn(t('请先选择输出格式', 'Choose an output format first'))
+            return
+        request = ConvertRequest(
+            input_file=str(form['input_file']),
+            media_type=str(form['media_type']),
+            output_format=str(form['format']),
+            options=dict(form['options']),
+            output_dir=str(form['output_dir']),
+        )
+        opts = build_options(self.converter, request)
+
+        def _saved(name: Optional[str]) -> None:
+            if not name:
+                return
+            try:
+                preset_store.save_preset(
+                    name, str(form['media_type']), opts,
+                    output_format=str(form['format']))
+            except (OSError, ValueError) as exc:
+                self.notify(t('保存预设失败: {error}', 'Failed to save preset: {error}',
+                              error=exc), severity='error', title=t('预设', 'Presets'))
+                return
+            self._refresh_presets()
+            self.notify(t('已保存预设: {name}', 'Preset saved: {name}', name=name),
+                        title=t('预设', 'Presets'))
+
+        self.push_screen(
+            TextPromptModal(
+                t('保存参数预设', 'Save preset'),
+                t('预设名称', 'Preset name'),
+                placeholder=t('例如：B站 1080p', 'e.g. 1080p web'),
+                value=f"{form['media_type']}-{form['format']}",
+            ),
+            _saved,
+        )
+
+    def _import_presets(self) -> None:
+        def _imported(path: Optional[str]) -> None:
+            if not path:
+                return
+            try:
+                imported, skipped = preset_store.import_presets(Path(path))
+            except (OSError, ValueError) as exc:
+                self.notify(t('导入失败: {error}', 'Import failed: {error}', error=exc),
+                            severity='error', title=t('预设', 'Presets'))
+                return
+            self._refresh_presets()
+            self.notify(t('已导入 {count} 个预设（跳过 {skipped}）',
+                          'Imported {count} presets ({skipped} skipped)',
+                          count=imported, skipped=skipped),
+                        title=t('预设', 'Presets'))
+
+        self.push_screen(
+            TextPromptModal(
+                t('导入参数预设', 'Import presets'),
+                t('JSON 文件路径', 'JSON file path'),
+                placeholder='presets.json',
+            ),
+            _imported,
+        )
+
+    def _export_presets(self) -> None:
+        def _exported(path: Optional[str]) -> None:
+            if not path:
+                return
+            try:
+                target = preset_store.export_presets(Path(path))
+            except OSError as exc:
+                self.notify(t('导出失败: {error}', 'Export failed: {error}', error=exc),
+                            severity='error', title=t('预设', 'Presets'))
+                return
+            self.notify(t('已导出到: {path}', 'Exported to: {path}', path=target),
+                        title=t('预设', 'Presets'))
+
+        self.push_screen(
+            TextPromptModal(
+                t('导出参数预设', 'Export presets'),
+                t('保存到 JSON 文件', 'Save to a JSON file'),
+                placeholder='presets.json',
+                value='presets.json',
+            ),
+            _exported,
+        )
+
+    def _apply_record(self, record: Dict) -> None:
+        """把历史 / 预设记录还原到左侧控件（不启动转换）。"""
+        media_type = str(record.get('media_type') or '')
+        if media_type not in MEDIA_TYPES:
+            fmt = str(record.get('format') or '').lower()
+            media_type = media_type_of(f'x.{fmt}') or 'video'
+        try:
+            self.query_one('#media-type', Select).value = media_type
+        except (NoMatches, ValueError):
+            pass
+        self._apply_media_type(media_type)
+
+        fmt = str(record.get('format') or '').lstrip('.').lower()
+        if fmt:
+            try:
+                self.query_one('#format', Select).value = fmt
+            except (NoMatches, ValueError):
+                pass
+
+        options = record.get('options')
+        if isinstance(options, dict):
+            self._apply_options_dict(options)
+        output_dir = str(record.get('output_dir') or '')
+        if not output_dir and isinstance(options, dict):
+            output_dir = str(options.get('output_dir') or '')
+        if not output_dir:
+            output = str(record.get('output') or '')
+            output_dir = str(Path(output).parent) if output else ''
+        if output_dir:
+            self._set_input('#output-dir', output_dir)
+        source = str(record.get('file') or '')
+        if source:
+            self._set_input('#input-file', source)
+
+    def _apply_options_dict(self, options: Dict[str, object]) -> None:
+        """把 ``ConvertOptions`` 字典映射到表单控件。"""
+        def text(key: str) -> str:
+            value = options.get(key)
+            return '' if value is None else str(value)
+
+        def set_select(selector: str, value: object) -> None:
+            text_value = '' if value is None else str(value)
+            try:
+                select = self.query_one(selector, Select)
+                select.value = text_value
+            except (NoMatches, ValueError):
+                pass
+
+        if self._media_type == 'video':
+            width = options.get('width')
+            height = options.get('height')
+            if width or height:
+                set_select('#resolution', 'custom')
+                self._set_display('#size-row', True)
+                self._set_input('#width', text('width'))
+                self._set_input('#height', text('height'))
+            else:
+                set_select('#resolution', '')
+                self._set_display('#size-row', False)
+            self._set_input('#fps', text('fps'))
+            self._set_input('#quality', text('quality'))
+            self._set_input('#bitrate', text('bitrate'))
+            set_select('#codec', options.get('codec'))
+            set_select('#preset', options.get('preset'))
+            set_select('#rate-control', options.get('rate_control'))
+            self._set_input('#lookahead', text('lookahead'))
+            self._set_switch('#use-gpu', bool(options.get('use_gpu')))
+            self._set_input('#start-time', text('start_time'))
+            self._set_input('#trim-duration', text('trim_duration'))
+            set_select('#v-audio-codec', options.get('audio_codec'))
+            set_select('#v-audio-bitrate', options.get('audio_bitrate'))
+            self._set_switch('#stream-copy', bool(options.get('stream_copy')))
+            self._set_switch('#remove-audio', bool(options.get('remove_audio')))
+            set_select('#rotate', options.get('rotate'))
+            self._set_switch('#flip-h', bool(options.get('flip_h')))
+            self._set_switch('#flip-v', bool(options.get('flip_v')))
+            for key, selector in (
+                ('crop_w', '#crop-w'), ('crop_h', '#crop-h'),
+                ('crop_x', '#crop-x'), ('crop_y', '#crop-y'),
+            ):
+                self._set_input(selector, text(key))
+        elif self._media_type == 'image':
+            self._set_input('#img-quality', text('quality'))
+            self._set_input('#img-width', text('width'))
+            self._set_input('#img-height', text('height'))
+        else:
+            set_select('#a-audio-codec', options.get('audio_codec'))
+            set_select('#a-audio-bitrate', options.get('audio_bitrate'))
 
     def action_about(self) -> None:
         """打开关于窗（F1）；已有模态窗时不叠加"""
@@ -2108,6 +1568,8 @@ class MediaConverterTUI(App):
         """批量任务全部结束"""
         self._busy = False
         self._mode = None
+        self._batch_queue = None
+        self._batch_paused = False
         self._set_running(False)
         self._set_text('#phase', phase_label('done') if success_count == total
                        else phase_label('failed'))
@@ -2168,6 +1630,7 @@ class MediaConverterTUI(App):
         select_id = event.select.id
         if select_id == 'media-type':
             self._apply_media_type(str(event.value))
+            self._refresh_presets()
         elif select_id == 'resolution':
             custom = str(event.value) == 'custom'
             self._set_display('#size-row', custom)
@@ -2192,6 +1655,14 @@ class MediaConverterTUI(App):
             'btn-batch': self.action_batch,
             'btn-preview': self.action_preview,
             'btn-crop': self.action_detect_crop,
+            'btn-pause': self.action_toggle_pause,
+            'btn-concat': self.action_concat,
+            'btn-theme': self.action_toggle_theme,
+            'btn-replay': self.action_replay_history,
+            'btn-preset-apply': self._apply_selected_preset,
+            'btn-preset-save': self._save_current_preset,
+            'btn-preset-import': self._import_presets,
+            'btn-preset-export': self._export_presets,
         }
         action = mapping.get(event.button.id or '')
         if action is not None:
@@ -2224,6 +1695,7 @@ class MediaConverterTUI(App):
             fmt_select.value = preferred
         except (ValueError, LookupError):
             fmt_select.value = formats[0]
+        self._refresh_presets()
 
     def _set_running(self, running: bool) -> None:
         """
@@ -2232,7 +1704,8 @@ class MediaConverterTUI(App):
         Args:
             running: 是否有任务在跑
         """
-        for button_id in ('#btn-convert', '#btn-batch', '#btn-crop', '#btn-preview'):
+        for button_id in ('#btn-convert', '#btn-batch', '#btn-crop',
+                          '#btn-preview', '#btn-concat'):
             try:
                 self.query_one(button_id, Button).disabled = running
             except NoMatches:
@@ -2241,6 +1714,7 @@ class MediaConverterTUI(App):
             self.query_one('#btn-cancel', Button).disabled = not running
         except NoMatches:
             pass
+        self._update_pause_button()
 
     def _ensure_idle(self) -> bool:
         """
@@ -2324,6 +1798,8 @@ class MediaConverterTUI(App):
                 'bitrate': self._text_value('#bitrate'),
                 'codec': self._select_value('#codec'),
                 'preset': self._select_value('#preset'),
+                'rate_control': self._select_value('#rate-control'),
+                'lookahead': self._text_value('#lookahead'),
                 'use_gpu': self._switch_value('#use-gpu'),
                 'start_time': self._text_value('#start-time'),
                 'trim_duration': self._text_value('#trim-duration'),
@@ -2355,7 +1831,8 @@ class MediaConverterTUI(App):
     def _load_history_rows(self) -> None:
         """把转换历史读入结果表（启动与 r 时调用）"""
         rows: List[Tuple[str, str, str, str]] = []
-        for record in history_rows(self.converter):
+        records = history_rows(self.converter)
+        for record in records:
             file_path = str(record.get('file') or '')
             output = str(record.get('output') or '')
             rows.append((
@@ -2365,6 +1842,7 @@ class MediaConverterTUI(App):
                 Path(output).name if output else '',
             ))
         self._rows = rows
+        self._row_records = list(records)
         self._render_results()
 
     def _append_result(self, *cells: str) -> None:
@@ -2373,20 +1851,24 @@ class MediaConverterTUI(App):
         if len(row) != _RESULT_COLUMNS:
             return
         self._rows.insert(0, row)  # type: ignore[arg-type]
+        self._row_records.insert(0, None)
         self._render_results()
 
     def _render_results(self) -> None:
-        """按过滤词重绘结果表"""
+        """按过滤词重绘结果表，并记录每一行对应的历史记录。"""
         try:
             table = self.query_one('#results', DataTable)
             filter_text = self.query_one('#filter', Input).value.strip().lower()
         except NoMatches:
             return
         table.clear()
-        for row in self._rows:
+        self._visible_records = []
+        for index, row in enumerate(self._rows):
             if filter_text and not any(filter_text in str(cell).lower() for cell in row):
                 continue
             table.add_row(*row)
+            record = self._row_records[index] if index < len(self._row_records) else None
+            self._visible_records.append(record)
 
     # ---------------- 小工具 ----------------
 

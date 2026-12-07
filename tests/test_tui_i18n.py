@@ -131,13 +131,10 @@ class TestSystemLanguageDetection(unittest.TestCase):
             windll.kernel32.GetUserDefaultUILanguage.side_effect = AttributeError('nope')
             self.assertIsNone(i18n._detect_windows_language())
 
-    def test_ctypes_is_not_module_level_import(self):
-        """ctypes 只在函数内 import（避免冻结打包把 windll 当成依赖）"""
-        source = (ROOT / 'tui' / 'i18n.py').read_text(encoding='utf-8')
-        module_level = source.split('def ', 1)[0]
-        self.assertNotIn('import ctypes', module_level)
-        self.assertIn('import ctypes', source)
-        self.assertIn('platform_compat', source)
+    # 说明：「ctypes 只在函数内 import」与「语言探测走 platform_compat.user_language」两条
+    # 静态契约已由 tests/test_tui_layers.py 的 test_i18n_ctypes_is_local_import /
+    # test_i18n_uses_platform_language_helper 用 AST 断言覆盖（比字符串切分更可靠），
+    # 此处不再重复实现，避免同一约束两处维护、两处漂移。
 
 
 if __name__ == '__main__':

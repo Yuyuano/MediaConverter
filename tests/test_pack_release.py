@@ -47,7 +47,7 @@ def fake_platform(windows: bool = False, macos: bool = False, linux: bool = Fals
 
 
 class TestPackReleaseNaming(unittest.TestCase):
-    """发布包命名规则（CI 与 README「下载发布包」表格必须一致）。"""
+    """发布包命名规则（CI 与 README「下载发布包」表格必须一致；README 用 ``<版本>`` 占位符）。"""
 
     def test_package_name_matrix(self):
         expected = {

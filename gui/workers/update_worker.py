@@ -91,11 +91,13 @@ class UpdateDownloadWorker(QThread):
     cancelled = pyqtSignal()
 
     def __init__(self, asset: updater.ReleaseAsset,
-                 dest_dir=None, timeout: float = 90.0, parent=None):
+                 dest_dir=None, timeout: float = 90.0, parent=None,
+                 assets=None):
         super().__init__(parent)
         self._asset = asset
         self._dest_dir = dest_dir
         self._timeout = timeout
+        self._assets = tuple(assets or ())
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -114,6 +116,7 @@ class UpdateDownloadWorker(QThread):
                 timeout=self._timeout,
                 progress=self._emit_progress,
                 cancel=self._cancel_event,
+                assets=self._assets,
             )
         except updater.UpdateCancelled:
             try:

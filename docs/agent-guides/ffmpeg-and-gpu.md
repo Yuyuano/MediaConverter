@@ -48,7 +48,10 @@ reason ∈ ok | no_hardware | encoder_missing | driver_too_old | driver_missing 
 
 - `get_gpu_encoder()` 优先返回 `gpu_status.encoder`（真实检测到的编码器），检测结论不可用时才回退厂商映射。
 - `map_gpu_preset()` 返回 `Optional[str]`：`apple` / `vaapi` 没有 x264 preset 语义 → 返回 `None`，调用方**不要**追加 `-preset`。
-- 质量：NVIDIA `-cq`、AMD/Intel 各自参数、VideoToolbox `-q:v`（1-100）、VAAPI `-qp`。
+- 质量：NVIDIA `-cq`（`rate_control=cqp` 时改用 `-qp`）、AMD `-qp_i/-qp_p`（`cq` 时用 `-qvbr_quality_level`）、Intel `-global_quality`、VideoToolbox `-q:v`（1-100）、VAAPI `-qp`（`cq/vbr/cbr` 时用 `-global_quality`）。
+- 码率控制（`ConvertOptions.rate_control`）：厂商无关值 `vbr/cbr/cq/cqp`，映射为 NVIDIA/AMD `-rc`、VAAPI `-rc_mode`；`cbr/vbr` 且设置 `bitrate` 时优先 `-b:v`，不再追加质量参数；Intel 保持 `-global_quality`（无独立 `-rc` 映射）。
+- lookahead（`ConvertOptions.lookahead`，0-250）：NVIDIA `-rc-lookahead`、Intel `-look_ahead 1 -look_ahead_depth N`、AMD `-preanalysis true -preanalysis_depth N`；VideoToolbox / VAAPI 忽略；软件 `libx264/libx265` 使用 `-rc-lookahead`。
+- 硬件家族判定：优先按编码器后缀（`_nvenc/_amf/_qsv/_videotoolbox/_vaapi`），显式选择硬件编码器时不会误当成软件 x264。
 - **VAAPI**：`build_video_opts` / `build_img_to_video_cmd` 在滤镜链末尾追加 `format=nv12,hwupload`，图片转视频时不写死 `-pix_fmt yuv420p`；`core/converter.py` 在 `-i` 之前注入 `-vaapi_device`。
 
 ## 失败回退
@@ -64,3 +67,5 @@ reason ∈ ok | no_hardware | encoder_missing | driver_too_old | driver_missing 
 ```
 
 GPU 用例断言的是 NVENC/AMF/QSV 语义，跨平台跑时用 `windows_platform()`/`posix_platform()` 夹具钉住平台；`test_ffmpeg.py` 的 `setUp` 会 `clear_gpu_cache()`（模块级缓存会跨用例泄漏）。
+
+`TestGpuRateControlAndLookahead` 覆盖 NVENC / AMF / VAAPI / 软件 x265 的码率控制与 lookahead 参数；`test_options` 覆盖取值校验与 0-250 收敛。

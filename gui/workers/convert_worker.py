@@ -42,6 +42,8 @@ class BatchWorker(MediaWorker):
         self.tasks = tasks
         self.max_workers = max_workers
         self._queue = None
+        self._paused_requested = False
+        self._cancel_requested = False
 
     def run(self):
         try:
@@ -55,6 +57,10 @@ class BatchWorker(MediaWorker):
             )
             for i, (inp, out, opts) in enumerate(self.tasks, 1):
                 self._queue.add_task(inp, out, opts)
+            if self._paused_requested:
+                self._queue.pause()
+            if self._cancel_requested:
+                self._queue.cancel()
             self._queue.process()
         except Exception as e:
             import logging
@@ -64,5 +70,18 @@ class BatchWorker(MediaWorker):
             self.converter.reset_callbacks()
 
     def cancel(self):
+        self._cancel_requested = True
         if self._queue:
             self._queue.cancel()
+
+    def pause(self):
+        """暂停队列：未开始的任务在启动前等待，正在转换的任务继续。"""
+        self._paused_requested = True
+        if self._queue:
+            self._queue.pause()
+
+    def resume(self):
+        """恢复暂停的队列。"""
+        self._paused_requested = False
+        if self._queue:
+            self._queue.resume()

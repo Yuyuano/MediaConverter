@@ -1,0 +1,13 @@
+# 开发与 CI 专用依赖（运行 GUI / TUI 不需要这些，普通用户不用装）
+#
+#   pip install -r requirements-dev.txt
+#
+# 为什么单独一个文件：此前 ruff / pyinstaller 在 CI 里是裸 `pip install`（不锁版本），
+# 导致「CI 绿 ≠ 本地绿」——同一份代码可能因为 ruff 规则集或 PyInstaller 行为变化而结果不同。
+-r requirements.txt
+
+# 打包（build.py / pack_release.py）
+pyinstaller==6.22.3
+
+# 静态检查（ruff.toml 只启用 E9/F63/F7/F82，但仍锁版本避免规则漂移）
+ruff==0.17.6

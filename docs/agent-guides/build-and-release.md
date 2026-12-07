@@ -21,7 +21,7 @@ python build.py --ui tui --variant slim --dry-run    # 只打印参数
 ## pack_release.py（发布包）
 
 ```bash
-python pack_release.py [--dist dist-release] [--version 5.6.2]
+python pack_release.py [--dist dist-release] [--version 5.6.3]
 ```
 
 - Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。
@@ -65,7 +65,7 @@ python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-ful
 | job | 平台 | 内容 |
 |---|---|---|
 | `lint` | windows + ubuntu | `ruff check .` |
-| `test` | windows + ubuntu + macos | 全量 unittest + legacy 测试 + `build.py --dry-run`；失败上传 `history/*.log` |
+| `test` | windows + ubuntu + macos | 全量 unittest + `build.py --dry-run`；失败上传 `history/*.log` |
 | `package` | windows + ubuntu + macos（仅 main push） | Windows onedir、Linux AppImage、macOS `.app` + dmg，产物存 7 天 |
 
 `.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 zip/tar.gz/AppImage/dmg 四类资产齐全 → 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
@@ -81,11 +81,15 @@ CI 环境要点：
 - 三平台统一 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` / `QT_QPA_PLATFORM=offscreen` / `MEDIACONVERTER_NO_UPDATE_CHECK=1`；
 - Ubuntu 先装无头 Qt 依赖（`libgl1 libegl1 libxkbcommon0 libxkbcommon-x11-0 libxcb-cursor0 libdbus-1-3 libfontconfig1 libglib2.0-0`，24.04 上 glib 包名是 `libglib2.0-0t64`，workflow 已双名 fallback）；
 - 测试不需要本机 FFmpeg（全 mock）；只有 Windows Full 打包用 `FFMPEG_AUTO_DOWNLOAD=true`；
-- 发版只需改 `core/constants.py` 的 `APP_VERSION` + 打 `v<版本>` 标签（tag 与版本不一致只告警）。
+- 发版只需改 `core/constants.py` 的 `APP_VERSION` + 打 `v<版本>` 标签。**tag 必须恰好等于 `v<APP_VERSION>`**：
+  `release.yml` 的 `version` job 会在任何构建开始前硬校验，不一致直接 `::error::` 失败（历史上只告警，
+  结果产出「Release 挂在 vX、资产名是 vY」，更新器按 tag 拼包名找不到资产后会退化成忽略版本号的容错匹配，可能装回旧版）。
+- 依赖安装统一走 `requirements-dev.txt`（= `requirements.txt` + 锁版本的 `ruff` / `pyinstaller`），
+  **不要在 workflow 里裸 `pip install ruff` / `pip install pyinstaller`**，否则 CI 与本地会因工具版本漂移而不一致。
 
 ## 发版流程
 
 1. 改 `core/constants.py` 的 `APP_VERSION` 与 `CHANGELOG.md`；
-2. 本地 `ruff check .` + 全量测试（+ POSIX 预演）；
+2. 本地 `ruff check .` + 全量测试（跨平台以 CI 的 ubuntu / macos job 为准）；
 3. `git tag v<版本> && git push origin v<版本>` 触发 release 流水线；
 4. 在 Actions 页面核对三平台资产（zip / tar.gz / AppImage / dmg / setup.exe）。

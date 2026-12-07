@@ -24,9 +24,9 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 from core import platform_compat as pc
 from core.constants import AUDIO_EXTS, IMAGE_EXTS, VIDEO_EXTS
-from core.options import ConvertOptions
+from core.options import ConvertOptions, MAX_LOOKAHEAD, RATE_CONTROLS
 from core.queue import ConversionQueue
-from core.validators import validate_output_dir
+from core.validators import parse_size, validate_output_dir
 
 from .i18n import get_language, t
 
@@ -42,7 +42,8 @@ FORMATS: Dict[str, Tuple[str, ...]] = {
     'audio': ('mp3', 'wav', 'aac', 'flac', 'ogg', 'wma', 'm4a'),
 }
 
-# 分辨率预设：(取值, 中文, English)
+# 分辨率预设：(取值, 中文, English)。像素尺寸统一由 core.validators.parse_size 解析，
+# 不要在这里另建映射表（历史上同一个「4K→3840×2160」在 GUI 与 TUI 各写过一份）
 RESOLUTION_CHOICES: Tuple[Tuple[str, str, str], ...] = (
     ('', '原始尺寸', 'Original size'),
     ('4K', '4K (3840×2160)', '4K (3840×2160)'),
@@ -52,13 +53,21 @@ RESOLUTION_CHOICES: Tuple[Tuple[str, str, str], ...] = (
     ('custom', '自定义', 'Custom'),
 )
 
-# 分辨率预设 -> 像素尺寸
-RESOLUTION_PIXELS: Dict[str, Tuple[int, int]] = {
-    '4K': (3840, 2160),
-    '1080p': (1920, 1080),
-    '720p': (1280, 720),
-    '480p': (854, 480),
+# 码率控制：(取值, 中文, English)。**取值与顺序来自 core.options.RATE_CONTROLS**，
+# 这里只补文案，不要在界面层再写死 {"vbr","cbr","cq","cqp"}。
+RATE_CONTROL_LABELS: Dict[str, Tuple[str, str]] = {
+    'vbr': ('VBR（可变码率）', 'VBR'),
+    'cbr': ('CBR（恒定码率）', 'CBR'),
+    'cq': ('CQ（恒定质量）', 'CQ'),
+    'cqp': ('CQP（恒定 QP）', 'CQP'),
 }
+
+RATE_CONTROL_CHOICES: Tuple[Tuple[str, str, str], ...] = (
+    ('', '自动', 'Auto'),
+) + tuple(
+    (value,) + RATE_CONTROL_LABELS.get(value, (value.upper(), value.upper()))
+    for value in RATE_CONTROLS
+)
 
 # 视频编码器：(取值, 中文, English)；空值表示交给 FFmpeg 默认
 CODEC_CHOICES: Tuple[Tuple[str, str, str], ...] = (
@@ -66,6 +75,8 @@ CODEC_CHOICES: Tuple[Tuple[str, str, str], ...] = (
     ('libx264', 'H.264 (libx264)', 'H.264 (libx264)'),
     ('libx265', 'H.265 (libx265)', 'H.265 (libx265)'),
     ('libvpx-vp9', 'VP9 (libvpx-vp9)', 'VP9 (libvpx-vp9)'),
+    ('libvpx', 'VP8 (libvpx)', 'VP8 (libvpx)'),
+    ('libxvid', 'Xvid (libxvid)', 'Xvid (libxvid)'),
     ('mpeg2video', 'MPEG-2', 'MPEG-2'),
     ('wmv2', 'WMV2', 'WMV2'),
 )
@@ -74,10 +85,13 @@ CODEC_CHOICES: Tuple[Tuple[str, str, str], ...] = (
 PRESET_CHOICES: Tuple[Tuple[str, str, str], ...] = (
     ('', '默认', 'Default'),
     ('ultrafast', 'ultrafast（最快）', 'ultrafast'),
+    ('superfast', 'superfast', 'superfast'),
     ('veryfast', 'veryfast', 'veryfast'),
+    ('faster', 'faster', 'faster'),
     ('fast', 'fast', 'fast'),
     ('medium', 'medium', 'medium'),
     ('slow', 'slow（更小体积）', 'slow'),
+    ('slower', 'slower', 'slower'),
     ('veryslow', 'veryslow（最小体积）', 'veryslow'),
 )
 
@@ -111,6 +125,7 @@ _PHASE_LABELS: Dict[str, Tuple[str, str]] = {
     'convert': ('正在转换…', 'Converting…'),
     'batch': ('批量转换中…', 'Batch converting…'),
     'crop': ('正在检测黑边…', 'Detecting crop area…'),
+    'concat': ('正在拼接视频…', 'Concatenating videos…'),
     'done': ('完成', 'Done'),
     'cancelled': ('已取消', 'Cancelled'),
     'failed': ('失败', 'Failed'),
@@ -877,10 +892,10 @@ def build_options(converter, request: ConvertRequest) -> ConvertOptions:
     支持的 options 键（全部为字符串或 bool，空串/None 表示不设置）：
 
     - 视频：``resolution`` / ``width`` / ``height`` / ``fps`` / ``quality`` /
-      ``bitrate`` / ``codec`` / ``preset`` / ``use_gpu`` / ``start_time`` /
-      ``trim_duration`` / ``audio_codec`` / ``audio_bitrate`` /
-      ``stream_copy`` / ``remove_audio`` / ``rotate`` / ``flip_h`` /
-      ``flip_v`` / ``crop_w`` / ``crop_h`` / ``crop_x`` / ``crop_y``
+      ``bitrate`` / ``codec`` / ``preset`` / ``rate_control`` / ``lookahead`` /
+      ``use_gpu`` / ``start_time`` / ``trim_duration`` / ``audio_codec`` /
+      ``audio_bitrate`` / ``stream_copy`` / ``remove_audio`` / ``rotate`` /
+      ``flip_h`` / ``flip_v`` / ``crop_w`` / ``crop_h`` / ``crop_x`` / ``crop_y``
     - 图片：``img_quality`` / ``img_width`` / ``img_height``
     - 音频：``audio_codec`` / ``audio_bitrate``
 
@@ -901,9 +916,10 @@ def build_options(converter, request: ConvertRequest) -> ConvertOptions:
 
     if media_type == 'video':
         resolution = _to_text(raw.get('resolution'))
-        box = RESOLUTION_PIXELS.get(resolution)
-        if box is not None:
-            opts.width, opts.height = box
+        # 预设名（4K / 1080p …）与 "1920x1080" 都交给 core.parse_size，避免两边各维护一张表
+        width_px, height_px = parse_size(resolution)
+        if width_px is not None and height_px is not None:
+            opts.width, opts.height = width_px, height_px
         elif resolution == 'custom':
             width = _to_int(raw.get('width'))
             height = _to_int(raw.get('height'))
@@ -933,6 +949,13 @@ def build_options(converter, request: ConvertRequest) -> ConvertOptions:
             opts.preset = preset
 
         opts.use_gpu = bool(raw.get('use_gpu'))
+
+        rate_control = _to_text(raw.get('rate_control')).lower()
+        if rate_control in RATE_CONTROLS:
+            opts.rate_control = rate_control
+        lookahead = _to_int(raw.get('lookahead'))
+        if lookahead is not None:
+            opts.lookahead = max(0, min(MAX_LOOKAHEAD, lookahead))
 
         start = _to_text(raw.get('start_time'))
         if start:
@@ -1255,6 +1278,7 @@ def run_batch(
     requests: Sequence[ConvertRequest],
     events: Optional[Events] = None,
     max_workers: int = 2,
+    on_queue: Optional[Callable[[ConversionQueue], None]] = None,
 ) -> Tuple[int, int]:
     """
     执行批量转换（阻塞，需在工作线程调用）
@@ -1264,6 +1288,7 @@ def run_batch(
         requests: 转换请求列表（输出路径由 :func:`output_path` 推导）
         events: 事件集合
         max_workers: 并发线程数
+        on_queue: 队列创建后的回调（UI 用来暂停 / 恢复队列）
 
     Returns:
         Tuple[int, int]: (成功数, 总数)
@@ -1292,6 +1317,8 @@ def run_batch(
         for request in tasks:
             queue.add_task(request.input_file, output_path(request),
                            build_options(converter, request))
+        if on_queue is not None:
+            on_queue(queue)
         converter.reset_cancellation()
         results = queue.process()
     except (OSError, ValueError, RuntimeError) as exc:
@@ -1305,6 +1332,60 @@ def run_batch(
 
     success_count = sum(1 for result in results if result)
     return (success_count, len(results))
+
+
+def concat_videos(
+    converter,
+    input_files: Sequence[str],
+    output_file: str,
+    stream_copy: bool = True,
+    events: Optional[Events] = None,
+) -> bool:
+    """拼接多个视频（阻塞，需在工作线程调用）。
+
+    Args:
+        converter: MediaConverter 实例
+        input_files: 视频路径（按拼接顺序）
+        output_file: 输出路径
+        stream_copy: True 时使用 ``-c copy``（无损，推荐）
+        events: 事件集合（进度 / 日志 / 阶段）
+
+    Returns:
+        bool: 是否拼接成功
+    """
+    inputs = [str(path) for path in input_files if str(path).strip()]
+    if len(inputs) < 2 or not str(output_file).strip():
+        return False
+    for path in inputs:
+        if not os.path.isfile(path):
+            if events is not None:
+                events.emit_log('error', t(f'文件不存在: {path}',
+                                           f'File not found: {path}'))
+            return False
+    if events is not None:
+        events.emit_phase('concat')
+    if not _ensure_ffmpeg(converter, events):
+        return False
+    try:
+        _set_callbacks(converter, events)
+        converter.reset_cancellation()
+        success = bool(converter.concat_videos(
+            inputs, str(output_file), stream_copy))
+        if events is not None:
+            events.emit_log(
+                'info' if success else 'error',
+                t('拼接完成: {out}', 'Concatenation finished: {out}', out=output_file)
+                if success else t('拼接失败', 'Concatenation failed'),
+            )
+        return success
+    except (OSError, ValueError, RuntimeError, TypeError) as exc:
+        logger.error('视频拼接异常: %s', exc, exc_info=True)
+        if events is not None:
+            events.emit_log('error', t(f'拼接异常: {exc}',
+                                       f'Concatenation failed: {exc}'))
+        return False
+    finally:
+        converter.reset_callbacks()
 
 
 def command_preview(converter, request: ConvertRequest) -> Optional[List[str]]:

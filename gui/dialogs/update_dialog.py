@@ -42,6 +42,9 @@ class UpdateDialog(QDialog):
         self._settings = settings or updater.UpdateSettings.load()
         self._auto_update_supported = updater.auto_update_supported()
         self._asset = updater.update_asset_for(result, self._build_info)
+        # 该 Release 的全部附件：下载时用它解析 SHA256SUMS 校验文件
+        latest = getattr(result, 'latest', None)
+        self._assets = tuple(getattr(latest, 'assets', ()) or ())
         self._version = result.latest_version
         self._package_path = None
         self._download_worker = None
@@ -224,7 +227,7 @@ class UpdateDialog(QDialog):
         self.status_label.setText("正在下载更新包…")
         self.progress.setRange(0, 0)      # 总大小未知时显示忙碌态
         self.progress.setVisible(True)
-        worker = UpdateDownloadWorker(self._asset)
+        worker = UpdateDownloadWorker(self._asset, assets=self._assets)
         worker.progress.connect(self._on_progress)
         worker.downloaded.connect(self._on_downloaded)
         worker.failed.connect(self._on_download_failed)
@@ -345,7 +348,12 @@ class UpdateDialog(QDialog):
         for button in (self.btn_apply, self.btn_later, self.btn_never, self.btn_page):
             button.setEnabled(False)
         self.progress.setVisible(False)
-        self.status_label.setText("正在启动更新程序，程序即将退出并完成更新…")
+        if self._build_info.installed:
+            self.status_label.setText(
+                "正在启动安装程序，请按安装向导完成更新；安装完成后程序会自动重启。")
+        else:
+            self.status_label.setText(
+                "正在启动更新器，更新窗口会显示解压与覆盖进度；完成后程序会自动重启。")
         self.apply_requested.emit(str(self._package_path))
 
     def reset_after_apply_failure(self, message: str):

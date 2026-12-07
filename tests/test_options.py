@@ -162,5 +162,18 @@ class TestConvertOptions(unittest.TestCase):
                 self.assertEqual(ConvertOptions(codec=codec).codec, codec)
 
 
+    def test_rate_control_and_lookahead(self):
+        opts = ConvertOptions(rate_control='VBR', lookahead=32)
+        self.assertEqual(opts.rate_control, 'vbr')
+        self.assertEqual(opts.lookahead, 32)
+        self.assertIsNone(ConvertOptions(rate_control='auto').rate_control)
+        self.assertIsNone(ConvertOptions(rate_control='bogus').rate_control)
+
+    def test_lookahead_clamped(self):
+        self.assertEqual(ConvertOptions(lookahead=999).lookahead, 250)
+        self.assertEqual(ConvertOptions(lookahead=-5).lookahead, 0)
+
+
 if __name__ == '__main__':
     unittest.main()
+

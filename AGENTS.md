@@ -6,7 +6,8 @@ MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与
 
 ```bash
 # 依赖（Windows 用 .venv\Scripts\...，Linux / macOS 用 .venv/bin/...）
-.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\pip install -r requirements.txt        # 运行 GUI / TUI
+.venv\Scripts\pip install -r requirements-dev.txt    # 含 ruff / pyinstaller（打包与静态检查）
 
 # 运行
 .venv\Scripts\python main.py          # GUI
@@ -14,8 +15,6 @@ MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与
 
 # 测试（改代码后必须跑；GUI 用例需要 offscreen）
 $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
-.venv\Scripts\python -m unittest backup.test_converter -v
-.venv\Scripts\python scripts\sim_posix_tests.py    # POSIX 平台预演（跨平台改动必跑）
 
 # 静态检查（与 CI 同一配置：语法错误 + 未定义名称）
 .venv\Scripts\ruff check .
@@ -26,8 +25,8 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 .venv\Scripts\python pack_release.py          # -> dist-release/*.zip（Windows）/ *.tar.gz（POSIX）
 .venv\Scripts\python build_installer.py       # 仅 Windows：Inno Setup 安装包
 
-# 发版（版本号唯一来源：core/constants.py 的 APP_VERSION）
-git tag v5.6.2 && git push origin v5.6.2
+# 发版（版本号唯一来源：core/constants.py 的 APP_VERSION；tag 必须等于 v<APP_VERSION>，否则 release.yml 在构建前直接失败）
+git tag v5.6.3 && git push origin v5.6.3
 ```
 
 POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS dmg 见打包指南。
@@ -42,7 +41,7 @@ POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS
 - 异常必须写具体类型（`OSError` / `ValueError` / `SubprocessError` …），禁止裸 `except`。
 - GUI 文案中文；TUI 可见文案必须成对 `t('中文', 'English')`，**TUI 禁止 `print`**。
 - **不硬编码颜色**：QSS `{token}` 或 `theme_manager.tokens.get(key)`；不要新增内联样式。
-- 改代码后必须：`ruff check .` + 全量 `unittest discover tests`；跨平台改动还要按测试指南跑 POSIX 预演。
+- 改代码后必须：`ruff check .` + 全量 `unittest discover tests`；跨平台改动以 CI 的 ubuntu / macos job 为准。
 - `build/`、`dist/`、`dist-release/`、`MediaConverter*/`、`ffmpeg/`、`history/`、`tmp/` 是生成物 / 运行时数据，不要手改或提交。
 - **文档规范**：根 `AGENTS.md` 只保留四段（Overview / Essential Commands / Global Guardrails / Context Routing）且 **≤200 行**；新的模块或主题知识必须写进对应 `Agent.md` 或 `docs/agent-guides/*.md`，并在 Context Routing 挂上链接（按需加载，禁止把细节堆回根文件）。`tests/test_agents_docs.py` 会校验行数、章节顺序与链接有效性。
 
@@ -56,4 +55,4 @@ POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS
 | GUI：主窗口 / 页面 / 控件 / 主题 QSS / design / 线程安全 | [`gui/Agent.md`](gui/Agent.md) |
 | TUI：分层、线程模型、i18n、日志闸门、布局回归 | [`tui/Agent.md`](tui/Agent.md) |
 | 打包（PyInstaller / AppImage / dmg）、Inno Setup 安装包、CI 与发版 | [`docs/agent-guides/build-and-release.md`](docs/agent-guides/build-and-release.md) |
-| 测试布局、平台夹具、POSIX 预演、CI 失败排查 | [`docs/agent-guides/testing.md`](docs/agent-guides/testing.md) |
+| 测试布局、平台夹具、CI 失败排查 | [`docs/agent-guides/testing.md`](docs/agent-guides/testing.md) |

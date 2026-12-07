@@ -436,7 +436,8 @@ class TestUpdateModalActions(_UpdateCase):
         package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
         package.write_bytes(b'zip')
 
-        def fake_download(asset, dest_dir=None, timeout=90.0, progress=None, cancel=None):
+        def fake_download(asset, dest_dir=None, timeout=90.0, progress=None, cancel=None,
+                          assets=None, expected_sha256=None):
             if progress is not None:
                 progress(1024, 2048)
             return package

@@ -2,6 +2,7 @@
 
 全部网络与外部进程都 mock，不产生真实请求；文件只写入测试自建临时目录。
 """
+import hashlib
 import json
 import os
 import sys
@@ -62,9 +63,14 @@ def _release_payload(version='5.7.0', assets=None):
     }
 
 
-def _asset(name, size=100):
+def _sha256(payload: bytes) -> str:
+    """测试用 SHA256（小写 hex）。"""
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _asset(name, size=100, digest=''):
     return updater.ReleaseAsset(
-        name=name, url=f'https://example.com/{name}', size=size)
+        name=name, url=f'https://example.com/{name}', size=size, digest=digest)
 
 
 def _build(ui='gui', variant='full', installed=False, program_dir=None):
@@ -381,14 +387,16 @@ class TestDownload(unittest.TestCase):
         self._tmp.cleanup()
 
     def test_download_success_with_progress(self):
+        payload = b'abcdef'
         response = _FakeResponse([b'abc', b'def', b''], {'Content-Length': '6'})
         progress = []
         with patch.object(updater, '_open_stream', return_value=response):
             target = updater.download_update(
-                _asset('update.zip', 6), dest_dir=self.dir,
+                _asset('update.zip', 6, digest=f'sha256:{_sha256(payload)}'),
+                dest_dir=self.dir,
                 progress=lambda done, total: progress.append((done, total)))
         self.assertTrue(target.is_file())
-        self.assertEqual(target.read_bytes(), b'abcdef')
+        self.assertEqual(target.read_bytes(), payload)
         self.assertFalse(target.with_name('update.zip.part').exists())
         self.assertEqual(progress[-1], (6, 6))
 
@@ -429,11 +437,127 @@ class TestDownload(unittest.TestCase):
 
     def test_download_rejects_path_traversal_name(self):
         response = _FakeResponse([b'x', b''], {'Content-Length': '1'})
-        asset = updater.ReleaseAsset(name='../evil.zip', url='https://example.com/e')
+        asset = updater.ReleaseAsset(
+            name='../evil.zip', url='https://example.com/e',
+            digest=f'sha256:{_sha256(b"x")}')
         with patch.object(updater, '_open_stream', return_value=response):
             target = updater.download_update(asset, dest_dir=self.dir)
         self.assertEqual(target.parent, self.dir)
         self.assertEqual(target.name, 'evil.zip')
+
+
+class TestDownloadIntegrity(unittest.TestCase):
+    """更新包 SHA256 校验（fail-closed）：下载期拒绝、缓存复用/安装前复核。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self._tmp.name)
+        self.payload = b'PK\x03\x04 fake zip payload'
+        self.digest = _sha256(self.payload)
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def _download(self, asset, assets=None, expected=None):
+        response = _FakeResponse(
+            [self.payload, b''], {'Content-Length': str(len(self.payload))})
+        with patch.object(updater, '_open_stream', return_value=response):
+            return updater.download_update(
+                asset, dest_dir=self.dir, assets=assets, expected_sha256=expected)
+
+    def test_normalize_sha256_forms(self):
+        self.assertEqual(updater.normalize_sha256(self.digest), self.digest)
+        self.assertEqual(
+            updater.normalize_sha256(f'SHA256:{self.digest.upper()}'), self.digest)
+        self.assertEqual(updater.normalize_sha256(''), '')
+        self.assertEqual(updater.normalize_sha256('not-a-hash'), '')
+
+    def test_parse_sums_variants(self):
+        text = (
+            f'{self.digest}  MediaConverter-v5.7.0-full.zip\n'
+            f'{self.digest} *TUI.zip\n'
+            '# 注释行\n'
+            'badline\n'
+        )
+        table = updater.parse_sums(text)
+        self.assertEqual(table['mediaconverter-v5.7.0-full.zip'], self.digest)
+        self.assertEqual(table['tui.zip'], self.digest)
+        self.assertEqual(len(table), 2)
+
+    def test_download_accepts_matching_digest(self):
+        target = self._download(_asset('a.zip', digest=f'sha256:{self.digest}'))
+        self.assertEqual(target.read_bytes(), self.payload)
+
+    def test_download_rejects_mismatched_digest(self):
+        with self.assertRaises(updater.UpdateError):
+            self._download(_asset('a.zip', digest='f' * 64))
+        self.assertFalse((self.dir / 'a.zip').exists())
+        self.assertFalse((self.dir / 'a.zip.part').exists())
+
+    def test_download_fails_closed_without_digest(self):
+        """拿不到可信校验值时不安装（而不是放行）——fail-closed。"""
+        with self.assertRaises(updater.UpdateError) as ctx:
+            self._download(_asset('a.zip'))
+        self.assertIn('校验', str(ctx.exception))
+        self.assertFalse((self.dir / 'a.zip').exists())
+
+    def test_download_uses_sha256sums_asset(self):
+        sums_asset = updater.ReleaseAsset(
+            name='SHA256SUMS.txt', url='https://example.com/sums')
+        target_asset = _asset('a.zip')
+        sums_text = f'{self.digest}  a.zip\n'.encode('utf-8')
+
+        def fake_open(url, _timeout):
+            if str(url).endswith('sums'):
+                return _FakeResponse([sums_text, b''], {})
+            return _FakeResponse(
+                [self.payload, b''], {'Content-Length': str(len(self.payload))})
+
+        with patch.object(updater, '_open_stream', side_effect=fake_open):
+            target = updater.download_update(
+                target_asset, dest_dir=self.dir,
+                assets=(sums_asset, target_asset))
+        self.assertEqual(target.read_bytes(), self.payload)
+
+    def test_download_rejects_when_sums_lacks_entry(self):
+        sums_asset = updater.ReleaseAsset(
+            name='SHA256SUMS.txt', url='https://example.com/sums')
+        with patch.object(updater, '_open_stream',
+                          return_value=_FakeResponse([b'deadbeef  other.zip\n', b''], {})):
+            with self.assertRaises(updater.UpdateError):
+                updater.download_update(
+                    _asset('a.zip'), dest_dir=self.dir, assets=(sums_asset,))
+
+    def test_resolve_prefers_api_digest(self):
+        """有 API digest 时不再下载 SHA256SUMS（少一次网络请求）。"""
+        sums_asset = updater.ReleaseAsset(
+            name='SHA256SUMS.txt', url='https://example.com/sums')
+        asset = _asset('a.zip', digest=f'sha256:{self.digest}')
+        with patch.object(updater, '_open_stream') as opener:
+            self.assertEqual(
+                updater.resolve_expected_sha256((sums_asset, asset), asset),
+                self.digest)
+        opener.assert_not_called()
+
+    def test_existing_download_rejects_tampered_cache(self):
+        package = self.dir / 'pkg.zip'
+        package.write_bytes(b'good')
+        settings = updater.UpdateSettings.load(self.dir / 'update.json')
+        settings.remember_download('5.7.0', package)
+        self.assertIsNotNone(settings.existing_download('5.7.0'))
+        package.write_bytes(b'evil')
+        self.assertIsNone(settings.existing_download('5.7.0'))
+        self.assertFalse(package.exists())
+
+    def test_existing_download_rejects_missing_hash_record(self):
+        """旧版 settings 没记录指纹 → 无法复核，宁可不复用。"""
+        package = self.dir / 'pkg.zip'
+        package.write_bytes(b'good')
+        settings = updater.UpdateSettings.load(self.dir / 'update.json')
+        settings.downloaded_version = '5.7.0'
+        settings.downloaded_path = str(package)
+        settings.downloaded_sha256 = ''
+        self.assertIsNone(settings.existing_download('5.7.0'))
 
 
 class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
@@ -452,16 +576,20 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
             script = updater.build_update_script(
                 self.package, self.build, wait_pid=1234)
-        self.assertIn('Expand-Archive', script)
-        self.assertIn('robocopy', script)
+        # 可见进度窗口：逐文件解压覆盖，而不是无窗口 Expand-Archive + robocopy
+        self.assertIn('System.Windows.Forms.ProgressBar', script)
+        self.assertIn('ZipFileExtensions]::ExtractToFile', script)
         self.assertIn('history', script)
         self.assertIn("'tmp'", script)
         self.assertIn('Start-Process', script)
         self.assertIn('$WaitPid = 1234', script)
         self.assertIn(str(self.package), script)
         self.assertIn('MediaConverter.exe', script)
-        # 日志格式串里的 {0}/{1} 是 PowerShell 占位符，不能被 f-string 吞掉
+        # 日志格式串里的 {0}/{1} 是 PowerShell 占位符，不能被模板替换吞掉
         self.assertIn("'[{0}] {1}'", script)
+        # zip-slip 防护：拒绝绝对路径 / .. 段，并确认目标仍在程序目录内
+        self.assertIn('IsPathRooted', script)
+        self.assertIn('跳过越界条目', script)
 
     def test_installer_script(self):
         build = _build(installed=True, program_dir=self.dir / 'MediaConverter')
@@ -469,10 +597,11 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         package.write_bytes(b'exe')
         with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
             script = updater.build_update_script(package, build, wait_pid=42)
-        self.assertIn('/SILENT', script)
+        # 显式安装：不带 /SILENT，安装向导由用户操作
+        self.assertNotIn('/SILENT', script)
         self.assertIn('/CLOSEAPPLICATIONS', script)
-        self.assertNotIn('Expand-Archive', script)
-        # 静默安装完成后重新启动新版本，并清理已用的安装包
+        self.assertIn('Start-Process -FilePath $Package', script)
+        self.assertNotIn('ExtractToFile', script)
         self.assertIn('MediaConverter.exe', script)
         self.assertIn("throw ('安装程序返回码 '", script)
         self.assertIn('Remove-Item -LiteralPath $Package', script)
@@ -510,7 +639,7 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         self.assertTrue(script_path.is_file())
         raw = script_path.read_bytes()
         self.assertTrue(raw.startswith(b'\xef\xbb\xbf'), '更新脚本必须是 UTF-8 BOM')
-        self.assertIn('Expand-Archive', script_path.read_text(encoding='utf-8-sig'))
+        self.assertIn('ExtractToFile', script_path.read_text(encoding='utf-8-sig'))
         popen.assert_called_once()
         args = popen.call_args.args[0]
         self.assertEqual(args[0], 'powershell.exe')
@@ -532,6 +661,37 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         package.write_bytes(b'zip')
         with self.assertRaises(updater.UpdateError):
             updater.apply_update(package, _build(variant='source'), wait_pid=1)
+
+    def test_apply_rejects_hash_mismatch_before_writing_script(self):
+        """安装前复核：哈希不符时既不写 .ps1，也不启动 PowerShell。"""
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen') as popen:
+            with self.assertRaises(updater.UpdateError):
+                updater.apply_update(package, self.build, wait_pid=1,
+                                     expected_sha256='f' * 64)
+        popen.assert_not_called()
+        self.assertFalse((self.updates / 'apply_update.ps1').exists())
+
+    def test_apply_accepts_matching_hash(self):
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen') as popen:
+            script_path = updater.apply_update(
+                package, self.build, wait_pid=1,
+                expected_sha256=f'sha256:{_sha256(b"zip")}')
+        self.assertTrue(script_path.is_file())
+        popen.assert_called_once()
+
+    def test_apply_rejects_malformed_hash(self):
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        with patch.object(updater, 'updates_dir', return_value=self.updates):
+            with self.assertRaises(updater.UpdateError):
+                updater.apply_update(package, self.build, wait_pid=1,
+                                     expected_sha256='not-a-hash')
 
 
 class TestNonWindowsDegradation(unittest.TestCase):

@@ -20,6 +20,22 @@ _LEGACY_GPU_ENCODERS = {
 # （给它们传 -preset 会被 FFmpeg 忽略或直接报“option not found”）
 _PRESETLESS_GPU_TYPES = ('apple', 'vaapi')
 
+# 厂商无关的码率控制模式 → 各硬件编码器自己的取值
+_RATE_CONTROL_MAP = {
+    'nvidia': {'vbr': 'vbr', 'cbr': 'cbr', 'cq': 'vbr', 'cqp': 'constqp'},
+    'amd': {'vbr': 'vbr_peak', 'cbr': 'cbr', 'cq': 'qvbr', 'cqp': 'cqp'},
+    'vaapi': {'vbr': 'VBR', 'cbr': 'CBR', 'cq': 'ICQ', 'cqp': 'CQP'},
+}
+
+# 编码器名后缀 → 硬件家族（用户在下拉框显式选择时也能识别）
+_GPU_CODEC_FAMILIES = (
+    ('_nvenc', 'nvidia'),
+    ('_amf', 'amd'),
+    ('_qsv', 'intel'),
+    ('_videotoolbox', 'apple'),
+    ('_vaapi', 'vaapi'),
+)
+
 
 class CommandBuilder:
     """构建 FFmpeg 命令行参数（无状态，从 FFmpegManager 读取 GPU 状态）"""
@@ -133,20 +149,97 @@ class CommandBuilder:
             encoder = _LEGACY_GPU_ENCODERS.get(self._gpu_type)
         return encoder or None
 
-    def get_gpu_quality_args(self, quality: int) -> List[str]:
-        """硬件编码器的质量参数（各厂商选项名不同）"""
-        if self._gpu_type == 'nvidia':
+    def _gpu_family(self, codec: Optional[str] = None) -> Optional[str]:
+        """返回硬件编码家族：优先按编码器名后缀判断，回退到 gpu_type。"""
+        name = (codec or '').lower()
+        for suffix, family in _GPU_CODEC_FAMILIES:
+            if name.endswith(suffix):
+                return family
+        return self._gpu_type
+
+    def get_gpu_rate_control_args(
+        self, codec: Optional[str], opts: ConvertOptions
+    ) -> List[str]:
+        """硬件编码的码率控制模式 / lookahead 参数。
+
+        Args:
+            codec: 本次实际使用的编码器（用于按后缀识别厂商）
+            opts: 转换选项（``rate_control`` / ``lookahead``）
+
+        Returns:
+            List[str]: 追加到命令行的参数；无设置或该厂商不支持时为空
+        """
+        family = self._gpu_family(codec)
+        args: List[str] = []
+        mode = (opts.rate_control or '').strip().lower()
+        if mode:
+            mapped = _RATE_CONTROL_MAP.get(family or '', {}).get(mode)
+            if mapped:
+                if family == 'vaapi':
+                    args.extend(['-rc_mode', mapped])
+                else:
+                    args.extend(['-rc', mapped])
+        if opts.lookahead is not None:
+            depth = max(0, min(250, int(opts.lookahead)))
+            if family == 'nvidia':
+                args.extend(['-rc-lookahead', str(depth)])
+            elif family == 'intel':
+                args.extend(['-look_ahead', '1', '-look_ahead_depth', str(depth)])
+            elif family == 'amd':
+                if depth > 0:
+                    args.extend(['-preanalysis', 'true',
+                                 '-preanalysis_depth', str(depth)])
+                else:
+                    args.extend(['-preanalysis', 'false'])
+            # VideoToolbox / VAAPI 没有对应选项：静默忽略，避免命令失败
+        return args
+
+    def get_software_lookahead_args(
+        self, codec: Optional[str], opts: ConvertOptions
+    ) -> List[str]:
+        """软件 x264/x265 的 lookahead（其它软件编码器不支持该选项）。"""
+        if opts.lookahead is None:
+            return []
+        if (codec or '').lower() not in ('libx264', 'libx265'):
+            return []
+        return ['-rc-lookahead', str(max(0, min(250, int(opts.lookahead))))]
+
+    @staticmethod
+    def _is_hardware_codec(codec: Optional[str]) -> bool:
+        """编码器名是否属于硬件编码家族（``*_nvenc`` / ``*_amf`` …）。"""
+        name = (codec or '').lower()
+        return any(name.endswith(suffix) for suffix, _family in _GPU_CODEC_FAMILIES)
+
+    def get_gpu_quality_args(self, quality: int,
+                             rate_control: Optional[str] = None,
+                             codec: Optional[str] = None) -> List[str]:
+        """硬件编码器的质量参数（各厂商选项名不同）
+
+        Args:
+            quality: CRF / QP 质量值
+            rate_control: 可选的码率控制模式（仅影响 nvidia CQP 的选项名）
+            codec: 可选的编码器名；用于显式选择硬件编码器时识别厂商
+        """
+        family = self._gpu_family(codec)
+        if family == 'nvidia':
+            if (rate_control or '').lower() == 'cqp':
+                return ['-qp', str(quality)]
             return ['-cq', str(quality)]
-        elif self._gpu_type == 'amd':
+        elif family == 'amd':
+            if (rate_control or '').lower() == 'cq':
+                # AMF 的 QVBR 质量刻度与 CRF 同量级（1-51）
+                return ['-qvbr_quality_level', str(quality)]
             return ['-qp_i', str(quality), '-qp_p', str(quality)]
-        elif self._gpu_type == 'intel':
+        elif family == 'intel':
             return ['-global_quality', str(quality)]
-        elif self._gpu_type == 'apple':
+        elif family == 'apple':
             # VideoToolbox 用 1-100 质量刻度（越高越好），把 CRF 0-51 反向映射
             scaled = max(1, min(100, round(100 - quality * 100 / 51)))
             return ['-q:v', str(scaled)]
-        elif self._gpu_type == 'vaapi':
-            # VAAPI 编码器接受恒定 QP（0-51，与 x264 CRF 同量级）
+        elif family == 'vaapi':
+            # VAAPI：默认 / CQP 用 -qp；ICQ / VBR 等质量模式用 -global_quality
+            if (rate_control or '').lower() in ('cq', 'vbr', 'cbr'):
+                return ['-global_quality', str(quality)]
             return ['-qp', str(quality)]
         return ['-crf', str(quality)]
 
@@ -211,19 +304,31 @@ class CommandBuilder:
             for k in list(codec_map.keys()):
                 if k not in ('.webm', '.wmv'):
                     codec_map[k] = gpu_codec
-        if opts.codec:
-            args.extend(['-c:v', opts.codec])
-        elif ext in codec_map:
-            args.extend(['-c:v', codec_map[ext]])
-        if opts.quality is not None:
-            if opts.use_gpu and self._gpu_type and self.get_gpu_encoder(ext):
-                args.extend(self.get_gpu_quality_args(opts.quality))
-            else:
-                args.extend(['-crf', str(opts.quality)])
+        selected_codec = opts.codec or codec_map.get(ext)
+        if selected_codec:
+            args.extend(['-c:v', selected_codec])
+        hardware = self._is_hardware_codec(selected_codec)
+        if hardware:
+            args.extend(self.get_gpu_rate_control_args(selected_codec, opts))
+        else:
+            args.extend(self.get_software_lookahead_args(selected_codec, opts))
+
+        cbr_like = (opts.rate_control or '').lower() in ('cbr', 'vbr')
+        if hardware:
+            if cbr_like and opts.bitrate:
+                args.extend(['-b:v', opts.bitrate])
+            elif opts.quality is not None:
+                args.extend(self.get_gpu_quality_args(
+                    opts.quality, opts.rate_control, selected_codec))
+            elif opts.bitrate:
+                args.extend(['-b:v', opts.bitrate])
+        elif opts.quality is not None:
+            args.extend(['-crf', str(opts.quality)])
         elif opts.bitrate:
             args.extend(['-b:v', opts.bitrate])
+
         if opts.preset:
-            if opts.use_gpu and self._gpu_type and self.get_gpu_encoder(ext):
+            if hardware:
                 mapped = self.map_gpu_preset(opts.preset)
                 if mapped:
                     args.extend(['-preset', mapped])
@@ -302,6 +407,7 @@ class CommandBuilder:
             codec = 'libx264'
         # VAAPI 编码器要求输入为显存帧，不能固定系统内存的 yuv420p
         vaapi = bool(codec) and codec.endswith('_vaapi')
+        hardware = self._is_hardware_codec(codec)
         cmd = list(prefix)
         cmd.extend(['-loop', '1', '-i', input_file, '-c:v', codec])
         if vaapi:
@@ -309,13 +415,22 @@ class CommandBuilder:
         else:
             cmd.extend(['-t', str(duration), '-pix_fmt', 'yuv420p'])
         cmd.extend(self._filter_args(opts, upload=vaapi))
-        if opts.quality is not None:
-            if opts.use_gpu and self._gpu_type:
-                cmd.extend(self.get_gpu_quality_args(opts.quality))
+        if hardware:
+            cmd.extend(self.get_gpu_rate_control_args(codec, opts))
+        else:
+            cmd.extend(self.get_software_lookahead_args(codec, opts))
+        if opts.quality is not None and not (
+                hardware and (opts.rate_control or '').lower() in ('cbr', 'vbr')
+                and opts.bitrate):
+            if hardware:
+                cmd.extend(self.get_gpu_quality_args(
+                    opts.quality, opts.rate_control, codec))
                 if opts.preset:
                     mapped = self.map_gpu_preset(opts.preset)
                     if mapped:
                         cmd.extend(['-preset', mapped])
             else:
                 cmd.extend(['-crf', str(opts.quality)])
+        elif hardware and opts.bitrate:
+            cmd.extend(['-b:v', opts.bitrate])
         return cmd

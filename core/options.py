@@ -1,7 +1,7 @@
 import re
 import logging
 from dataclasses import dataclass
-from typing import Optional, List
+from typing import Optional, List, Tuple
 
 logger = logging.getLogger('MediaConverter')
 
@@ -34,6 +34,18 @@ _VALID_AUDIO_CODECS = {
 _BITRATE_RE = re.compile(r'^\d+[kKmM]?$')
 _TIME_RE = re.compile(r'^(\d+:)?(\d+:)?\d+(\.\d+)?$')
 
+# 码率控制模式（厂商无关的抽象名，CommandBuilder 负责映射到各硬件编码器）
+#: 合法码率控制模式。元组顺序即 UI 下拉顺序，GUI / TUI **必须**从这里生成选项，
+#: 不要在界面层再写一份字面量（历史上该集合被复制了 4 份）。
+RATE_CONTROLS: Tuple[str, ...] = ('vbr', 'cbr', 'cq', 'cqp')
+
+#: lookahead 帧数上限（UI 的 SpinBox / 输入框校验都取这个值）
+MAX_LOOKAHEAD = 250
+
+_VALID_RATE_CONTROLS = frozenset(RATE_CONTROLS)
+
+# AV1 / H.265 的 lookahead 深度可配范围较宽，统一限制在 0-MAX_LOOKAHEAD 之间
+
 
 @dataclass
 class ConvertOptions:
@@ -62,6 +74,10 @@ class ConvertOptions:
     crop_h: Optional[int] = None
     crop_x: Optional[int] = None
     crop_y: Optional[int] = None
+    # 硬件编码高级参数：码率控制模式（vbr / cbr / cq / cqp）与 lookahead 深度。
+    # 两者都只在启用 GPU（或软件 libx264/libx265 的 lookahead）时由命令构建器追加。
+    rate_control: Optional[str] = None
+    lookahead: Optional[int] = None
 
     def __post_init__(self):
         if self.quality is not None and self.quality < 0:
@@ -103,3 +119,23 @@ class ConvertOptions:
             self.crop_x = None
         if self.crop_y is not None and self.crop_y < 0:
             self.crop_y = None
+        if self.rate_control:
+            value = str(self.rate_control).strip().lower()
+            if value in ('', 'auto'):
+                self.rate_control = None
+            elif value not in _VALID_RATE_CONTROLS:
+                logger.warning(f"未知码率控制模式 '{self.rate_control}'，已忽略")
+                self.rate_control = None
+            else:
+                self.rate_control = value
+        if self.lookahead is not None:
+            try:
+                depth = int(self.lookahead)
+            except (TypeError, ValueError):
+                logger.warning(f"无效 lookahead '{self.lookahead}'，已忽略")
+                self.lookahead = None
+            else:
+                if depth < 0:
+                    logger.warning("lookahead 不能为负数，已设为 0")
+                    depth = 0
+                self.lookahead = min(depth, MAX_LOOKAHEAD)

@@ -4,6 +4,46 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.6.3（2026-12-07）
+
+### 安全
+
+- **更新包强制 SHA256 校验（fail-closed）**：下载完成后按 SHA256 校验更新包，校验值优先取 GitHub Release 资产的 `digest` 字段，其次取随 Release 发布的 `SHA256SUMS.txt`；**校验不通过或拿不到可信校验值时拒绝安装**（不再"字节数对就放行"）。缓存复用（`UpdateSettings.existing_download`）与安装前（`apply_update`）各再复核一次，防止 `tmp/updates/` 被本地替换。
+- **便携版更新器增加 zip-slip 防护**：解压覆盖前拒绝含 `..` 段 / 绝对路径 / 盘符的条目，并对目标路径做 `GetFullPath` 前缀校验，确保不会写出程序目录。
+- **发布流水线产出 `SHA256SUMS.txt`**（计算在资产重命名之后，保证文件名与最终上传名一致）。
+
+### 新增
+
+- **更新方式改为显式安装**：安装版不再静默运行 setup.exe，而是等待主程序退出后拉起可见的 Inno Setup 安装向导，由用户完成安装；便携版拉起带 Windows Forms 进度窗口的更新器，逐文件解压覆盖并显示进度（继续排除 `history/` 与 `tmp/`）。
+- **TUI 视频拼接**：新增 `j` / 「视频拼接」入口，多行输入待拼接视频、指定输出路径与流复制开关，复用 `core.converter.concat_videos`。
+- **TUI 主题切换**：`t` / 「切换主题」在 Textual 明暗主题间切换，偏好持久化到 `history/.tui_theme_pref`。
+- **TUI 历史一键回放**：结果表选中历史记录后按 `Ctrl+R` / 「回放选中」，还原输入文件、媒体类型、输出格式、输出目录与全部转换参数。
+- **参数预设方案**：GUI 与 TUI 均可保存 / 应用 / 导入 / 导出预设（`history/presets.json`），同名同媒体类型覆盖；预设可携带输出格式。
+- **队列暂停 / 恢复与任务重排**：`ConversionQueue` 新增 `pause/resume/move_task/set_order`；GUI 批量对话框支持开始前上移 / 下移、运行中暂停 / 恢复，TUI 批量对话框支持「上移行 / 下移行」与 `z` 暂停 / 恢复。
+- **更多 GPU 编码参数**：`ConvertOptions` 新增 `rate_control`（vbr / cbr / cq / cqp）与 `lookahead`（0-250），GUI / TUI 均可设置；按 NVENC / AMF / QSV / VAAPI / 软件 x264/x265 映射为对应 FFmpeg 参数。
+
+### 修复
+
+- **GUI 单文件页补齐格式默认参数基线**：新增 `core/options_builder.merge_options()`，单文件转换/预览现在会先取 `converter.get_default_opts(fmt, media_type)` 作为基线再合并界面值，与批量对话框、TUI 的行为对齐。修复了「同一个文件在单文件页转」与「批量对话框转」结果不一致的问题。用户可感知的变化：**GIF** 变为 480 宽 / 15fps / CRF 10（体积大幅下降）、**AVI** 使用 Xvid、**WebM** CRF 28（画质提升）、**音频**默认 192k；mp4 / mov / mkv / wmv 与图片基本无感（x264 默认本就是 CRF 23 + medium、图片滑块默认 85）。**智能压缩路径不注入基线**（它按目标大小自行反推码率）。
+
+### 重构
+
+- **智能压缩算法下沉 core**：新增 `core/target_size.py`（`target_size_to_bitrate`），GUI 只负责取值与提示，业务算法不再写死在界面层。
+- **更新器脚本外移**：PowerShell 模板与脚本生成/执行移到 `core/updater_script.py`（`core/updater.py` 从 1024 行降到约 750 行，re-export 保持既有引用与测试 patch 点不变）。
+- **GUI 通用表单件外移**：`CollapsibleSection` 与 6 个表单辅助函数移到 `gui/widgets/form_helpers.py`（`param_panel.py` 减少约 170 行，控件属性名契约不变）。
+- **TUI 主程序拆分**：弹窗与模块级辅助函数拆到独立模块，`tui/app.py` 体积大幅下降（re-export 保持既有引用）。
+
+### 变更
+
+- **README 收敛**（516 → 约 270 行）：项目结构、测试、打包、安装包、CI 等开发者内容移出到 `docs/CONTRIBUTING.md` 与 `docs/agent-guides/*`，README 只保留用户向内容；「后续计划」改为「已知限制」（原计划中 5 项已实现）。
+- **依赖锁版本**：新增 `requirements-dev.txt`（`-r requirements.txt` + 锁版本的 `ruff` / `pyinstaller`），CI 全部改读该文件，避免工具版本漂移导致「CI 绿 ≠ 本地绿」；`requirements.txt` 精确锁定的版本保持与 CI 一致。
+- **发版标签硬校验**：`release.yml` 的 `version` job 在任何构建开始前校验 `tag == v<APP_VERSION>`，不一致直接失败（原为仅告警，会产出「Release 挂 vX、资产名 vY」，导致更新器退化成忽略版本号的容错匹配）。
+
+### 移除
+
+- **删除 `backup/` legacy CLI**（`backup/converter.py` + 19 个测试）：生产代码零引用、不参与打包，逻辑已被 `core/` 完整取代；同步移除 `colorama` 依赖与 CI 中的 legacy 测试步骤。
+- **删除 POSIX 模拟层**（`scripts/sim_posix_tests.py` 与 2 个文档契约测试）：近似预演会给出虚假安全感（`Path` 仍是 Windows 语义、`os.pathsep`/`os.name` 不变），跨平台正确性改以 CI 的 ubuntu / macos job 为唯一权威；平台分支单元测试仍用 `tests/platform_fixtures.py`。
+
 ## v5.6.2（2026-12-07）
 
 > 本次版本的主线是**跨平台支持**：GUI 与 TUI 在 Windows / Linux / macOS 上共用同一套 `core/`，打包与 CI 同步矩阵化。Windows 行为与既有测试保持零回归。

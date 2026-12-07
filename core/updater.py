@@ -10,9 +10,10 @@
   不写系统 ``%TEMP%``（项目硬约束）。
 * 更新形态按「构建类型」区分：
   - **安装版**（Inno Setup 安装，程序目录内有 ``unins*.exe``）：下载同名
-    ``*-setup.exe``，退出后由更新脚本静默运行安装程序；
+    ``*-setup.exe``，退出后由更新脚本**拉起可见的安装向导**，由用户完成安装；
   - **便携版**（解压 zip 运行）：下载 ``*.zip``，由生成的 PowerShell 更新器
-    等待主进程退出后解压覆盖（保留 ``history/`` 与 ``tmp/``），再重启程序；
+    在**可见进度窗口**中等待主进程退出后逐文件解压覆盖（保留 ``history/``
+    与 ``tmp/``），再重启程序；
   - **源码运行**（未冻结）：不替换文件，只提供 Release 页面。
 * 自动检查默认开启、24 小时节流；用户偏好持久化在 ``history/update.json``，
   GUI 与 TUI 共用同一份设置。
@@ -23,11 +24,12 @@
   UI 只提示用户手动下载 Release 包。手动「检查更新」在所有平台仍然可用。
 """
 
+import hashlib
 import json
 import logging
 import os
 import re
-import subprocess
+import subprocess  # noqa: F401  测试以 patch.object(updater.subprocess, 'Popen') 为 patch 点
 import sys
 import tempfile
 import threading
@@ -43,6 +45,19 @@ from core import paths, platform_compat as pc
 from core.constants import (
     APP_RELEASES_URL, APP_REPO_NAME, APP_REPO_OWNER, APP_VERSION,
 )
+
+# 更新器脚本（PowerShell 模板 / 渲染 / 生成 / 执行）已拆到 core.updater_script；
+# 这里 re-export，保持既有引用与测试 patch 点不变。
+from .updater_script import (  # noqa: F401  (re-export，保持既有引用与测试 patch 点不变)
+    build_update_script,
+    apply_update,
+    _render_script,
+    _ps_quote,
+    _UPDATE_SCRIPT_TEMPLATE,
+    _INSTALLER_BODY,
+    _PORTABLE_BODY,
+)
+
 
 logger = logging.getLogger('MediaConverter')
 
@@ -82,7 +97,7 @@ _PLATFORM_DISPLAY_NAMES = {
 
 
 def auto_update_supported() -> bool:
-    """当前平台是否支持应用内自动更新（下载 + 静默安装 + 重启）。
+    """当前平台是否支持应用内自动更新（下载 + 安装 / 覆盖 + 重启）。
 
     更新器是 PowerShell 脚本，目前仅 Windows 实现；Linux / macOS 只提示
     用户手动从 Release 页面下载。GUI、TUI 与测试统一调用本函数（而不是
@@ -148,11 +163,17 @@ def is_newer(candidate: object, current: object) -> bool:
 # ══════════════════════════════════════════════════════════
 @dataclass(frozen=True)
 class ReleaseAsset:
-    """GitHub Release 中的一个附件。"""
+    """GitHub Release 中的一个附件。
+
+    ``digest`` 是 GitHub Release API 从 2025 年起返回的资产摘要，
+    形如 ``sha256:<64 位 hex>``；老 Release 可能为空，此时改用同 Release 的
+    ``SHA256SUMS*`` 附件取校验值（见 :func:`resolve_expected_sha256`）。
+    """
     name: str
     url: str
     size: int = 0
     content_type: str = ''
+    digest: str = ''
 
 
 @dataclass(frozen=True)
@@ -337,7 +358,8 @@ class UpdateSettings:
 
     ``auto_check`` 默认开启；``auto_download`` 默认开启（发现新版本即后台下载）；
     ``browser_on_update`` 开启时「立即更新」改为用浏览器打开下载页；
-    ``ignored_version`` 记录「不再提醒」选择的版本号。
+    ``ignored_version`` 记录「不再提醒」选择的版本号；
+    ``downloaded_sha256`` 记录已下载更新包的 SHA256，复用缓存前必须复核。
     """
     auto_check: bool = True
     auto_download: bool = True
@@ -346,6 +368,7 @@ class UpdateSettings:
     last_check: float = 0.0
     downloaded_version: str = ''
     downloaded_path: str = ''
+    downloaded_sha256: str = ''
     _path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     # ── 序列化 ──
@@ -369,6 +392,7 @@ class UpdateSettings:
             last_check=_as_float(data.get('last_check')),
             downloaded_version=_as_str(data.get('downloaded_version')),
             downloaded_path=_as_str(data.get('downloaded_path')),
+            downloaded_sha256=_as_str(data.get('downloaded_sha256')),
             _path=target,
         )
 
@@ -381,6 +405,7 @@ class UpdateSettings:
             'last_check': self.last_check,
             'downloaded_version': self.downloaded_version,
             'downloaded_path': self.downloaded_path,
+            'downloaded_sha256': self.downloaded_sha256,
         }
 
     def save(self) -> None:
@@ -435,14 +460,30 @@ class UpdateSettings:
         ignored = normalize_version(self.ignored_version)
         return bool(ignored) and ignored == normalize_version(version)
 
-    def remember_download(self, version: object, path: object) -> None:
-        """记录已下载的更新包，避免重复下载。"""
+    def remember_download(self, version: object, path: object, sha256: str = '') -> None:
+        """记录已下载的更新包及其 SHA256，避免重复下载并保证复用前可复核。
+
+        ``sha256`` 为空时自动按文件内容计算；计算失败则记空串，
+        该缓存条目在 :meth:`existing_download` 里会被拒绝并触发重新下载。
+        """
         self.downloaded_version = normalize_version(version) or _as_str(version)
         self.downloaded_path = str(path)
+        digest = normalize_sha256(sha256)
+        if not digest:
+            try:
+                digest = file_sha256(Path(str(path)))
+            except OSError:
+                digest = ''
+        self.downloaded_sha256 = digest
         self.save()
 
     def existing_download(self, version: object) -> Optional[Path]:
-        """返回该版本已下载且仍存在的更新包路径。"""
+        """返回该版本已下载、仍存在**且哈希仍匹配**的更新包路径。
+
+        命中缓存后会重新计算文件 SHA256 与下载时记录的指纹比对：
+        不一致（例如 ``tmp/updates`` 被本地替换）或没有记录指纹（旧版设置文件）
+        时清空该条目并返回 None，让调用方重新下载——绝不把未复核的文件交给安装器。
+        """
         if not self.downloaded_version:
             return None
         if normalize_version(self.downloaded_version) != normalize_version(version):
@@ -451,9 +492,29 @@ class UpdateSettings:
             return None
         candidate = Path(self.downloaded_path)
         try:
-            return candidate if candidate.is_file() else None
+            if not candidate.is_file():
+                return None
+            expected = normalize_sha256(self.downloaded_sha256)
+            if not expected:
+                logger.warning("更新包缓存缺少 SHA256 记录，放弃复用并重新下载")
+                self.forget_download()
+                return None
+            actual = file_sha256(candidate)
         except OSError:
             return None
+        if actual != expected:
+            logger.warning("更新包缓存校验失败（文件已被改动），已删除并要求重新下载")
+            _safe_unlink(candidate)
+            self.forget_download()
+            return None
+        return candidate
+
+    def forget_download(self) -> None:
+        """清空已下载记录（版本 / 路径 / 指纹）。"""
+        self.downloaded_version = ''
+        self.downloaded_path = ''
+        self.downloaded_sha256 = ''
+        self.save()
 
 
 # ══════════════════════════════════════════════════════════
@@ -478,6 +539,102 @@ def _open_stream(url: str, timeout: float):
         'Accept': 'application/octet-stream',
     })
     return urllib.request.urlopen(request, timeout=timeout)
+
+
+# ══════════════════════════════════════════════════════════
+#  更新包完整性校验（SHA256）
+# ══════════════════════════════════════════════════════════
+#: ``SHA256SUMS`` 类附件的文件名前缀（由 ``release.yml`` 生成并随 Release 上传）
+SUMS_ASSET_PREFIX = 'sha256sums'
+
+_SHA256_RE = re.compile(r'^(?:sha256:)?([0-9a-f]{64})$')
+
+
+def normalize_sha256(value: object) -> str:
+    """把 ``sha256:<hex>`` / ``<HEX>`` 规范化为 64 位小写 hex；非法值返回空串。"""
+    match = _SHA256_RE.match(str(value or '').strip().lower())
+    return match.group(1) if match else ''
+
+
+def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
+    """计算文件的 SHA256（小写 hex）。
+
+    Raises:
+        OSError: 文件不存在 / 读取失败。
+    """
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        while True:
+            chunk = handle.read(chunk_size)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _fetch_text(url: str, timeout: float) -> str:
+    """下载一个小的文本附件（``SHA256SUMS``）；测试可通过 mock ``_open_stream`` 覆盖。"""
+    with _open_stream(url, timeout) as response:
+        raw = response.read()
+    return raw.decode('utf-8', errors='replace')
+
+
+def find_sums_asset(assets: Tuple[ReleaseAsset, ...]) -> Optional[ReleaseAsset]:
+    """在 Release 附件里找 ``SHA256SUMS*`` 校验文件。"""
+    for asset in assets:
+        if asset.name.lower().startswith(SUMS_ASSET_PREFIX):
+            return asset
+    return None
+
+
+def parse_sums(text: str) -> Dict[str, str]:
+    """解析 ``<sha256>  <文件名>`` 文本，返回 ``{小写文件名: 小写 hex}``。
+
+    兼容 ``sha256sum`` 的二进制标记（``*文件名``）与注释行；无法解析的行跳过。
+    """
+    table: Dict[str, str] = {}
+    for line in str(text or '').splitlines():
+        line = line.strip()
+        if not line or line.startswith('#'):
+            continue
+        parts = line.split(None, 1)
+        if len(parts) != 2:
+            continue
+        digest = normalize_sha256(parts[0])
+        name = parts[1].strip().lstrip('*').strip()
+        if not digest or not name:
+            continue
+        table[Path(name).name.lower()] = digest
+    return table
+
+
+def resolve_expected_sha256(
+    assets: Tuple[ReleaseAsset, ...],
+    asset: ReleaseAsset,
+    timeout: float = 15.0,
+) -> str:
+    """解析某个更新包应有的 SHA256。
+
+    取值优先级：
+
+    1. Release API 里该资产的 ``digest`` 字段（``sha256:<hex>``）；
+    2. 同一 Release 的 ``SHA256SUMS*`` 附件里对应文件名的条目。
+
+    Raises:
+        UpdateError: 两者都拿不到，或校验文件里没有这个文件名。
+            **这是 fail-closed 设计**：没有可信校验值时不安装，而不是放行。
+    """
+    digest = normalize_sha256(getattr(asset, 'digest', ''))
+    if digest:
+        return digest
+    sums_asset = find_sums_asset(tuple(assets or ()))
+    if sums_asset is None:
+        raise UpdateError('该版本未提供更新包校验值（SHA256），已拒绝安装')
+    table = parse_sums(_fetch_text(sums_asset.url, timeout))
+    digest = table.get(Path(asset.name).name.lower(), '')
+    if not digest:
+        raise UpdateError(f'校验文件里没有 {asset.name} 的 SHA256，已拒绝安装')
+    return digest
 
 
 def parse_release(payload: object) -> ReleaseInfo:
@@ -507,6 +664,7 @@ def parse_release(payload: object) -> ReleaseInfo:
                 url=url,
                 size=int(_as_float(item.get('size'))),
                 content_type=str(item.get('content_type') or ''),
+                digest=str(item.get('digest') or ''),
             ))
     return ReleaseInfo(
         version=version,
@@ -634,8 +792,10 @@ def download_update(
     timeout: float = 90.0,
     progress: Optional[Callable[[int, int], None]] = None,
     cancel: Optional[threading.Event] = None,
+    expected_sha256: Optional[str] = None,
+    assets: Optional[Tuple[ReleaseAsset, ...]] = None,
 ) -> Path:
-    """下载更新包到 ``tmp/updates``，返回本地路径。
+    """下载更新包到 ``tmp/updates``，**校验 SHA256 通过后**才落盘，返回本地路径。
 
     Args:
         asset: Release 附件
@@ -643,10 +803,17 @@ def download_update(
         timeout: 单次连接 / 读取超时（秒）
         progress: 进度回调 ``(已下载字节, 总字节)``；总字节未知时为 0
         cancel: 取消事件；置位后抛 :class:`UpdateCancelled`
+        expected_sha256: 期望的 SHA256；为空时按
+            :func:`resolve_expected_sha256` 从 ``asset.digest`` / ``SHA256SUMS`` 附件解析
+        assets: 该 Release 的全部附件（解析 ``SHA256SUMS`` 用）；为空时只用 ``asset`` 自身
 
     Raises:
         UpdateCancelled: 用户取消
-        UpdateError: 网络 / 磁盘 / 下载不完整
+        UpdateError: 网络 / 磁盘 / 下载不完整 / **校验值缺失或 SHA256 不匹配**
+
+    安全约定（fail-closed）：下载内容先写 ``.part``，比对 SHA256 成功后才
+    ``os.replace`` 成正式文件；任何校验失败都会删除临时文件并抛错，绝不把未校验的
+    字节留在缓存目录里。
     """
     target_dir = Path(dest_dir) if dest_dir is not None else updates_dir()
     try:
@@ -684,6 +851,15 @@ def download_update(
             raise UpdateError('下载到的更新包为空')
         if total > 0 and downloaded != total:
             raise UpdateError(f'下载不完整（{downloaded}/{total} 字节）')
+        expected = normalize_sha256(expected_sha256)
+        if not expected:
+            expected = resolve_expected_sha256(
+                tuple(assets) if assets else (asset,), asset,
+                timeout=min(float(timeout or 15.0), 15.0))
+        actual = file_sha256(part)
+        if actual != expected:
+            logger.warning(f"更新包 SHA256 不匹配: 期望 {expected}，实际 {actual}")
+            raise UpdateError('更新包校验失败（SHA256 不匹配），已拒绝安装')
         os.replace(part, target)
         return target
     except UpdateCancelled:
@@ -695,167 +871,6 @@ def download_update(
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
         _safe_unlink(part)
         raise UpdateError(f'下载失败：{exc}') from exc
-
-
-# ══════════════════════════════════════════════════════════
-#  更新器（等待退出 → 安装 / 解压覆盖 → 重启）
-# ══════════════════════════════════════════════════════════
-def _ps_quote(value: object) -> str:
-    """PowerShell 单引号字符串（内部单引号双写转义）。"""
-    return "'" + str(value).replace("'", "''") + "'"
-
-
-def build_update_script(
-    package_path: Path,
-    build_info: BuildInfo,
-    wait_pid: int,
-    stage_dir: Optional[Path] = None,
-) -> str:
-    """生成 PowerShell 更新脚本（纯字符串，便于单测）。
-
-    * 安装版：等待主进程退出后静默运行 setup.exe；
-    * 便携版：等待主进程退出 → 解压 zip 到程序内暂存目录 → robocopy 覆盖
-      （排除 history / tmp）→ 启动新程序 → 清理。
-
-    Raises:
-        UpdateError: 当前平台不支持应用内自动更新（非 Windows）
-        ValueError: 源码运行（未冻结）没有可替换的程序目录
-    """
-    if not auto_update_supported():
-        raise UpdateError(AUTO_UPDATE_UNSUPPORTED_MESSAGE)
-    if build_info.is_source:
-        raise ValueError('源码运行不支持自动更新')
-    package = Path(package_path)
-    app_dir = Path(build_info.program_dir)
-    executable = Path(build_info.exe_path) if build_info.exe_path else (
-        app_dir / ('MediaConverterTUI.exe' if build_info.ui == 'tui' else 'MediaConverter.exe')
-    )
-    log_path = updates_dir() / 'apply_update.log'
-    stage = Path(stage_dir) if stage_dir is not None else updates_dir() / 'stage'
-    header = f"""# MediaConverter v{APP_VERSION} 自动更新脚本（由程序生成，请勿手动修改）
-$ErrorActionPreference = 'Stop'
-$AppDir = {_ps_quote(app_dir)}
-$Package = {_ps_quote(package)}
-$WaitPid = {int(wait_pid)}
-$LogPath = {_ps_quote(log_path)}
-
-function Write-UpdateLog([string]$Message) {{
-    try {{
-        Add-Content -LiteralPath $LogPath -Encoding UTF8 `
-            -Value ('[{{0}}] {{1}}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
-    }} catch {{ }}
-}}
-
-Write-UpdateLog '更新器已启动，等待主程序退出'
-try {{
-    while (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue) {{
-        Start-Sleep -Milliseconds 400
-    }}
-    Write-UpdateLog '主程序已退出'
-"""
-    if build_info.installed:
-        body = f"""    $proc = Start-Process -FilePath $Package `
-        -ArgumentList '/SILENT', '/CLOSEAPPLICATIONS', '/NORESTART' -PassThru -Wait
-    Write-UpdateLog ('安装程序退出码: ' + $proc.ExitCode)
-    if ($proc.ExitCode -ne 0) {{
-        throw ('安装程序返回码 ' + $proc.ExitCode)
-    }}
-    Remove-Item -LiteralPath $Package -Force -ErrorAction SilentlyContinue
-    if (Test-Path -LiteralPath {_ps_quote(executable)}) {{
-        Start-Process -FilePath {_ps_quote(executable)} -WorkingDirectory $AppDir
-    }}
-"""
-    else:
-        body = f"""    $Stage = {_ps_quote(stage)}
-    if (Test-Path -LiteralPath $Stage) {{
-        Remove-Item -LiteralPath $Stage -Recurse -Force
-    }}
-    New-Item -ItemType Directory -Path $Stage -Force | Out-Null
-    Expand-Archive -LiteralPath $Package -DestinationPath $Stage -Force
-    $Src = Get-ChildItem -LiteralPath $Stage -Directory | Select-Object -First 1
-    if ($null -eq $Src) {{
-        throw '更新包内缺少程序目录'
-    }}
-    & robocopy $Src.FullName $AppDir /E `
-        /XD (Join-Path $AppDir 'history') (Join-Path $AppDir 'tmp') `
-        /NFL /NDL /NJH /NJS /NP | Out-Null
-    if ($LASTEXITCODE -ge 8) {{
-        throw ('解压覆盖失败，robocopy 退出码 ' + $LASTEXITCODE)
-    }}
-    Write-UpdateLog '文件已覆盖'
-    Start-Process -FilePath {_ps_quote(executable)} -WorkingDirectory $AppDir
-    Remove-Item -LiteralPath $Stage -Recurse -Force -ErrorAction SilentlyContinue
-    Remove-Item -LiteralPath $Package -Force -ErrorAction SilentlyContinue
-"""
-    footer = """    Write-UpdateLog '更新完成'
-} catch {
-    Write-UpdateLog ('更新失败: ' + $_.Exception.Message)
-}
-"""
-    return header + body + footer
-
-
-def apply_update(
-    package_path: Path,
-    build_info: BuildInfo,
-    wait_pid: int,
-    stage_dir: Optional[Path] = None,
-) -> Path:
-    """写出更新脚本并启动独立更新进程，返回脚本路径。
-
-    调用方（GUI / TUI）应在调用后立即退出程序：脚本会等待 ``wait_pid``
-    对应的进程结束，再安装 / 解压覆盖并重启新版本。
-
-    Note:
-        仅 Windows 可用。非 Windows 平台在写任何文件之前就抛
-        :class:`UpdateError`，不会生成 ``.ps1``，也不会启动
-        ``powershell.exe``。
-
-    Raises:
-        UpdateError: 平台不支持、更新包缺失 / 不匹配或无法启动更新进程
-    """
-    if not auto_update_supported():
-        raise UpdateError(AUTO_UPDATE_UNSUPPORTED_MESSAGE)
-    if build_info.is_source:
-        raise UpdateError('源码运行不支持自动更新，请使用 Git 拉取更新')
-    package = Path(package_path)
-    try:
-        exists = package.is_file()
-    except OSError:
-        exists = False
-    if not exists:
-        raise UpdateError('更新包不存在，请重新下载')
-    extension = package.suffix.lower()
-    if build_info.installed and extension != '.exe':
-        raise UpdateError('安装版需要使用 setup.exe 更新包')
-    if not build_info.installed and extension != '.zip':
-        raise UpdateError('便携版需要使用 zip 更新包')
-
-    script_text = build_update_script(package, build_info, wait_pid, stage_dir)
-    script_path = updates_dir() / 'apply_update.ps1'
-    try:
-        script_path.parent.mkdir(parents=True, exist_ok=True)
-        script_path.write_text(script_text, encoding='utf-8-sig')
-    except OSError as exc:
-        raise UpdateError(f'无法写入更新脚本：{exc}') from exc
-
-    flags = 0
-    for name in ('CREATE_NO_WINDOW', 'DETACHED_PROCESS', 'CREATE_NEW_PROCESS_GROUP'):
-        flags |= getattr(subprocess, name, 0)
-    try:
-        subprocess.Popen(
-            ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
-             '-File', str(script_path)],
-            cwd=str(updates_dir()),
-            creationflags=flags,
-            close_fds=True,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    except OSError as exc:
-        raise UpdateError(f'无法启动更新程序：{exc}') from exc
-    return script_path
 
 
 # ══════════════════════════════════════════════════════════

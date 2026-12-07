@@ -88,6 +88,7 @@ class BatchDialog(QDialog):
         self._worker = None
         self._pending_worker = None
         self._is_running = False
+        self._paused = False
         self._format_combos = []
         self.setWindowTitle("批量转换")
         self.setMinimumSize(780, 600)
@@ -142,6 +143,15 @@ class BatchDialog(QDialog):
         D.apply_control_height(self.btn_remove, D.H_BUTTON)
         self.btn_remove.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_remove.clicked.connect(self._remove_selected)
+        self.btn_up = QPushButton("上移")
+        D.apply_control_height(self.btn_up, D.H_BUTTON)
+        self.btn_up.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_up.setToolTip("调整任务顺序（开始前生效）")
+        self.btn_up.clicked.connect(lambda: self._move_selected(-1))
+        self.btn_down = QPushButton("下移")
+        D.apply_control_height(self.btn_down, D.H_BUTTON)
+        self.btn_down.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_down.clicked.connect(lambda: self._move_selected(1))
         self.btn_clear = QPushButton("清空")
         self.btn_clear.setObjectName("dangerBtn")
         D.apply_control_height(self.btn_clear, D.H_BUTTON)
@@ -150,6 +160,8 @@ class BatchDialog(QDialog):
         btn_row.addWidget(self.btn_add)
         btn_row.addWidget(self.btn_add_folder)
         btn_row.addWidget(self.btn_remove)
+        btn_row.addWidget(self.btn_up)
+        btn_row.addWidget(self.btn_down)
         btn_row.addWidget(self.btn_clear)
         btn_row.addStretch()
         self.label_count = QLabel("0 个文件")
@@ -244,6 +256,12 @@ class BatchDialog(QDialog):
         D.apply_control_height(self.btn_start, D.H_BUTTON_PRIMARY)
         self.btn_start.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_start.clicked.connect(self._start_batch)
+        self.btn_pause = QPushButton("暂停")
+        D.apply_control_height(self.btn_pause, D.H_BUTTON)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_pause.setToolTip("暂停后不再启动新任务；正在转换的任务会继续完成")
+        self.btn_pause.clicked.connect(self._toggle_pause)
         self.btn_cancel = QPushButton("取消")
         D.apply_control_height(self.btn_cancel, D.H_BUTTON)
         self.btn_cancel.setEnabled(False)
@@ -256,6 +274,7 @@ class BatchDialog(QDialog):
         self.btn_close.clicked.connect(self.close)
         action_row.addStretch()
         action_row.addWidget(self.btn_start)
+        action_row.addWidget(self.btn_pause)
         action_row.addWidget(self.btn_cancel)
         action_row.addWidget(self.btn_close)
         layout.addLayout(action_row)
@@ -333,6 +352,46 @@ class BatchDialog(QDialog):
                 self._format_combos.pop(row)
         self.label_count.setText(f"{len(self._files)} 个文件")
 
+    def _move_selected(self, delta: int):
+        """上移 / 下移选中任务（仅在开始前生效，顺序即提交顺序）。"""
+        if self._is_running:
+            return
+        rows = sorted(set(idx.row() for idx in self.table.selectedIndexes()))
+        if len(rows) != 1:
+            return
+        row = rows[0]
+        target = row + int(delta)
+        if target < 0 or target >= len(self._files):
+            return
+        self._files[row], self._files[target] = self._files[target], self._files[row]
+        self._format_combos[row], self._format_combos[target] = (
+            self._format_combos[target], self._format_combos[row])
+        self._rebuild_table(select_row=target)
+
+    def _rebuild_table(self, select_row: int = -1):
+        """按当前 ``_files`` / ``_format_combos`` 顺序重建文件表。"""
+        formats = [combo.currentText() for combo in self._format_combos]
+        self.table.setRowCount(0)
+        self._format_combos = []
+        for index, path in enumerate(self._files):
+            ext = Path(path).suffix.lower()
+            self.table.insertRow(index)
+            fmt_combo = QComboBox()
+            fmt_combo.addItems(_FORMATS_BY_TYPE[_input_media_type(ext)])
+            if index < len(formats):
+                fmt_combo.setCurrentText(formats[index])
+            else:
+                fmt_combo.setCurrentText(self._guess_default_format(ext))
+            fmt_combo.setFixedHeight(28)
+            self.table.setCellWidget(index, 0, fmt_combo)
+            self._format_combos.append(fmt_combo)
+            self.table.setItem(index, 1, QTableWidgetItem(Path(path).name))
+            self.table.setItem(index, 2, QTableWidgetItem(path))
+            self.table.setItem(index, 3, QTableWidgetItem("等待中"))
+        if 0 <= select_row < self.table.rowCount():
+            self.table.selectRow(select_row)
+        self.label_count.setText(f"{len(self._files)} 个文件")
+
     def _clear_all(self):
         if self._is_running:
             return
@@ -393,9 +452,14 @@ class BatchDialog(QDialog):
 
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
+        self.btn_pause.setEnabled(True)
+        self.btn_pause.setText("暂停")
+        self._paused = False
         self.btn_add.setEnabled(False)
         self.btn_add_folder.setEnabled(False)
         self.btn_remove.setEnabled(False)
+        self.btn_up.setEnabled(False)
+        self.btn_down.setEnabled(False)
         self.btn_clear.setEnabled(False)
         self.label_status.setText("转换中...")
         self.progress_bar.setRange(0, len(tasks))
@@ -469,13 +533,33 @@ class BatchDialog(QDialog):
 
     def _set_idle(self):
         self._is_running = False
+        self._paused = False
         self._worker = None
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.setText("暂停")
         self.btn_add.setEnabled(True)
         self.btn_add_folder.setEnabled(True)
         self.btn_remove.setEnabled(True)
+        self.btn_up.setEnabled(True)
+        self.btn_down.setEnabled(True)
         self.btn_clear.setEnabled(True)
+
+    def _toggle_pause(self):
+        """暂停 / 恢复批量队列（正在转换的任务不会中断）。"""
+        if not (self._worker and self._worker.isRunning()):
+            return
+        if self._paused:
+            self._worker.resume()
+            self._paused = False
+            self.btn_pause.setText("暂停")
+            self.label_status.setText("转换中...")
+        else:
+            self._worker.pause()
+            self._paused = True
+            self.btn_pause.setText("恢复")
+            self.label_status.setText("已暂停（当前任务完成后不再启动新任务）")
 
     def _cancel_batch(self):
         if self._worker and self._worker.isRunning():

@@ -33,7 +33,7 @@
 | 能力 | Windows | Linux / macOS |
 |---|---|---|
 | FFmpeg 自动安装 | winget 一键安装（询问一次） | 只展示可复制的包管理器命令（`brew` / `sudo apt-get` / `dnf` / `pacman`） |
-| 应用内自动更新 | 下载 + 静默安装 / 覆盖 + 重启 | 关闭自动检查与下载，只保留「检查更新 / 打开 Release 页面」；绝不生成 `.ps1`、绝不启动 PowerShell |
+| 应用内自动更新 | 下载 + 可见安装向导 / 可见进度覆盖 + 重启 | 关闭自动检查与下载，只保留「检查更新 / 打开 Release 页面」；绝不生成 `.ps1`、绝不启动 PowerShell |
 | GPU 编码 | NVENC / AMF / QSV | Linux NVENC + VAAPI（+QSV），macOS VideoToolbox |
 | 打开输出目录 | `os.startfile` | Linux `xdg-open`，macOS `open` |
 | 字体 / 控件高度 | Segoe UI + 32px 固定高 | PingFang / Noto CJK fallback + 最小高度按行高增长 |
@@ -41,5 +41,4 @@
 ## 调试与测试
 
 - 平台分支用 `tests/platform_fixtures.py`：`windows_platform()` / `posix_platform()` / `WindowsBehaviorMixin`（注意 `path_sep()` 读 `os.pathsep`，夹具会一并 patch）。
-- 完整 POSIX 预演：`python scripts/sim_posix_tests.py`（见 `docs/agent-guides/testing.md`）。
 - 排序/去重类逻辑用 `os.path.normcase`，不要 `str.lower()`；路径断言统一 `_real()`（`os.path.normcase(os.path.realpath(...))`）。

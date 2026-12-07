@@ -29,6 +29,8 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QKeySequence, QShortcut
 
 from core.options import ConvertOptions
+from core.options_builder import merge_options
+from core.target_size import MIN_VIDEO_KBPS, target_size_to_bitrate
 from core import platform_compat as pc
 from gui import design as D
 from gui.theme import get_theme
@@ -306,6 +308,7 @@ class ConvertPage(QWidget):
         self.format_selector.format_changed.connect(self._on_format_changed)
         self.progress_panel.cancel_requested.connect(self._on_cancel)
         self.param_panel.crop_detect_requested.connect(self._on_crop_detect)
+        self.param_panel.preset_applied.connect(self._on_preset_applied)
 
     def _browse_dir(self):
         d = QFileDialog.getExistingDirectory(self, "选择输出目录")
@@ -390,11 +393,21 @@ class ConvertPage(QWidget):
         dlg.exec()
 
     def _on_format_changed(self, fmt: str, media_type: str):
+        self.param_panel.set_output_format(fmt if media_type == self._media_type else '')
         if fmt:
             self.status_message.emit(f"输出格式: {fmt.upper()} ({media_type})")
         else:
             self.status_message.emit("未选择输出格式")
         self._update_output_preview()
+
+    def _on_preset_applied(self, record: dict):
+        """预设应用后同步输出格式（参数本身已由 ParamPanel 写入控件）。"""
+        if record.get('media_type') != self._media_type:
+            return
+        fmt = str(record.get('format') or '')
+        if fmt:
+            self.format_selector.select_format(fmt)
+        self.status_message.emit(f"已应用预设: {record.get('name', '')}")
 
     def _on_crop_detect(self, _media_type: str):
         if not self._current_file:
@@ -418,8 +431,24 @@ class ConvertPage(QWidget):
             self.param_panel.set_crop_error()
             self.status_message.emit("未检测到黑边或检测失败")
 
-    def _get_options(self) -> ConvertOptions:
+    def _get_options(self, sel=None, with_baseline: bool = True) -> ConvertOptions:
+        """收集本页参数。
+
+        Args:
+            sel: ``(输出格式, 媒体类型)``。给出时把 core 为该格式准备的默认参数
+                作为基线合并进来，使单文件页与批量对话框 / TUI 的结果一致。
+            with_baseline: 智能压缩路径传 ``False`` —— 它按目标大小自行反推码率，
+                不需要格式默认值（否则会与反推出来的码率冲突）。
+        """
         opts = self.param_panel.get_options()
+        if with_baseline and sel:
+            fmt, media_type = sel
+            try:
+                baseline = self._converter.get_default_opts(fmt, media_type)
+            except (AttributeError, TypeError, ValueError):
+                baseline = None
+            if baseline is not None:
+                opts = merge_options(baseline, opts)
         out_text = self.combo_output.currentText().strip()
         if out_text and out_text != "与源文件同目录":
             opts.output_dir = out_text
@@ -436,7 +465,7 @@ class ConvertPage(QWidget):
         fmt, media_type = sel
         suffix = "converted"
         output = self._get_output_path(self._current_file, suffix, fmt)
-        opts = self._get_options()
+        opts = self._get_options(sel)
         cmd = self._converter.build_command(self._current_file, output, opts)
         if cmd is None:
             QMessageBox.warning(self, "提示", "无法构建命令，请检查参数")
@@ -458,10 +487,9 @@ class ConvertPage(QWidget):
             QMessageBox.warning(self, "提示", "请先选择文件")
             return
 
-        opts = self._get_options()
-
+        # 智能压缩自行反推码率，取界面值即可（不注入格式默认值，避免与 -b:v 冲突）
         if self.param_panel.is_compress_enabled():
-            self._run_compress(opts)
+            self._run_compress(self._get_options(with_baseline=False))
             return
 
         sel = self.format_selector.selected_format
@@ -469,6 +497,7 @@ class ConvertPage(QWidget):
             QMessageBox.warning(self, "提示", "请选择输出格式")
             return
         fmt, media_type = sel
+        opts = self._get_options(sel)
         suffix = "converted"
         output = self._get_output_path(self._current_file, suffix, fmt)
         if Path(output).exists():
@@ -497,10 +526,9 @@ class ConvertPage(QWidget):
         if duration == 0:
             QMessageBox.warning(self, "提示", "无法获取视频时长")
             return
-        target_bits = int((target_mb * 8 * 1024 * 1024) / duration * 0.9)
-        bitrate_k = max(64, target_bits // 1024)
+        bitrate_k = target_size_to_bitrate(duration, target_mb)
         opts.bitrate = f"{bitrate_k}k"
-        if bitrate_k == 64:
+        if bitrate_k == MIN_VIDEO_KBPS:
             self.status_message.emit("目标大小过小，视频码率已使用下限 64k")
         opts.audio_bitrate = "128k"
         opts.preset = 'slow'

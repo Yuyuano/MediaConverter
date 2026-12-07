@@ -41,12 +41,14 @@ from textual.widgets import (  # noqa: E402
 )
 
 from core import platform_compat as pc  # noqa: E402
+from core import presets as preset_store  # noqa: E402
 from core import updater  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 from tui import log_bridge  # noqa: E402
 from tui.app import (  # noqa: E402
     BatchModal,
     CommandModal,
+    ConcatModal,
     InstallFFmpegModal,
     MediaConverterTUI,
     OverwriteModal,
@@ -606,7 +608,7 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
         # auto_install_supported() 还要求本机有 winget：CI runner 上没有，
         # 这里一并 patch（winget 探测本身由 test_ffmpeg_setup 覆盖）
         with windows_platform(), \
-                patch('tui.app.auto_install_supported', return_value=True):
+                patch('tui.modals_install.auto_install_supported', return_value=True):
             async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
                 await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
                 result = dict(BOOTSTRAP_OK)
@@ -622,7 +624,7 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
     async def test_install_failure_keeps_not_ready(self):
         """安装失败时不进入就绪状态，也不崩溃（安装按钮仅 Windows 提供）"""
         with windows_platform(), \
-                patch('tui.app.auto_install_supported', return_value=True):
+                patch('tui.modals_install.auto_install_supported', return_value=True):
             async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
                 await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
                 failure = {'installed': False, 'ok': False, 'ffmpeg': None,
@@ -874,5 +876,155 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
             self.assertIn('ffmpeg.exe', MediaConverterTUI._ffmpeg_missing_text(None))
 
 
+class TestTuiNewFeatures(_NoUpdateCheckCase):
+    """主题切换 / 历史回放 / 队列暂停恢复 / 视频拼接入口 / GPU 高级参数。"""
+
+    async def test_theme_toggle_persists_and_switches(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pref = Path(tmp) / 'theme.pref'
+            with patch('tui.app._theme_pref_path', return_value=pref):
+                async with _app() as (app, pilot, _converter):
+                    start = app.theme
+                    app.action_toggle_theme()
+                    await pilot.pause()
+                    self.assertNotEqual(app.theme, start)
+                    self.assertEqual(pref.read_text(encoding='utf-8'), app.theme)
+                    app.action_toggle_theme()
+                    await pilot.pause()
+                    self.assertEqual(app.theme, start)
+
+    async def test_history_replay_restores_all_params(self):
+        record = {
+            'file': 'D:/media/clip.mp4',
+            'format': 'mkv',
+            'output': 'D:/media/out/clip_converted.mkv',
+            'time': '2026-12-07 10:00:00',
+            'options': {
+                'width': 1280, 'height': 720, 'fps': 30, 'quality': 20,
+                'codec': 'libx265', 'preset': 'slow', 'use_gpu': True,
+                'rate_control': 'vbr', 'lookahead': 24,
+                'start_time': '00:00:05', 'trim_duration': '10',
+                'audio_codec': 'aac', 'audio_bitrate': '128k',
+            },
+        }
+        async with _app() as (app, pilot, converter):
+            converter.history = SimpleNamespace(get_recent=lambda count=20: [record])
+            app._load_history_rows()
+            await pilot.pause()
+            table = app.query_one('#results', DataTable)
+            table.move_cursor(row=0)
+            app.action_replay_history()
+            await pilot.pause()
+            self.assertEqual(app.query_one('#input-file', Input).value, record['file'])
+            self.assertEqual(app.query_one('#format', Select).value, 'mkv')
+            self.assertEqual(app.query_one('#width', Input).value, '1280')
+            self.assertEqual(app.query_one('#height', Input).value, '720')
+            self.assertEqual(app.query_one('#quality', Input).value, '20')
+            self.assertEqual(app.query_one('#rate-control', Select).value, 'vbr')
+            self.assertEqual(app.query_one('#lookahead', Input).value, '24')
+            self.assertEqual(app.query_one('#rotate', Select).value, '')
+
+    async def test_batch_queue_pause_resume_toggle(self):
+        class FakeQueue:
+            def __init__(self):
+                self.paused = False
+
+            def pause(self):
+                self.paused = True
+
+            def resume(self):
+                self.paused = False
+
+            def is_paused(self):
+                return self.paused
+
+        async with _app() as (app, pilot, _converter):
+            queue = FakeQueue()
+            app._mode = 'batch'
+            app._batch_queue = queue
+            app._batch_paused = False
+            app.action_toggle_pause()
+            await pilot.pause()
+            self.assertTrue(queue.paused)
+            self.assertTrue(app._batch_paused)
+            app.action_toggle_pause()
+            await pilot.pause()
+            self.assertFalse(queue.paused)
+            self.assertFalse(app._batch_paused)
+            app._mode = None
+            app._batch_queue = None
+
+    async def test_concat_modal_opens_and_validates(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            first = Path(tmp) / 'a.mp4'
+            second = Path(tmp) / 'b.mp4'
+            first.write_bytes(b'')
+            second.write_bytes(b'')
+            async with _app() as (app, pilot, _converter):
+                app.action_concat()
+                await pilot.pause()
+                self.assertIsInstance(app.screen, ConcatModal)
+                modal = app.screen
+                modal.query_one('#concat-inputs').text = f'{first}\n{second}'
+                modal.query_one('#concat-output').value = str(Path(tmp) / 'merged.mp4')
+                captured = []
+                app.push_screen = lambda *a, **k: None
+                modal.dismiss = lambda result=None: captured.append(result)
+                modal._start()
+                self.assertEqual(len(captured), 1)
+                self.assertEqual(captured[0][0], [str(first), str(second)])
+                self.assertTrue(captured[0][2])
+
+    async def test_batch_modal_reorders_lines(self):
+        async with _app() as (app, pilot, _converter):
+            app.action_batch()
+            await pilot.pause()
+            modal = app.screen
+            self.assertIsInstance(modal, BatchModal)
+            area = modal.query_one('#batch-input')
+            area.text = 'a.mp4\nb.mp4'
+            area.move_cursor((0, 0))
+            modal._move_line(1)
+            self.assertEqual(area.text, 'b.mp4\na.mp4')
+            modal._move_line(-1)
+            self.assertEqual(area.text, 'a.mp4\nb.mp4')
+            await pilot.press('escape')
+            await pilot.pause()
+
+    async def test_preset_save_refresh_and_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'presets.json'
+            with patch.object(preset_store, 'presets_path', return_value=path):
+                preset_store.save_preset(
+                    'TUI预设', 'video',
+                    {'width': 1920, 'height': 1080, 'quality': 18,
+                     'rate_control': 'vbr', 'lookahead': 12},
+                    output_format='mp4')
+                async with _app() as (app, pilot, _converter):
+                    app._refresh_presets()
+                    await pilot.pause()
+                    self.assertEqual(app._preset_choices[0]['name'], 'TUI预设')
+                    app.query_one('#quality', Input).value = '40'
+                    app.query_one('#rate-control', Select).value = ''
+                    app._apply_selected_preset()
+                    await pilot.pause()
+                    self.assertEqual(app.query_one('#format', Select).value, 'mp4')
+                    self.assertEqual(app.query_one('#width', Input).value, '1920')
+                    self.assertEqual(app.query_one('#height', Input).value, '1080')
+                    self.assertEqual(app.query_one('#quality', Input).value, '18')
+                    self.assertEqual(app.query_one('#rate-control', Select).value, 'vbr')
+                    self.assertEqual(app.query_one('#lookahead', Input).value, '12')
+
+    async def test_gpu_advanced_fields_present(self):
+        async with _app() as (app, pilot, _converter):
+            self.assertIsNotNone(app.query_one('#rate-control', Select))
+            self.assertIsNotNone(app.query_one('#lookahead', Input))
+            self.assertIsNotNone(app.query_one('#preset-scheme', Select))
+            self.assertIsNotNone(app.query_one('#btn-pause', Button))
+            self.assertIsNotNone(app.query_one('#btn-theme', Button))
+            self.assertIsNotNone(app.query_one('#btn-concat', Button))
+
+
 if __name__ == '__main__':
     unittest.main()
+

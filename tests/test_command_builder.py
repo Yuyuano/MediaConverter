@@ -302,5 +302,63 @@ class TestCommandBuilderPlatformGpu(unittest.TestCase):
         self.assertEqual(cmd[cmd.index('-pix_fmt') + 1], 'yuv420p')
 
 
+class TestGpuRateControlAndLookahead(unittest.TestCase):
+    """GPU 码率控制模式 / lookahead 与软件 x264/x265 lookahead。"""
+
+    def setUp(self):
+        self.mgr = MagicMock()
+        self.builder = CommandBuilder(self.mgr)
+
+    def _use(self, hardware_type, encoder, hwaccel):
+        self.mgr.gpu_type = hardware_type
+        self.mgr.gpu_status = GPUStatus(
+            hardware_type=hardware_type,
+            hardware_name='Test GPU',
+            encoder=encoder,
+            hwaccel=hwaccel,
+            usable=True,
+            reason=GPU_OK,
+        )
+
+    def test_nvenc_vbr_and_lookahead(self):
+        self._use('nvidia', 'h264_nvenc', 'cuda')
+        opts = ConvertOptions(quality=20, use_gpu=True,
+                              rate_control='vbr', lookahead=32)
+        args = self.builder.build_video_opts('.mp4', opts)
+        self.assertEqual(args[args.index('-rc') + 1], 'vbr')
+        self.assertEqual(args[args.index('-rc-lookahead') + 1], '32')
+
+    def test_nvenc_cqp_uses_qp(self):
+        self._use('nvidia', 'hevc_nvenc', 'cuda')
+        opts = ConvertOptions(quality=20, use_gpu=True, rate_control='cqp')
+        args = self.builder.build_video_opts('.mp4', opts)
+        self.assertEqual(args[args.index('-rc') + 1], 'constqp')
+        self.assertIn('-qp', args)
+        self.assertNotIn('-cq', args)
+
+    def test_vaapi_rc_mode(self):
+        self._use('vaapi', 'h264_vaapi', 'vaapi')
+        opts = ConvertOptions(quality=23, use_gpu=True, rate_control='cbr',
+                              bitrate='2M')
+        args = self.builder.build_video_opts('.mkv', opts)
+        self.assertEqual(args[args.index('-rc_mode') + 1], 'CBR')
+        self.assertEqual(args[args.index('-b:v') + 1], '2M')
+
+    def test_amd_cq_uses_qvbr_quality_level(self):
+        self._use('amd', 'h264_amf', 'd3d11va')
+        opts = ConvertOptions(quality=20, use_gpu=True, rate_control='cq')
+        args = self.builder.build_video_opts('.mp4', opts)
+        self.assertEqual(args[args.index('-rc') + 1], 'qvbr')
+        self.assertEqual(args[args.index('-qvbr_quality_level') + 1], '20')
+
+    def test_software_lookahead_only_for_x26x(self):
+        opts = ConvertOptions(codec='libx265', lookahead=16)
+        args = self.builder.build_video_opts('.mp4', opts)
+        self.assertEqual(args[args.index('-rc-lookahead') + 1], '16')
+        opts = ConvertOptions(codec='libvpx-vp9', use_gpu=False, lookahead=16)
+        args = self.builder.build_video_opts('.webm', opts)
+        self.assertNotIn('-rc-lookahead', args)
+
+
 if __name__ == '__main__':
     unittest.main()

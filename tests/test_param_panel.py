@@ -1,10 +1,14 @@
 import os
+import tempfile
 import unittest
+from pathlib import Path
+from unittest.mock import patch
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from PyQt6.QtWidgets import QApplication
 
+from core import presets as preset_store
 from gui.widgets.param_panel import ParamPanel
 
 
@@ -156,6 +160,42 @@ class TestParamPanel(unittest.TestCase):
         panel.apply_options({'use_gpu': True})
         self.assertFalse(panel.check_gpu.isChecked())
         self.assertFalse(panel.get_options().use_gpu)
+
+    def test_gpu_rate_control_and_lookahead_roundtrip(self):
+        panel = self._panel('video')
+        panel.set_gpu_available(True, 'NVIDIA (NVENC)', 'nvidia',
+                                hardware_name='NVIDIA GeForce RTX 4060')
+        panel.combo_rate_control.setCurrentIndex(
+            panel.combo_rate_control.findData('cbr'))
+        panel.check_lookahead.setChecked(True)
+        panel.spin_lookahead.setValue(24)
+        opts = panel.get_options()
+        self.assertEqual(opts.rate_control, 'cbr')
+        self.assertEqual(opts.lookahead, 24)
+        panel.apply_options({'rate_control': 'cqp', 'lookahead': 8})
+        self.assertEqual(panel.combo_rate_control.currentData(), 'cqp')
+        self.assertTrue(panel.check_lookahead.isChecked())
+        self.assertEqual(panel.spin_lookahead.value(), 8)
+
+    def test_preset_refresh_and_apply(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'presets.json'
+            with patch.object(preset_store, 'presets_path', return_value=path):
+                preset_store.save_preset(
+                    '测试预设', 'video',
+                    {'width': 1280, 'height': 720, 'quality': 18},
+                    output_format='mp4')
+                panel = self._panel('video')
+                panel.refresh_presets()
+                self.assertGreaterEqual(panel.combo_preset_scheme.count(), 1)
+                self.assertEqual(panel.combo_preset_scheme.itemData(0)['name'],
+                                 '测试预设')
+                captured = []
+                panel.preset_applied.connect(captured.append)
+                panel._apply_selected_preset()
+                self.assertEqual(panel.input_resolution.text(), '1280x720')
+                self.assertEqual(panel.spin_quality.value(), 18)
+                self.assertEqual(captured[0]['format'], 'mp4')
 
 
 if __name__ == '__main__':

@@ -132,5 +132,66 @@ class TestConversionQueue(unittest.TestCase):
         self.assertTrue(all(results))
 
 
+class TestQueuePauseAndReorder(unittest.TestCase):
+    """暂停 / 恢复与任务重排。"""
+
+    def setUp(self):
+        self.converter = MagicMock()
+        self.converter.convert.return_value = True
+
+    def test_move_task_reorders_queue(self):
+        q = ConversionQueue(self.converter)
+        for i in range(3):
+            q.add_task(f"in_{i}", f"out_{i}", ConvertOptions())
+        self.assertTrue(q.move_task(3, -2))
+        self.assertEqual([task.id for task in q.tasks], [3, 1, 2])
+        self.assertFalse(q.move_task(3, -5))  # 已在顶部
+        self.assertTrue(q.move_task(3, 2))
+        self.assertEqual([task.id for task in q.tasks], [1, 2, 3])
+
+    def test_set_order_validates_ids(self):
+        q = ConversionQueue(self.converter)
+        for i in range(3):
+            q.add_task(f"in_{i}", f"out_{i}", ConvertOptions())
+        self.assertTrue(q.set_order([2, 1, 3]))
+        self.assertEqual([task.id for task in q.tasks], [2, 1, 3])
+        self.assertFalse(q.set_order([1, 2]))
+        self.assertFalse(q.set_order([1, 1, 2]))
+
+    def test_pause_blocks_new_tasks_until_resume(self):
+        import threading
+        import time
+        q = ConversionQueue(self.converter, max_workers=1)
+        q.add_task("in", "out", ConvertOptions())
+        q.pause()
+        self.assertTrue(q.is_paused())
+        holder = {}
+        thread = threading.Thread(target=lambda: holder.setdefault('r', q.process()))
+        thread.start()
+        time.sleep(0.25)
+        self.converter.convert.assert_not_called()
+        q.resume()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(holder['r'], [True])
+        self.converter.convert.assert_called_once()
+
+    def test_cancel_wakes_paused_queue(self):
+        import threading
+        import time
+        q = ConversionQueue(self.converter, max_workers=1)
+        q.add_task("in", "out", ConvertOptions())
+        q.pause()
+        holder = {}
+        thread = threading.Thread(target=lambda: holder.setdefault('r', q.process()))
+        thread.start()
+        time.sleep(0.2)
+        q.cancel()
+        thread.join(3)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(holder['r'], [False])
+        self.assertEqual(q.tasks[0].status, 'cancelled')
+
+
 if __name__ == '__main__':
     unittest.main()

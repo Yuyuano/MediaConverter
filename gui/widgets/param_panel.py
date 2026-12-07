@@ -13,17 +13,36 @@
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSlider,
     QSpinBox, QLineEdit, QPushButton, QFileDialog, QGroupBox, QCheckBox,
-    QGridLayout, QSizePolicy, QScrollArea,
+    QScrollArea, QInputDialog, QMessageBox,
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve
-from PyQt6.QtGui import QIcon
+from PyQt6.QtCore import pyqtSignal, Qt
 from pathlib import Path
 
-from core.options import ConvertOptions
+from core import presets as preset_store
+from core.options import ConvertOptions, MAX_LOOKAHEAD, RATE_CONTROLS
 from core.validators import parse_size
+
+#: 码率控制的中文显示文案。**取值与顺序来自 core.options.RATE_CONTROLS**，
+#: 不要在 GUI 里再写一份 {"vbr","cbr","cq","cqp"} 字面量。
+_RATE_CONTROL_LABELS = {
+    'vbr': "VBR（可变码率）",
+    'cbr': "CBR（恒定码率）",
+    'cq': "CQ（恒定质量）",
+    'cqp': "CQP（恒定 QP）",
+}
 from gui import design as D
-from gui.theme import get_theme
 from gui.widgets.responsive import ResponsiveRow
+# 通用表单件已外移到 form_helpers；这里导入后原样 re-export，
+# 保证 `from gui.widgets.param_panel import CollapsibleSection` 等既有引用不断。
+from .form_helpers import (  # noqa: F401  (re-export 供既有引用)
+    CollapsibleSection,
+    _as_text,
+    _field_label,
+    _first_line,
+    _hint,
+    _make_btn_grid,
+    _preset_btn,
+)
 
 
 # GPUStatus.reason → GPU 控件 tooltip 用的中文说明
@@ -62,189 +81,11 @@ _GPU_CODEC_IDS = frozenset(
     codec_id for items in _GPU_CODEC_ITEMS.values() for codec_id, _label in items)
 
 
-def _as_text(value) -> str:
-    """只接受 str，其余（None / MagicMock 等）一律视为空串。"""
-    return value if isinstance(value, str) else ''
-
-
-def _first_line(text: str) -> str:
-    for line in text.splitlines():
-        if line.strip():
-            return line.strip()
-    return ''
-
-
-def _make_btn_grid(buttons: list, columns: int = 3) -> QGridLayout:
-    grid = QGridLayout()
-    grid.setSpacing(D.SPACE_SM)
-    for i, (_label, btn) in enumerate(buttons):
-        row, col = divmod(i, columns)
-        grid.addWidget(btn, row, col)
-    return grid
-
-
-def _preset_btn(text: str, tooltip: str = "") -> QPushButton:
-    btn = QPushButton(text)
-    btn.setCheckable(True)
-    D.apply_control_height(btn, D.H_CHIP)
-    btn.setMinimumWidth(48)
-    btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-    btn.setObjectName("presetBtn")
-    btn.setCursor(Qt.CursorShape.PointingHandCursor)
-    if tooltip:
-        btn.setToolTip(tooltip)
-    return btn
-
-
-def _hint(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("dialogHint")
-    lbl.setWordWrap(True)
-    return lbl
-
-
-def _field_label(text: str) -> QLabel:
-    lbl = QLabel(text)
-    lbl.setObjectName("fieldLabel")
-    return lbl
-
-
-class CollapsibleSection(QWidget):
-    """可折叠分区：标题按钮 + 内容区（带高度动画）。"""
-
-    def __init__(self, title: str, expanded: bool = True):
-        super().__init__()
-        self._title = title
-        self._expanded = expanded
-        self._animating = False
-        self._current_anim = None
-        self._pending = None
-        self._init_ui(title)
-
-    def _init_ui(self, title: str):
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        self.toggle_btn = QPushButton(title)
-        self.toggle_btn.setObjectName("sectionToggle")
-        D.apply_control_height(self.toggle_btn, D.H_NAV_ITEM)
-        self.toggle_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.toggle_btn.clicked.connect(lambda: self._toggle())
-        layout.addWidget(self.toggle_btn)
-
-        self.content = QWidget()
-        self._content_layout = QVBoxLayout(self.content)
-        self._content_layout.setContentsMargins(0, D.SPACE_SM, 0, D.SPACE_SM)
-        self._content_layout.setSpacing(D.SECTION_SPACING)
-
-        self._target_height = 0
-        # 先挂进布局（获得父控件）再 show/hide：无父控件的 QWidget 是顶层窗口，
-        # 提前 show() 会闪出一个独立小窗口（启动时多个展开分区会连续闪窗）。
-        layout.addWidget(self.content)
-        if self._expanded:
-            self.content.show()
-        else:
-            self.content.hide()
-        self._update_arrow()
-
-    @property
-    def content_layout(self) -> QVBoxLayout:
-        return self._content_layout
-
-    def _icon(self) -> QIcon:
-        tm = get_theme()
-        if tm is None:
-            return QIcon()
-        name = 'chevron-down' if self._expanded else 'chevron-right'
-        path = tm.icon_path(name, 'muted')
-        return QIcon(path) if path else QIcon()
-
-    def _update_arrow(self):
-        self.toggle_btn.setIcon(self._icon())
-
-    def refresh_icons(self):
-        self._update_arrow()
-
-    def _toggle(self, target=None):
-        desired = (not self._expanded) if target is None else bool(target)
-        if desired == self._expanded and not self._animating:
-            return
-        if self._animating:
-            # 动画进行中再次触发：记下目标状态，等本轮结束再接着做，
-            # 而不是把这次操作直接丢掉（否则快速连点会「卡住」不响应）
-            self._pending = desired
-            return
-        self._pending = None
-        self._animating = True
-        if self._current_anim:
-            try:
-                self._current_anim.stop()
-                self._current_anim.deleteLater()
-            except RuntimeError:
-                pass
-            self._current_anim = None
-        anim = QPropertyAnimation(self.content, b"maximumHeight")
-        anim.setDuration(160)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
-
-        if self._expanded:
-            self._target_height = self.content.height()
-            anim.setStartValue(self._target_height)
-            anim.setEndValue(0)
-            anim.finished.connect(self._on_collapse_end)
-        else:
-            self.content.show()
-            self.content.setMaximumHeight(0)
-            self.content.adjustSize()
-            full = self.content.sizeHint().height()
-            anim.setStartValue(0)
-            anim.setEndValue(full)
-            anim.finished.connect(self._on_expand_end)
-
-        self._current_anim = anim
-        anim.start()
-
-    def _on_collapse_end(self):
-        self._expanded = False
-        self.content.hide()
-        self.content.setMaximumHeight(self._target_height)
-        self._update_arrow()
-        self._animating = False
-        if self._current_anim:
-            try:
-                self._current_anim.deleteLater()
-            except RuntimeError:
-                pass
-            self._current_anim = None
-        self._flush_pending()
-
-    def _on_expand_end(self):
-        self._expanded = True
-        self.content.setMaximumHeight(16777215)
-        self._update_arrow()
-        self._animating = False
-        if self._current_anim:
-            try:
-                self._current_anim.deleteLater()
-            except RuntimeError:
-                pass
-            self._current_anim = None
-        self._flush_pending()
-
-    def _flush_pending(self):
-        """动画期间排队的状态变更：结束后立即补做。"""
-        pending, self._pending = self._pending, None
-        if pending is not None and pending != self._expanded:
-            self._toggle(pending)
-
-    def set_expanded(self, expanded: bool):
-        self._toggle(expanded)
-
-
 class ParamPanel(QWidget):
 
     crop_detect_requested = pyqtSignal(str)
+    #: 用户从预设下拉框应用了一个方案（参数已写入控件；页面可用它同步输出格式）
+    preset_applied = pyqtSignal(dict)
 
     def __init__(self):
         super().__init__()
@@ -256,6 +97,7 @@ class ParamPanel(QWidget):
         self._selected_fps_btn = None
         self._selected_bitrate_btn = None
         self._replace_audio_path = ''
+        self._output_format = ''
         self._init_ui()
 
     def _init_ui(self):
@@ -452,6 +294,39 @@ class ParamPanel(QWidget):
         self.check_gpu = QCheckBox("启用 GPU 硬件加速")
         self.check_gpu.setEnabled(False)
         gpu_vl.addWidget(self.check_gpu)
+
+        gpu_rc_row = QHBoxLayout()
+        gpu_rc_row.setSpacing(D.SPACE_SM)
+        gpu_rc_row.addWidget(_field_label("码率控制"))
+        self.combo_rate_control = QComboBox()
+        D.apply_control_height(self.combo_rate_control, D.H_INPUT)
+        self.combo_rate_control.addItem("自动（跟随质量 / 码率）", "")
+        for _value in RATE_CONTROLS:
+            self.combo_rate_control.addItem(
+                _RATE_CONTROL_LABELS.get(_value, _value.upper()), _value)
+        self.combo_rate_control.setToolTip(
+            "仅硬件编码生效；CBR / VBR 优先使用上方码率，其余使用质量值")
+        gpu_rc_row.addWidget(self.combo_rate_control, 1)
+        gpu_vl.addLayout(gpu_rc_row)
+
+        gpu_la_row = QHBoxLayout()
+        gpu_la_row.setSpacing(D.SPACE_SM)
+        self.check_lookahead = QCheckBox("启用 lookahead")
+        self.check_lookahead.setToolTip(
+            "硬件编码的前瞻帧数（NVENC / QSV / AMF）；软件 x264/x265 同样支持")
+        self.spin_lookahead = QSpinBox()
+        self.spin_lookahead.setRange(0, MAX_LOOKAHEAD)
+        self.spin_lookahead.setValue(16)
+        self.spin_lookahead.setSuffix(" 帧")
+        self.spin_lookahead.setEnabled(False)
+        D.apply_control_height(self.spin_lookahead, D.H_INPUT)
+        self.spin_lookahead.setMinimumWidth(96)
+        self.check_lookahead.toggled.connect(self.spin_lookahead.setEnabled)
+        gpu_la_row.addWidget(self.check_lookahead)
+        gpu_la_row.addWidget(self.spin_lookahead)
+        gpu_la_row.addStretch()
+        gpu_vl.addLayout(gpu_la_row)
+
         self._gpu_hint = _hint("检测中…")
         gpu_vl.addWidget(self._gpu_hint)
         gpu_vl.addStretch()
@@ -712,7 +587,47 @@ class ParamPanel(QWidget):
         audio_layout.addWidget(audio_bitrate_group)
         audio_layout.addStretch()
 
+        # ═══════════ 参数预设（三种媒体类型共用） ═══════════
+        self._preset_group = QGroupBox("参数预设")
+        preset_layout = QVBoxLayout(self._preset_group)
+        preset_layout.setSpacing(D.SPACE_SM)
+        preset_row1 = QHBoxLayout()
+        preset_row1.setSpacing(D.SPACE_SM)
+        preset_row1.addWidget(_field_label("方案"))
+        self.combo_preset_scheme = QComboBox()
+        D.apply_control_height(self.combo_preset_scheme, D.H_INPUT)
+        self.combo_preset_scheme.setMinimumWidth(130)
+        self.combo_preset_scheme.setToolTip("保存的当前类型参数方案")
+        preset_row1.addWidget(self.combo_preset_scheme, 1)
+        self.btn_apply_preset = QPushButton("应用")
+        self.btn_save_preset = QPushButton("保存…")
+        preset_row1.addWidget(self.btn_apply_preset)
+        preset_row1.addWidget(self.btn_save_preset)
+        preset_layout.addLayout(preset_row1)
+
+        preset_row2 = QHBoxLayout()
+        preset_row2.setSpacing(D.SPACE_SM)
+        self.btn_delete_preset = QPushButton("删除")
+        self.btn_import_preset = QPushButton("导入…")
+        self.btn_export_preset = QPushButton("导出…")
+        for button in (self.btn_delete_preset, self.btn_import_preset,
+                       self.btn_export_preset):
+            preset_row2.addWidget(button)
+        preset_row2.addStretch()
+        preset_layout.addLayout(preset_row2)
+        for button in (self.btn_apply_preset, self.btn_save_preset,
+                       self.btn_delete_preset, self.btn_import_preset,
+                       self.btn_export_preset):
+            D.apply_control_height(button, D.H_BUTTON)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_apply_preset.clicked.connect(self._apply_selected_preset)
+        self.btn_save_preset.clicked.connect(self._save_preset)
+        self.btn_delete_preset.clicked.connect(self._delete_preset)
+        self.btn_import_preset.clicked.connect(self._import_presets)
+        self.btn_export_preset.clicked.connect(self._export_presets)
+
         # 组装
+        layout.addWidget(self._preset_group)
         layout.addWidget(self._video_panel)
         layout.addWidget(self._image_panel)
         layout.addWidget(self._audio_panel)
@@ -730,6 +645,118 @@ class ParamPanel(QWidget):
         self._video_panel.setVisible(media_type == 'video')
         self._image_panel.setVisible(media_type == 'image')
         self._audio_panel.setVisible(media_type == 'audio')
+        self.refresh_presets()
+
+    def set_output_format(self, fmt: str):
+        """记录当前输出格式，保存预设时一并写入（空串表示不记录）。"""
+        self._output_format = str(fmt or '').strip().lstrip('.').lower()
+
+    # ═══════ 参数预设 ═══════
+    def refresh_presets(self, select_name: str = ''):
+        """从 ``history/presets.json`` 重新加载当前媒体类型的预设列表。"""
+        if not hasattr(self, 'combo_preset_scheme'):
+            return
+        previous = select_name or self.combo_preset_scheme.currentText()
+        presets = preset_store.presets_for(self._media_type or 'video')
+        self._preset_combo_records = presets
+        self.combo_preset_scheme.blockSignals(True)
+        self.combo_preset_scheme.clear()
+        for record in presets:
+            label = str(record.get('name', ''))
+            fmt = str(record.get('format') or '')
+            if fmt:
+                label = f"{label}  ({fmt.upper()})"
+            self.combo_preset_scheme.addItem(label, record)
+        self.combo_preset_scheme.blockSignals(False)
+        if presets:
+            index = self.combo_preset_scheme.findText(previous)
+            if index < 0:
+                for i, record in enumerate(presets):
+                    if str(record.get('name', '')) == select_name:
+                        index = i
+                        break
+            self.combo_preset_scheme.setCurrentIndex(max(0, index))
+        for button in (self.btn_apply_preset, self.btn_delete_preset):
+            button.setEnabled(bool(presets))
+
+    def _selected_preset_record(self):
+        data = self.combo_preset_scheme.currentData()
+        return data if isinstance(data, dict) else None
+
+    def _apply_selected_preset(self):
+        record = self._selected_preset_record()
+        if record is None:
+            return
+        options = record.get('options')
+        if isinstance(options, dict):
+            self.apply_options(options)
+        self.preset_applied.emit(record)
+
+    def _save_preset(self):
+        suggested = self.combo_preset_scheme.currentText().split('  (')[0]
+        if suggested.startswith('（暂无'):
+            suggested = ''
+        name, ok = QInputDialog.getText(
+            self, "保存参数预设", "预设名称：", text=suggested,
+        )
+        if not ok or not name.strip():
+            return
+        try:
+            record = preset_store.save_preset(
+                name, self._media_type or 'video', self.get_options(),
+                output_format=self._output_format,
+            )
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "保存失败", f"无法保存预设：{exc}")
+            return
+        self.refresh_presets(str(record.get('name', '')))
+
+    def _delete_preset(self):
+        record = self._selected_preset_record()
+        if record is None:
+            return
+        name = str(record.get('name', ''))
+        reply = QMessageBox.question(
+            self, "删除预设", f"确定删除预设「{name}」吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            preset_store.delete_preset(name, self._media_type or 'video')
+        except OSError as exc:
+            QMessageBox.warning(self, "删除失败", f"无法删除预设：{exc}")
+            return
+        self.refresh_presets()
+
+    def _import_presets(self):
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入参数预设", "", "预设文件 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            imported, skipped = preset_store.import_presets(Path(path))
+        except (OSError, ValueError) as exc:
+            QMessageBox.warning(self, "导入失败", str(exc))
+            return
+        self.refresh_presets()
+        message = f"已导入 {imported} 个预设"
+        if skipped:
+            message += f"，跳过 {skipped} 条无效记录"
+        QMessageBox.information(self, "导入完成", message)
+
+    def _export_presets(self):
+        path, _ = QFileDialog.getSaveFileName(
+            self, "导出参数预设", "presets.json", "预设文件 (*.json);;所有文件 (*)")
+        if not path:
+            return
+        try:
+            target = preset_store.export_presets(Path(path))
+        except OSError as exc:
+            QMessageBox.warning(self, "导出失败", f"无法导出预设：{exc}")
+            return
+        QMessageBox.information(self, "导出完成", f"已导出到：\n{target}")
 
     # ═══════ 分辨率 ═══════
     def _on_res_btn(self, clicked):
@@ -967,6 +994,9 @@ class ParamPanel(QWidget):
         self._gpu_available = available
         self._gpu_type = gpu_type
         self.check_gpu.setEnabled(available)
+        self.combo_rate_control.setEnabled(available)
+        self.check_lookahead.setEnabled(available)
+        self.spin_lookahead.setEnabled(available and self.check_lookahead.isChecked())
         if available:
             display = hardware_name or gpu_name
             self.check_gpu.setText(f"启用 GPU 加速 ({display})" if display else "启用 GPU 硬件加速")
@@ -1082,6 +1112,19 @@ class ParamPanel(QWidget):
             gpu = options.get('use_gpu')
             # 按历史记录还原：GPU 不可用时保持未勾选（避免"已勾选但实际不可用"）
             self.check_gpu.setChecked(bool(gpu) and self._gpu_available)
+            rc = options.get('rate_control')
+            rc_index = self.combo_rate_control.findData(rc or '')
+            if rc_index >= 0:
+                self.combo_rate_control.setCurrentIndex(rc_index)
+            if options.get('lookahead') is not None:
+                self.check_lookahead.setChecked(True)
+                try:
+                    self.spin_lookahead.setValue(int(options['lookahead']))
+                except (TypeError, ValueError):
+                    pass
+            else:
+                # 旧记录没有 lookahead 时必须复位，避免沿用上一次回放的设置
+                self.check_lookahead.setChecked(False)
             cw = options.get('crop_w')
             if cw:
                 self.spin_crop_w.setValue(cw)
@@ -1146,9 +1189,7 @@ class ParamPanel(QWidget):
         if self._media_type == 'video':
             res_text = self._get_resolution()
             if res_text and res_text != "原图":
-                alias = {"4K": "3840x2160", "1080p": "1920x1080",
-                         "720p": "1280x720", "480p": "854x480"}
-                res_text = alias.get(res_text, res_text)
+                # 预置名（4K / 1080p …）由 core.parse_size 统一解析，不要在这里再维护别名表
                 w, h = parse_size(res_text)
                 if w is not None:
                     opts.width = w
@@ -1176,6 +1217,11 @@ class ParamPanel(QWidget):
                 opts.preset = pr
 
             opts.use_gpu = self.check_gpu.isChecked() and self._gpu_available
+            rc = self.combo_rate_control.currentData()
+            if rc:
+                opts.rate_control = rc
+            if self.check_lookahead.isChecked():
+                opts.lookahead = self.spin_lookahead.value()
 
             codec = self.combo_codec.currentData()
             if codec:

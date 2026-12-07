@@ -7,10 +7,18 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 | 文件 | 职责 |
 |---|---|
 | `tui.py` | 入口：关控制台日志闸门 → 装日志 → 定语言 → **再** `import tui.app`；`_prepare_stdio()` 三平台统一 UTF-8 重配置 |
-| `tui/app.py` | 只做 UI：`App` / `ModalScreen` / CSS / `BINDINGS` / `@work(thread=True)` 启动器 / `call_from_thread` 落点 |
-| `tui/worker.py` | 只做业务：初始化、探测、单文件与批量转换、命令预览、输出路径与选项构建；**零 textual 依赖** |
+| `tui/app.py` | 只做 UI：`MediaConverterTUI`（CSS / `BINDINGS` / `compose` / `@work(thread=True)` 启动器 / `call_from_thread` 落点 / 主题偏好）。弹窗与辅助函数已拆分到下面几行，并在本文件 re-export |
+| `tui/modals_files.py` | 文件相关弹窗：`OverwriteModal` / `TextPromptModal` / `ConcatModal` / `BatchModal` / `CommandModal` |
+| `tui/modals_install.py` | `InstallFFmpegModal`（winget 自动安装询问 / 手动命令提示） |
+| `tui/modals_update.py` | `AboutModal` + `UpdateModal`（检查 / 下载 / 应用更新的全部交互） |
+| `tui/ui_helpers.py` | 模块级辅助：ASCII 符号开关、日志级别前缀、选项表、构建类型文案。**不得 import `tui.app`** |
+| `tui/worker.py` | 只做业务：初始化、探测、单文件与批量转换、拼接、命令预览、输出路径与选项构建；**零 textual 依赖** |
 | `tui/log_bridge.py` | 控制台日志闸门 + logging → 日志面板桥接；不依赖 textual，入口在 import App 之前就要能用 |
 | `tui/i18n.py` | `t('中文','English')` 成对文案、语言解析（`MEDIACONVERTER_LANG` → 系统语言 → `en`） |
+
+> 拆分注意：`_theme_pref_path` / `_load_theme_pref` / `_save_theme_pref` **故意留在 `app.py`**——
+> 测试用 `patch('tui.app._theme_pref_path')` 注入临时路径，函数搬到别的模块会让 patch 失效。
+> 新增模块会被 `tests/test_tui_layers.py` 的 `TUI_MODULES` glob 自动纳入「零 print / 不 import gui / 文案成对」检查。
 
 ## 硬约束
 
@@ -19,6 +27,15 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 - **禁止 `print`**：`tui/` 与 `tui.py` 零 print，输出走 `RichLog` / `notify` / `logging`（`tests/test_tui_layers.py` 静态扫描）。
 - **文案成对**：所有用户可见文案 `t('中文', 'English')`，不要硬编码单语。
 - 缺字终端可用 `MEDIACONVERTER_ASCII=1` 把日志前缀 `✖/⚠` 切为 `x/!`（默认行为不变）。
+
+## 与 GUI 对齐的进阶功能
+
+- **主题切换**（`t` / `#btn-theme`）：在 Textual 内置 `textual-dark` / `textual-light` 间切换，偏好写 `history/.tui_theme_pref`；CSS 全部使用 `$panel` / `$accent` 等主题变量，不要新增硬编码颜色。
+- **视频拼接**（`j` / `#btn-concat`）：`ConcatModal` 收集多行路径 + 输出路径 + 流复制开关，`tui.worker.concat_videos()` 调 `converter.concat_videos`，进度沿用主进度条与日志面板。
+- **历史回放**（`ctrl+r` / `#btn-replay`）：结果表选中行 → `_apply_record()` 还原输入文件、媒体类型、格式、输出目录与全部参数；`_visible_records` 必须与过滤后的表格行一一对应。
+- **参数预设**：左栏「参数预设」组（应用 / 保存 / 导入 / 导出）走 `core.presets`；保存用 `build_options()` 生成 `ConvertOptions`，应用同样经 `_apply_record()`。
+- **批量队列**（`z` / `#btn-pause`）：`run_batch(..., on_queue=...)` 回填 `ConversionQueue`，暂停只阻止未开始任务；`BatchModal` 的「上移行 / 下移行」在开始前重排任务，行序即提交顺序。
+- **GPU 高级参数**：`#rate-control` 与 `#lookahead` 由 `_collect_options()` 传给 `build_options()`；`lookahead` 空值表示自动。
 
 ## 布局（易回归，改前先看测试）
 
@@ -46,6 +63,8 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 
 - 安装期间闸门：`app._installing_ffmpeg=True` 时转换 / 批量 / 探测 / 退出都要拦截提示。
 - Windows：`InstallFFmpegModal` 保留「自动安装 (winget)」按钮，失败给出可复制的 `winget install --id Gyan.FFmpeg -e`。
+  > 该弹窗现在住在 `tui/modals_install.py`，测试要 patch **使用点**：`patch('tui.modals_install.auto_install_supported')`；
+  > patch `tui.app.auto_install_supported` 只影响 app 自己的流程，不会再影响弹窗。
 - Linux / macOS：不显示自动安装按钮，改展示 `pc.ffmpeg_install_hint()` 的可复制命令（brew / apt / dnf / pacman）+ `FFMPEG_PATH` 说明；阶段文案用「正在安装 FFmpeg…」。
 - 更新：`_apply_now()` 在 `pc.auto_update_supported()` 为 False 时**不调** `updater.apply_update()`，只打开 Release 页面并提示手动下载。
 

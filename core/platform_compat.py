@@ -85,7 +85,7 @@ def is_posix() -> bool:
 
 def auto_update_supported() -> bool:
     """
-    是否支持应用内自动更新（下载 + 静默安装 + 重启）
+    是否支持应用内自动更新（下载 + 安装 / 覆盖 + 重启）
 
     更新脚本依赖 PowerShell，目前仅 Windows 实现；Linux/macOS 只提示
     手动下载 Release 包。

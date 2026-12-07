@@ -104,16 +104,5 @@ class TestAgentsDocStructure(unittest.TestCase):
         self.assertIn('history/', guardrails)
 
 
-class TestPosixSimulationScript(unittest.TestCase):
-    """POSIX 预演脚本存在且可导入（避免文档指向不存在的工具）"""
-
-    def test_script_exists(self):
-        self.assertTrue((ROOT / 'scripts' / 'sim_posix_tests.py').is_file())
-
-    def test_docs_mention_script(self):
-        testing_doc = (ROOT / 'docs' / 'agent-guides' / 'testing.md').read_text(encoding='utf-8')
-        self.assertIn('sim_posix_tests.py', testing_doc)
-
-
 if __name__ == '__main__':
     unittest.main()

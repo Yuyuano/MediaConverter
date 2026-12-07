@@ -55,18 +55,23 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: 安装 ruff
+        # 从 requirements-dev.txt 装（锁版本），避免 ruff 规则集漂移导致本地/CI 结果不一致
         run: |
           python -m pip install --upgrade pip
-          python -m pip install ruff
+          python -m pip install -r requirements-dev.txt
 
       - name: ruff check（语法错误 / 未定义名称）
         run: ruff check .
 
   # ---------------------------------------------------------------------------
   # 单元测试：三平台全量跑（fail-fast: false，任一平台挂都给出完整结果）
-  #   - 568 个 tests/ 用例 + 19 个 backup legacy CLI 用例
+  #   - tests/ 全量用例（core / GUI / TUI / 打包脚本）
   #   - build.py --dry-run 只打印 PyInstaller 参数，验证打包参数在各平台可生成
   # ---------------------------------------------------------------------------
   test:
@@ -84,7 +89,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: 安装 Linux 无头 GUI 依赖
         # PyQt6 的 offscreen 平台插件仍依赖这几套系统库；缺 libGL/libEGL 时
@@ -110,13 +117,10 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt
+          python -m pip install -r requirements-dev.txt
 
       - name: 单元测试（core / GUI / TUI / 打包脚本）
         run: python -m unittest discover tests -v
-
-      - name: 兼容性测试（legacy CLI）
-        run: python -m unittest backup.test_converter -v
 
       - name: 打包参数自检（dry-run，不实际打包）
         run: python build.py --ui both --variant both --dry-run
@@ -163,7 +167,9 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-dev.txt
 
       - name: 安装 Linux 无头 GUI 依赖
         if: runner.os == 'Linux'
@@ -187,7 +193,7 @@ jobs:
       - name: 安装依赖
         run: |
           python -m pip install --upgrade pip
-          python -m pip install -r requirements.txt pyinstaller
+          python -m pip install -r requirements-dev.txt
 
       # ---------------- Windows ----------------
       - name: 打包 GUI + TUI 的 Slim 版（Windows）

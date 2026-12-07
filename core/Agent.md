@@ -12,13 +12,17 @@
 | `probe.py` | ffprobe 探测（`-of json`），`_info_cache` 去重 |
 | `command_builder.py` | FFmpeg 参数构建（视频/音频/图片/GIF/流复制/GPU），无状态 |
 | `progress_parser.py` | `time=` 解析与 ETA（微秒字段 `rjust(6,'0')`，小时用 `divmod(x, 3600)`） |
-| `queue.py` | 批量队列（ThreadPoolExecutor），结果按提交顺序返回 |
+| `queue.py` | 批量队列（ThreadPoolExecutor），结果按提交顺序返回；支持暂停 / 恢复与任务重排 |
 | `history.py` | 历史记录，按「文件 + 目标格式」去重，原子写 |
-| `options.py` | `ConvertOptions` 校验（codec/preset/码率/时间/尺寸） |
+| `presets.py` | 参数预设方案：保存 / 覆盖 / 按媒体类型筛选 / 导入导出（`history/presets.json`） |
+| `options.py` | `ConvertOptions` 校验（codec/preset/码率/时间/尺寸/码率控制/lookahead）。**`RATE_CONTROLS` / `MAX_LOOKAHEAD` 是 GUI 与 TUI 选项的唯一来源**，界面层不要各写一份字面量 |
+| `options_builder.py` | `merge_options(baseline, override)`：把 `get_default_opts()` 的格式基线合并到界面值上（界面值等于 `ConvertOptions()` 默认值时采用基线）。GUI 单文件页 / 批量 / TUI 三条路径**必须**都经过它，否则同一文件转出的结果会不一致 |
+| `target_size.py` | 智能压缩：`target_size_to_bitrate()` 按目标大小反推视频码率（纯逻辑，GUI / TUI 共用） |
 | `validators.py` | extra_args 白名单、输出目录穿越校验、`parse_size` |
 | `constants.py` | 扩展名集合、`APP_VERSION`（唯一版本来源）、默认编码参数、超时 |
 | `ffmpeg.py` / `ffmpeg_setup.py` | FFmpeg 探测 + GPU 检测 / 安装提示，见 `docs/agent-guides/ffmpeg-and-gpu.md` |
-| `updater.py` | 更新检查 / 下载 / 更新器脚本；**非 Windows 只提示手动下载** |
+| `updater.py` | 更新检查 / 资产选择 / 下载 / **SHA256 校验编排** / 设置持久化；**非 Windows 只提示手动下载** |
+| `updater_script.py` | 更新器 PowerShell 模板 + 脚本生成 / 拉起（含 zip-slip 防护）；由 `updater.py` re-export |
 
 ## converter.py 关键机制（改前必看）
 
@@ -61,11 +65,15 @@
 - `_tasks_lock` 保护 `self.tasks` 增删；结果经 `results_map[task.id]` 按提交顺序返回。
 - `_do_convert` 除 `OSError/ValueError/RuntimeError/SubprocessError` 外还要捕获 `TypeError`。
 - 取消用 `threading.Event`（跨线程可靠），`cancel()` 会调用 `converter.cleanup()`。
+- **暂停 / 恢复**：`_resume_event` 置位 = 运行；`pause()` 只阻止**未开始**任务，正在转换的任务继续完成。`cancel()` 会同时置位 `_resume_event` 唤醒等待线程，避免取消后线程卡死。
+- **重排**：`move_task(task_id, offset)` / `set_order(ids)` 只调整 `self.tasks` 顺序，必须在 `process()` 提交前调用；`process()` 内部已快照任务列表。
 
 ## history / options / validators
 
 - `HistoryManager` 按**文件 + 目标格式**去重；历史在 `history/history.json`；写入用 `tempfile.mkstemp` + `os.replace` 原子替换；损坏 JSON 回退空列表（捕获 `JSONDecodeError/OSError/KeyError/AttributeError`）。
 - `fps` 是 `Optional[float]`（支持 `29.97`）；`crop_*` 默认 `None`；`__post_init__` 校验质量、fps、codec、preset、音频编码、码率与时间格式、尺寸非负。
+- `rate_control` 只接受 `vbr / cbr / cq / cqp`（`auto` / 空转 `None`）；`lookahead` 为 0-250 的整数，越界自动收敛。两者由 `CommandBuilder` 按硬件家族映射，未知厂商静默忽略。
+- `presets.py` 只保存 `ConvertOptions` 已知字段（空值 / `None` 不下发）；同名 + 同媒体类型覆盖，导入按同名覆盖合并；JSON 损坏回退空列表。
 - `validate_output_dir()`：Windows 上把 `/` 归一成 `os.sep` 再检查 `..`（POSIX 反斜杠是合法字符，不反向归一），随后 `os.path.realpath` 展开符号链接。
 - `SAFE_FFMPEG_FLAGS`（带值）与 `SAFE_FFMPEG_BOOL_FLAGS`（`-an`/`-sn`/`-dn`）必须分开 —— bool 标志不能吃掉下一个参数；新增参数先加到白名单。
 
@@ -80,8 +88,15 @@
 - `check_for_update()` 把网络 / API / 解析错误统一转成 `UpdateCheckResult(ok=False)`，**不向 UI 抛异常**。
 - `UpdateSettings`（`history/update.json`，原子写）：`should_auto_check()` 做 24h 节流；`auto_update_supported()` 仅 Windows 为 True。
 - **非 Windows**：`should_auto_check()` 直接 False、资产匹配返回空、`build_update_script()` / `apply_update()` 抛 `UpdateError` 且**不产生 `.ps1`、不启动 PowerShell**；UI 只保留「检查更新 / 打开 Release 页面」。
-- Windows 更新器脚本由 f-string 生成：PowerShell 的 `{0}` / `{1}` 必须写成 `{{0}}` / `{{1}}`（回归测试 `test_portable_script`）；便携版覆盖时**必须排除 `history/` 与 `tmp/`**；`apply_update()` 启动分离进程后调用方要退出程序。
+- Windows 更新器脚本用 `@@TOKEN@@` 模板（`_render_script` 一次扫描替换），PowerShell 的 `{0}` / `$var` / `{}` 不需要转义；`test_portable_script` / `test_installer_script` 锁定脚本形态。
+- **显式安装**：安装版脚本**不带 `/SILENT`**，等待主进程退出后可见地拉起 Inno Setup 向导，由用户操作；安装完成后仅在程序未自行启动时补启动。
+- **便携版进度**：脚本用 Windows Forms 创建可见进度窗口，逐文件 `ZipFileExtensions::ExtractToFile` 解压覆盖并更新进度条，**必须排除 `history/` 与 `tmp/`**；不再使用 `Expand-Archive` + `robocopy`。
+- `apply_update()` 启动分离进程后调用方要退出程序；脚本窗口依赖 WinForms，`CREATE_NO_WINDOW` 只隐藏控制台，不影响 GUI 窗口。
 
-## backup/（legacy，冻结勿扩展）
+## 验证与安全（更新包）
 
-`backup/converter.py` 是旧 CLI（含 19 个测试）。只做兼容性修补：日志目录在非 Windows 落项目内 `history/FFmpegConverter`，`CREATE_NO_WINDOW` 用 `getattr(..., 0)` 兜底。**不要在此新增功能**。
+- **校验值来源**：Release 的 `SHA256SUMS-<tag>.txt` 资产（由 `release.yml` 生成）+ GitHub API 资产 `digest` 字段，二者取其一。
+- **fail-closed**：下载后与安装前各校验一次 SHA256；校验不通过或拿不到期望值时**拒绝安装**，不做"没有哈希就放行"。
+- **缓存复用也要校验**：`UpdateSettings.existing_download()` 命中缓存后必须重算哈希，防止 `tmp/updates/` 被本地替换。
+- **zip-slip 防护**：便携版解压前逐条校验 entry 规范化后仍位于程序目录内，拒绝 `..` / 绝对路径 / 盘符 entry。
+- 相关代码：脚本模板与执行在 `core/updater_script.py`，网络与校验编排在 `core/updater.py`。
