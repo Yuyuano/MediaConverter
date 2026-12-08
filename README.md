@@ -3,12 +3,12 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
-![Version](https://img.shields.io/badge/version-5.6.3-green.svg)
+![Version](https://img.shields.io/badge/version-5.6.4-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.6.3** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.6.4** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -122,11 +122,11 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 
 侧边栏左下角的「**关于**」按钮（或按 `F1`）会打开关于界面：显示作者 **遇缘**、当前版本与**构建类型**（GUI / TUI × Full / Slim，安装版 / 便携版 / 源码运行）、仓库地址与 **GPLv3** 许可信息，并提供**更新设置**（自动检查、自动下载、是否改为用浏览器打开下载页）。
 
-- **自动检查**：默认**开启**，启动后自动查询 GitHub Release 的最新版本；同一台机器 **24 小时内最多检查一次**（节流），开关与检查记录保存在程序目录的 `history/update.json`；
+- **自动检查**：默认**开启**，**每次启动程序都会查询一次** GitHub Release 的最新版本；开关、上次检查时间与已下载记录保存在程序目录的 `history/update.json`；
 - **更新提醒**：发现新版本时弹窗提供三个选项 —— **立即更新** / **下次再说** / **不再提醒**（「不再提醒」只忽略当前版本，后续版本仍会提示）；
 - **完整性校验**：更新包下载完成后按 **SHA256** 校验（校验值取自 Release 资产的 `digest` 字段，或随 Release 发布的 `SHA256SUMS.txt`）；**校验不通过或拿不到可信校验值时一律拒绝安装**，缓存复用与安装前还会各复核一次；
-- **安装版（setup.exe）**：下载对应的 `*-setup.exe`，退出程序后**拉起可见的安装向导**，由用户点击完成安装（不再静默安装），安装完成后重新启动；
-- **便携版（zip）**：下载对应的 `*-<full|slim>.zip`，由程序生成的 **PowerShell 更新器**等待主进程退出后，在**可见进度窗口**中逐文件解压覆盖程序目录（**保留 `history/` 与 `tmp/`**），随后重新启动新版本；
+- **安装版（setup.exe）**：下载对应的 `*-setup.exe`，退出程序后**拉起可见的安装向导**（用 `/DIR` 钉住当前安装目录），装完校验主程序确实被替换后重启；用户取消或安装失败时自动重新启动原版本；
+- **便携版（zip）**：下载对应的 `*-<full|slim>.zip`，由程序生成的 **PowerShell 更新器**等待主进程退出后，先解压到 `tmp/updater-stage` 校验、再逐文件备份换入（失败自动回滚），**保留 `history/` 与 `tmp/`**，随后重新启动新版本；
 - **源码运行**：不替换本地文件，直接打开 GitHub Release 页面，由用户自行 `git pull`；
 - 默认**自动下载**更新包，也可在关于界面关闭；下载缓存位于 `tmp/updates/`，更新完成后自动清理；
 - **Linux / macOS**：程序内的自动更新（下载 + 安装 + 重启）依赖 PowerShell 更新器，**仅 Windows 实现**。

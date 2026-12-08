@@ -196,6 +196,11 @@ def detached_kwargs() -> Dict[str, object]:
     Windows 用 ``DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP``；
     POSIX 用 ``start_new_session=True``。
 
+    Note:
+        仅适用于打开文件管理器一类的 GUI / 短命进程。**PowerShell 不能用它**：
+        带 ``DETACHED_PROCESS`` 启动的 ``powershell.exe`` 会立刻以退出码 0
+        静默退出（见 :func:`updater_launch_kwargs`）。
+
     Returns:
         Dict[str, object]: Popen 关键字参数
     """
@@ -205,6 +210,32 @@ def detached_kwargs() -> Dict[str, object]:
         flags |= getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
         return {'creationflags': flags} if flags else {}
     return {'start_new_session': True}
+
+
+def updater_launch_kwargs() -> Dict[str, object]:
+    """
+    启动更新器（PowerShell）进程的 Popen 关键字参数
+
+    更新器虽然要弹出 WinForms 进度窗口，但本身是 PowerShell（控制台程序）：
+    必须给它一个**存在但不可见**的控制台，因此用
+    ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP``。
+
+    **绝不能加 ``DETACHED_PROCESS``**：实测（Windows 10/11，Windows PowerShell
+    5.1 与 PowerShell 7）带 ``DETACHED_PROCESS`` 启动的 PowerShell 会在启动阶段
+    直接以退出码 0 静默退出——脚本一行都不执行、不写日志、不弹窗口，最终表现为
+    「主程序关闭后更新器根本没出现，也没更新」。``CREATE_NO_WINDOW`` 只隐藏控制台
+    窗口，不影响脚本里 ``Form.Show()`` 弹出的 GUI 窗口，且子进程拥有独立控制台，
+    父进程退出后仍会继续运行。
+
+    Returns:
+        Dict[str, object]: Popen 关键字参数（非 Windows 为空字典）
+    """
+    if not IS_WINDOWS:
+        return {}
+    flags = 0
+    flags |= getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    flags |= getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    return {'creationflags': flags} if flags else {}
 
 
 def decode_console_output(data: bytes) -> str:

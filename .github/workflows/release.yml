@@ -453,6 +453,19 @@ jobs:
             echo "::error::SHA256SUMS.txt 生成失败，客户端将无法校验更新包"
             exit 1
           fi
+          # 断言每个发布资产都能在 SHA256SUMS.txt 里查到：客户端校验是 fail-closed
+          # 的（拿不到校验值就拒绝安装），漏一条等于该变体的自动更新全部失效。
+          declare -a sums_missing=()
+          for p in "${files[@]}"; do
+            name="$(basename "$p")"
+            if ! awk -v want="$name" '{ f=$2; sub(/^\*/,"",f); sub(/\r$/,"",f); if (f==want) { found=1 } } END { exit(found?0:1) }' "$sums_file"; then
+              sums_missing+=("$name")
+            fi
+          done
+          if [ ${#sums_missing[@]} -ne 0 ]; then
+            echo "::error::SHA256SUMS.txt 缺少以下资产的校验值，客户端会拒绝安装: ${sums_missing[*]}"
+            exit 1
+          fi
           files+=("$sums_file")
           count=${#files[@]}
 

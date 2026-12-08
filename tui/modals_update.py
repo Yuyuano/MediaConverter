@@ -456,6 +456,21 @@ class UpdateModal(ModalScreen[None]):
             or not _auto_update_supported()
         )
 
+    def _task_in_progress(self) -> bool:
+        """App 是否正在转换 / 拼接 / 安装 FFmpeg
+
+        这些任务的线程不是 daemon：直接 ``exit`` 时解释器会 join 它们，主进程
+        迟迟不退出，更新器只能一直显示「等待主程序退出…」。
+
+        Returns:
+            bool: True 表示有任务在进行，应拒绝立即更新
+        """
+        app = self.app
+        return bool(
+            getattr(app, '_busy', False)
+            or getattr(app, '_installing_ffmpeg', False)
+        )
+
     def _maybe_auto_download(self) -> None:
         """默认设置下打开即后台下载；已有下载包直接复用"""
         if self._applying or self._decided:
@@ -702,6 +717,21 @@ class UpdateModal(ModalScreen[None]):
                     severity='warning',
                     title=t('更新', 'Updates'),
                 )
+            return
+        if self._task_in_progress():
+            # 转换 / 拼接 / 安装 FFmpeg 期间退出会让更新器长时间停在「等待主程序
+            # 退出」，甚至等转换线程收尾；这里直接拦截，提示用户先结束任务。
+            self._set_status(t(
+                '任务进行中，结束后才能更新（更新器需要主程序先退出）。',
+                'A task is running; finish or cancel it before updating '
+                '(the updater waits for the app to exit).',
+            ))
+            self.notify(
+                t('转换或安装任务进行中，请结束后再更新',
+                  'A conversion or install task is running; update after it finishes'),
+                severity='warning',
+                title=t('更新', 'Updates'),
+            )
             return
         self._applying = True
         self._decided = True

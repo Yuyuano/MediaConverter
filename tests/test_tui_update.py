@@ -463,6 +463,33 @@ class TestUpdateModalActions(_UpdateCase):
                 self.assertTrue(quit_mock.called)
                 self.assertEqual(settings.downloaded_version, '5.7.0')
 
+    async def test_apply_blocked_while_conversion_running(self):
+        """转换 / 安装任务进行中不得启动更新器：主进程被线程拖住会空等。"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=False)
+        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package.write_bytes(b'zip')
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                app.push_screen(modal)
+                await pilot.pause()
+                modal._package_path = package
+                app._busy = True
+                try:
+                    with patch('core.updater.apply_update') as apply_mock, \
+                            patch.object(app, 'exit') as quit_mock, \
+                            patch.object(modal, 'notify') as notify:
+                        modal._apply_now()
+                        await pilot.pause()
+                    self.assertFalse(apply_mock.called, '任务进行中不得启动更新器')
+                    self.assertFalse(quit_mock.called, '任务进行中不得退出 App')
+                    self.assertTrue(notify.called, '应提示用户先结束任务')
+                    status = str(modal.query_one('#update-package', Static).content)
+                    self.assertIn('任务进行中', status)
+                    self.assertFalse(modal._applying)
+                finally:
+                    app._busy = False
+
     async def test_auto_download_reuses_existing_package(self):
         """已有下载包时打开即复用，不再下载"""
         settings = _settings(self.tmp, auto_check=False, auto_download=True)
@@ -509,6 +536,15 @@ class TestAutoUpdateCheck(_UpdateCase):
                 await pilot.pause()
                 self.assertFalse(check.called)
                 self.assertNotIsInstance(app.screen, UpdateModal)
+
+    async def test_auto_check_runs_even_if_checked_recently(self):
+        """每次启动都检查：last_check 很近也不阻止（不再做 24h 节流）"""
+        settings = _settings(self.tmp, auto_check=True, last_check=1_800_000_000.0)
+        with windows_platform(), patch.dict(os.environ, {UPDATE_ENV: '0'}), \
+                patch('core.updater.check_for_update', return_value=_latest_result()) as check:
+            async with _app(settings) as (app, pilot):
+                checked = await _wait_until(pilot, lambda: check.called)
+                self.assertTrue(checked, '最近检查过也必须再次检查')
 
     async def test_auto_check_busy_degrades_to_notify(self):
         """忙碌时自动检查只 notify，不打断当前流程"""

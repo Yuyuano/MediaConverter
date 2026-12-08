@@ -748,7 +748,7 @@ class MediaConverterTUI(App):
     # ---------------- 自动检查更新 ----------------
 
     def _maybe_auto_check_update(self) -> None:
-        """初始化完成后按「设置开关 + 24h 节流」静默检查更新（每会话一次）"""
+        """初始化完成后按「平台支持 + 设置开关」静默检查更新（每次启动一次）"""
         if self._auto_check_started:
             return
         if not updater.should_auto_check(self._update_settings):

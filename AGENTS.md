@@ -26,7 +26,7 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 .venv\Scripts\python build_installer.py       # 仅 Windows：Inno Setup 安装包
 
 # 发版（版本号唯一来源：core/constants.py 的 APP_VERSION；tag 必须等于 v<APP_VERSION>，否则 release.yml 在构建前直接失败）
-git tag v5.6.3 && git push origin v5.6.3
+git tag v5.6.4 && git push origin v5.6.4
 ```
 
 POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS dmg 见打包指南。

@@ -18,6 +18,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from core import updater  # noqa: E402
+from core import updater_script  # noqa: E402
 from core.constants import APP_VERSION  # noqa: E402
 from platform_fixtures import WindowsBehaviorMixin  # noqa: E402
 
@@ -276,16 +277,17 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
         self.assertTrue(settings.auto_check)
         self.assertEqual(settings.ignored_version, '')
 
-    def test_auto_check_throttle(self):
+    def test_should_auto_check_every_launch(self):
+        """每次启动都检查一次：最近刚查过也不阻止（不再做 24h 节流）。"""
         settings = updater.UpdateSettings.load(self.path)
-        now = 1_800_000_000.0
-        self.assertTrue(settings.should_auto_check(now))
-        settings.last_check = now - 3600
-        self.assertFalse(settings.should_auto_check(now))
-        settings.last_check = now - updater.CHECK_INTERVAL_SECONDS - 1
-        self.assertTrue(settings.should_auto_check(now))
+        settings.last_check = 1_800_000_000.0      # 假装刚检查过
+        self.assertTrue(settings.should_auto_check())
+        with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}):
+            self.assertTrue(updater.should_auto_check(settings))
         settings.auto_check = False
-        self.assertFalse(settings.should_auto_check(now))
+        self.assertFalse(settings.should_auto_check())
+        with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}):
+            self.assertFalse(updater.should_auto_check(settings))
 
     def test_mark_checked_persists(self):
         settings = updater.UpdateSettings.load(self.path)
@@ -315,11 +317,11 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
     def test_should_auto_check_env_gate(self):
         settings = updater.UpdateSettings.load(self.path)
         with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}):
-            self.assertTrue(updater.should_auto_check(settings, now=1_800_000_000.0))
+            self.assertTrue(updater.should_auto_check(settings))
         with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': '1'}):
-            self.assertFalse(updater.should_auto_check(settings, now=1_800_000_000.0))
+            self.assertFalse(updater.should_auto_check(settings))
         with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': '0'}):
-            self.assertTrue(updater.should_auto_check(settings, now=1_800_000_000.0))
+            self.assertTrue(updater.should_auto_check(settings))
 
 
 class TestAssetSelection(WindowsBehaviorMixin, unittest.TestCase):
@@ -576,7 +578,7 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
             script = updater.build_update_script(
                 self.package, self.build, wait_pid=1234)
-        # 可见进度窗口：逐文件解压覆盖，而不是无窗口 Expand-Archive + robocopy
+        # 可见进度窗口：先解压到暂存目录，而不是无窗口 Expand-Archive + robocopy
         self.assertIn('System.Windows.Forms.ProgressBar', script)
         self.assertIn('ZipFileExtensions]::ExtractToFile', script)
         self.assertIn('history', script)
@@ -591,6 +593,42 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         self.assertIn('IsPathRooted', script)
         self.assertIn('跳过越界条目', script)
 
+    def test_portable_script_stages_then_swaps_with_rollback(self):
+        """便携版：解压到 tmp\\updater-stage → 校验主程序 → 备份换入 → 失败回滚。"""
+        with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
+            script = updater.build_update_script(
+                self.package, self.build, wait_pid=1)
+        self.assertIn("'tmp\\updater-stage'", script)
+        self.assertIn("'tmp\\updater-backup'", script)
+        # 解压阶段的目标必须是暂存目录，绝不是程序目录本身
+        self.assertIn('Join-Path $StageDir $relative', script)
+        self.assertNotIn('Join-Path $AppDir $relative', script.split('暂存校验')[0])
+        # 暂存里找不到主程序时拒绝覆盖（此时原目录还没动）
+        self.assertIn('更新包内缺少主程序', script)
+        # 失败回滚：新文件退回暂存、旧文件从备份恢复
+        self.assertIn('回滚', script)
+        self.assertIn('$applied', script)
+        self.assertIn('$backedUp', script)
+
+    def test_script_has_wait_timeout(self):
+        """更新器不能无限等主程序退出（TUI 转换中曾会永久卡在等待）。"""
+        with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
+            script = updater.build_update_script(
+                self.package, self.build, wait_pid=1)
+        self.assertIn(
+            f'$WaitTimeout = {updater_script.UPDATER_WAIT_TIMEOUT_SECONDS}', script)
+        self.assertIn('等待主程序退出超时', script)
+        self.assertIn('AddSeconds($WaitTimeout)', script)
+
+    def test_script_restarts_original_on_failure(self):
+        """更新失败 / 被取消时要重新拉起原版本，不能让用户面对「程序不见了」。"""
+        with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
+            script = updater.build_update_script(
+                self.package, self.build, wait_pid=1)
+        self.assertIn('Restart-AppIfNeeded', script)
+        self.assertIn('已重新启动原版本', script)
+        self.assertIn('原版本主程序不存在', script)
+
     def test_installer_script(self):
         build = _build(installed=True, program_dir=self.dir / 'MediaConverter')
         package = self.dir / 'MediaConverter-v5.7.0-full-setup.exe'
@@ -603,14 +641,44 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         self.assertIn('Start-Process -FilePath $Package', script)
         self.assertNotIn('ExtractToFile', script)
         self.assertIn('MediaConverter.exe', script)
-        self.assertIn("throw ('安装程序返回码 '", script)
+        self.assertIn('安装程序返回码', script)
         self.assertIn('Remove-Item -LiteralPath $Package', script)
+
+    def test_installer_script_pins_dir_and_verifies_install(self):
+        """安装版：/DIR 钉住当前目录 + 装完校验主程序确实被替换 + 取消要重启旧版。"""
+        build = _build(installed=True, program_dir=self.dir / 'MediaConverter')
+        package = self.dir / 'MediaConverter-v5.7.0-full-setup.exe'
+        package.write_bytes(b'exe')
+        with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
+            script = updater.build_update_script(package, build, wait_pid=42)
+        self.assertIn("'/DIR=\"' + $AppDir + '\"'", script)
+        self.assertIn('LastWriteTimeUtc', script)
+        self.assertIn('没有被更新', script)
+        self.assertIn('用户取消了安装', script)
+        self.assertIn('Restart-AppIfNeeded', script)
 
     def test_script_escapes_quotes(self):
         build = _build(program_dir=Path("C:/O'Brien/App"))
         with patch.object(updater, 'updates_dir', return_value=self.dir):
             script = updater.build_update_script(self.package, build, wait_pid=1)
         self.assertIn("O''Brien", script)
+
+    def test_fallback_exe_name_keeps_variant_suffix(self):
+        """``exe_path`` 缺省时要按 PyInstaller ``--name`` 补 ``-slim``。
+
+        否则更新后 ``Start-Process`` 指向不存在的 ``MediaConverter.exe``，
+        便携 slim 版更新完不会重启（安装版进程名探测也会永久落空）。
+        """
+        for ui, variant, expected in (
+            ('gui', 'slim', 'MediaConverter-slim.exe'),
+            ('gui', 'full', 'MediaConverter.exe'),
+            ('tui', 'slim', 'MediaConverterTUI-slim.exe'),
+            ('tui', 'full', 'MediaConverterTUI.exe'),
+        ):
+            build = _build(ui=ui, variant=variant, program_dir=self.dir / 'App')
+            with patch.object(updater, 'updates_dir', return_value=self.dir):
+                script = updater.build_update_script(self.package, build, wait_pid=1)
+            self.assertIn(expected, script, f'{ui}/{variant} 的主程序名不对')
 
     def test_source_build_rejected(self):
         with self.assertRaises(ValueError):
@@ -693,6 +761,61 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
                 updater.apply_update(package, self.build, wait_pid=1,
                                      expected_sha256='not-a-hash')
 
+    def test_apply_launch_flags_exclude_detached_process(self):
+        """回归：带 DETACHED_PROCESS 的 powershell.exe 会静默退出，更新器不执行。
+
+        实测 Windows 10/11 上 Windows PowerShell 5.1 与 PowerShell 7 都会在
+        启动阶段直接退出（退出码 0），既不写 apply_update.log 也不弹窗口，
+        最终表现为主程序关闭后什么都没发生。因此只能用 CREATE_NO_WINDOW
+        （子进程有自己的隐藏控制台），绝不能带 DETACHED_PROCESS。
+        """
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen') as popen:
+            updater.apply_update(package, self.build, wait_pid=99)
+        flags = popen.call_args.kwargs.get('creationflags', 0)
+        self.assertTrue(
+            flags & getattr(updater.subprocess, 'CREATE_NO_WINDOW', 0),
+            '更新器必须用 CREATE_NO_WINDOW 隐藏控制台（WinForms 窗口仍可见）')
+        self.assertFalse(
+            flags & getattr(updater.subprocess, 'DETACHED_PROCESS', 0),
+            'DETACHED_PROCESS 会让 powershell.exe 静默退出，更新器根本不运行')
+
+    def test_apply_raises_when_updater_dies_immediately(self):
+        """更新器一启动就退出时必须抛错，调用方不得静默退出程序。"""
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        dead = Mock()
+        dead.poll.return_value = 0
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen', return_value=dead):
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater.apply_update(package, self.build, wait_pid=99)
+        self.assertIn('立即退出', str(ctx.exception))
+
+    def test_apply_raises_when_updater_dies_during_probe(self):
+        """存活探测窗口内退出（启动慢一点的失败）同样要报错。"""
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        flaky = Mock()
+        flaky.poll.side_effect = [None, 0]
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen', return_value=flaky):
+            with self.assertRaises(updater.UpdateError):
+                updater.apply_update(package, self.build, wait_pid=99)
+
+    def test_apply_tolerates_popen_without_poll(self):
+        """Popen 替身没有可判断的退出码时按「已启动」处理（保持测试/兼容性）。"""
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        unknown = Mock()
+        unknown.poll.return_value = Mock()      # 非 int：无法判断，按存活处理
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen', return_value=unknown):
+            script_path = updater.apply_update(package, self.build, wait_pid=99)
+        self.assertTrue(script_path.is_file())
+
 
 class TestNonWindowsDegradation(unittest.TestCase):
     """非 Windows 平台降级：不自动检查、不选 Windows 安装包、不生成 / 不执行 ps1。
@@ -731,15 +854,14 @@ class TestNonWindowsDegradation(unittest.TestCase):
         self.settings.auto_check = True
         self.settings.last_check = 0.0
         with self._unsupported():
-            self.assertFalse(self.settings.should_auto_check(1_800_000_000.0))
-            self.assertFalse(
-                updater.should_auto_check(self.settings, now=1_800_000_000.0))
-        # 未发生检查 → 不能写节流时间（否则平台受限会静默吃掉一次检查窗口）
+            self.assertFalse(self.settings.should_auto_check())
+            self.assertFalse(updater.should_auto_check(self.settings))
+        # 未发生检查 → 不能写检查时间（否则平台受限会静默吃掉一次检查窗口）
         self.assertEqual(self.settings.last_check, 0.0)
 
     def test_should_auto_check_false_via_platform_compat_flag(self):
         with patch('core.platform_compat.AUTO_UPDATE_SUPPORTED', False):
-            self.assertFalse(self.settings.should_auto_check(1_800_000_000.0))
+            self.assertFalse(self.settings.should_auto_check())
 
     def test_installed_detection_ignores_windows_uninstaller(self):
         app_dir = self.dir / 'MediaConverter'

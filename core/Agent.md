@@ -86,16 +86,18 @@
 ## updater.py 要点
 
 - `check_for_update()` 把网络 / API / 解析错误统一转成 `UpdateCheckResult(ok=False)`，**不向 UI 抛异常**。
-- `UpdateSettings`（`history/update.json`，原子写）：`should_auto_check()` 做 24h 节流；`auto_update_supported()` 仅 Windows 为 True。
+- `UpdateSettings`（`history/update.json`，原子写）：`should_auto_check()` 只判「平台支持 + 开关」，**每次启动都检查一次**（不再 24h 节流；`last_check` 仅用于「关于」展示）；`auto_update_supported()` 仅 Windows 为 True。
 - **非 Windows**：`should_auto_check()` 直接 False、资产匹配返回空、`build_update_script()` / `apply_update()` 抛 `UpdateError` 且**不产生 `.ps1`、不启动 PowerShell**；UI 只保留「检查更新 / 打开 Release 页面」。
 - Windows 更新器脚本用 `@@TOKEN@@` 模板（`_render_script` 一次扫描替换），PowerShell 的 `{0}` / `$var` / `{}` 不需要转义；`test_portable_script` / `test_installer_script` 锁定脚本形态。
-- **显式安装**：安装版脚本**不带 `/SILENT`**，等待主进程退出后可见地拉起 Inno Setup 向导，由用户操作；安装完成后仅在程序未自行启动时补启动。
-- **便携版进度**：脚本用 Windows Forms 创建可见进度窗口，逐文件 `ZipFileExtensions::ExtractToFile` 解压覆盖并更新进度条，**必须排除 `history/` 与 `tmp/`**；不再使用 `Expand-Archive` + `robocopy`。
-- `apply_update()` 启动分离进程后调用方要退出程序；脚本窗口依赖 WinForms，`CREATE_NO_WINDOW` 只隐藏控制台，不影响 GUI 窗口。
+- **显式安装**：安装版脚本**不带 `/SILENT`**，等待主进程退出后可见地拉起 Inno Setup 向导（带 `/DIR="<AppDir>"` 钉住当前目录），装完以主程序 `LastWriteTimeUtc` 是否前进校验「确实装到了本目录」；用户取消（Inno 返回 2）或安装失败一律 `throw`，由模板 catch 重新启动原版本，不会让用户面对「程序不见了」。
+- **便携版暂存 + 回滚**：脚本先用 Windows Forms 可见窗口把 zip 解压到 `<AppDir>\tmp\updater-stage`（排除 `history/` 与 `tmp/`，带 zip-slip 防护），校验暂存里存在主程序后，再逐文件「备份到 `tmp\updater-backup` → 换入」；任何一步失败按备份回滚，**绝不出现「新 DLL + 旧 exe」的半更新目录**。成功后清理暂存 / 备份并启动新版。
+- **等待超时**：更新器等待主程序退出的上限是 `UPDATER_WAIT_TIMEOUT_SECONDS`（180s），超时就取消更新并关窗，不会永久停在「等待主程序退出…」。
+- `apply_update()` 用 `platform_compat.updater_launch_kwargs()`（`CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP`）拉起更新器，写脚本 + 启动成功后调用方才退出程序。**禁用 `DETACHED_PROCESS`**：实测（PowerShell 5.1 / 7）带它的 `powershell.exe` 会在启动阶段以退出码 0 静默退出，脚本一行都不执行、不写日志也不弹窗，表现为「主程序关了却没更新」。`CREATE_NO_WINDOW` 只隐藏控制台，不影响脚本里的 WinForms 窗口。启动后有 0.8s 存活探测（`_updater_survived_startup`），起不来抛 `UpdateError`，UI 此时**不得**退出程序。
+- **TUI 忙碌闸门**：转换 / 拼接 / 安装 FFmpeg 期间「立即更新」被 `UpdateModal._task_in_progress()` 拦截并提示，避免主进程被非 daemon 线程拖住、更新器空等。
 
 ## 验证与安全（更新包）
 
-- **校验值来源**：Release 的 `SHA256SUMS-<tag>.txt` 资产（由 `release.yml` 生成）+ GitHub API 资产 `digest` 字段，二者取其一。
+- **校验值来源**：Release 里的 `SHA256SUMS.txt` 资产（由 `release.yml` 生成，按文件名查表）+ GitHub API 资产 `digest` 字段，二者取其一。
 - **fail-closed**：下载后与安装前各校验一次 SHA256；校验不通过或拿不到期望值时**拒绝安装**，不做"没有哈希就放行"。
 - **缓存复用也要校验**：`UpdateSettings.existing_download()` 命中缓存后必须重算哈希，防止 `tmp/updates/` 被本地替换。
 - **zip-slip 防护**：便携版解压前逐条校验 entry 规范化后仍位于程序目录内，拒绝 `..` / 绝对路径 / 盘符 entry。

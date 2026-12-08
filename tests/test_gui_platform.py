@@ -26,6 +26,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt6.QtWidgets import QApplication, QMessageBox, QPushButton  # noqa: E402
 
 from core import platform_compat as pc  # noqa: E402
+from core import updater  # noqa: E402
 from gui import design as D  # noqa: E402
 from gui import theme  # noqa: E402
 from gui.dialogs.batch_dialog import _safe_name_part  # noqa: E402
@@ -172,6 +173,55 @@ class TestManualUpdateGuard(unittest.TestCase):
             MainWindow._apply_update(stub, "pkg.zip")
         apply_mock.assert_called_once()
         single_shot.assert_called_once()
+
+
+class TestStartupUpdateCheck(unittest.TestCase):
+    """启动自动检查：每次启动都查一次（不再 24 小时节流）"""
+
+    @staticmethod
+    def _stub(settings):
+        stub = SimpleNamespace(_update_settings=settings, _update_check_worker=None)
+        stub._on_update_checked = lambda result: None
+        return stub
+
+    def _settings(self, **overrides):
+        settings = updater.UpdateSettings()
+        for key, value in overrides.items():
+            setattr(settings, key, value)
+        return settings
+
+    def test_starts_check_even_if_checked_recently(self):
+        """last_check 很近（<24h）也必须发起检查。"""
+        settings = self._settings(auto_check=True, last_check=1_800_000_000.0)
+        stub = self._stub(settings)
+        worker = MagicMock()
+        worker.isRunning.return_value = False
+        with platform(windows=True), \
+                patch.object(pc, 'AUTO_UPDATE_SUPPORTED', True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}), \
+                patch('gui.main_window.UpdateCheckWorker', return_value=worker) as worker_cls:
+            MainWindow._auto_check_updates(stub)
+        worker_cls.assert_called_once()
+        worker.start.assert_called_once()
+        self.assertIs(stub._update_check_worker, worker)
+
+    def test_auto_check_off_does_not_start(self):
+        stub = self._stub(self._settings(auto_check=False, last_check=0.0))
+        with platform(windows=True), \
+                patch.object(pc, 'AUTO_UPDATE_SUPPORTED', True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}), \
+                patch('gui.main_window.UpdateCheckWorker') as worker_cls:
+            MainWindow._auto_check_updates(stub)
+        worker_cls.assert_not_called()
+
+    def test_env_gate_disables_startup_check(self):
+        stub = self._stub(self._settings(auto_check=True, last_check=0.0))
+        with platform(windows=True), \
+                patch.object(pc, 'AUTO_UPDATE_SUPPORTED', True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': '1'}), \
+                patch('gui.main_window.UpdateCheckWorker') as worker_cls:
+            MainWindow._auto_check_updates(stub)
+        worker_cls.assert_not_called()
 
 
 class TestInstallPrompt(unittest.TestCase):

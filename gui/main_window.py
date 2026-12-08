@@ -105,7 +105,7 @@ class MainWindow(QMainWindow):
         self._connect_signals()
         self._install_shortcuts()
         self._start_gpu_detect()
-        # 启动后稍等主界面稳定再静默检查更新（默认开启，24h 节流）。
+        # 启动后稍等主界面稳定再静默检查更新（默认开启，每次启动检查一次）。
         # 用带父对象的 QTimer：窗口关闭后定时器随窗口销毁，不会回调已析构的窗口。
         self._update_check_timer = QTimer(self)
         self._update_check_timer.setSingleShot(True)
@@ -407,7 +407,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _auto_check_updates(self):
-        """启动后静默检查更新：默认开启，24h 节流，失败不打扰用户。"""
+        """启动后静默检查更新：默认开启，每次启动检查一次，失败不打扰用户。"""
         if self._update_check_worker is not None and self._update_check_worker.isRunning():
             return
         if not updater.should_auto_check(self._update_settings):
@@ -423,7 +423,7 @@ class MainWindow(QMainWindow):
         if not isinstance(result, updater.UpdateCheckResult):
             return
         if not result.ok:
-            # 失败不写节流时间：下次启动会重新尝试，且不打扰用户
+            # 失败不写检查时间：下次启动会重新尝试，且不打扰用户
             logger.debug(f"自动检查更新失败: {result.error}")
             return
         self._update_settings.mark_checked()

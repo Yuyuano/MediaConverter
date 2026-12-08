@@ -15,7 +15,8 @@
     在**可见进度窗口**中等待主进程退出后逐文件解压覆盖（保留 ``history/``
     与 ``tmp/``），再重启程序；
   - **源码运行**（未冻结）：不替换文件，只提供 Release 页面。
-* 自动检查默认开启、24 小时节流；用户偏好持久化在 ``history/update.json``，
+* 自动检查默认开启，**每次启动程序检查一次**（不做 24 小时节流；``last_check``
+  只用于「关于」界面展示上次检查时间）。用户偏好持久化在 ``history/update.json``，
   GUI 与 TUI 共用同一份设置。
 * **平台降级**：更新器脚本是 PowerShell，应用内自动更新仅在 Windows 可用。
   Linux / macOS 上 ``should_auto_check()`` 恒为 False（不发网络请求）、更新包
@@ -63,7 +64,6 @@ logger = logging.getLogger('MediaConverter')
 
 REPO = f'{APP_REPO_OWNER}/{APP_REPO_NAME}'
 LATEST_RELEASE_API = f'https://api.github.com/repos/{REPO}/releases/latest'
-CHECK_INTERVAL_SECONDS = 24 * 60 * 60
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 USER_AGENT = f'MediaConverter/{APP_VERSION}'
 
@@ -325,16 +325,18 @@ def settings_path() -> Path:
     return paths.history_dir() / 'update.json'
 
 
-def should_auto_check(settings: 'UpdateSettings', now: Optional[float] = None) -> bool:
-    """是否允许自动检查更新：平台支持 + 设置开关 + 24h 节流 + 测试环境变量闸门。
+def should_auto_check(settings: 'UpdateSettings') -> bool:
+    """是否允许本次启动自动检查更新：平台支持 + 设置开关 + 测试环境变量闸门。
 
-    非 Windows 平台恒为 False（不发任何网络请求）；手动检查不受影响。
-    环境变量 ``MEDIACONVERTER_NO_UPDATE_CHECK=1`` 会关闭自动检查（测试 / CI 用）。
+    **每次启动程序都会检查一次**（不再按 24 小时节流）；``last_check`` 只用于
+    「关于」界面展示上次检查时间。非 Windows 平台恒为 False（不发任何网络
+    请求）；手动检查不受影响。环境变量
+    ``MEDIACONVERTER_NO_UPDATE_CHECK=1`` 会关闭自动检查（测试 / CI 用）。
     """
     if os.environ.get('MEDIACONVERTER_NO_UPDATE_CHECK', '').strip().lower() in (
             '1', 'true', 'yes', 'on'):
         return False
-    return settings.should_auto_check(now)
+    return settings.should_auto_check()
 
 
 def _as_bool(value: object, default: bool) -> bool:
@@ -429,18 +431,16 @@ class UpdateSettings:
                     pass
 
     # ── 行为 ──
-    def should_auto_check(self, now: Optional[float] = None) -> bool:
-        """是否满足「平台支持 + 开启自动检查 + 距上次检查满 24 小时」。
+    def should_auto_check(self) -> bool:
+        """本次启动是否自动检查更新：平台支持 + 设置开关。
 
-        非 Windows 平台（Linux / macOS）直接返回 False：既不读取
-        ``last_check``，也不会触发任何网络请求；用户仍可手动点「检查更新」。
+        每次启动都检查一次，**不再按 24 小时节流**；``last_check`` 只用于
+        「关于」界面展示。非 Windows 平台（Linux / macOS）直接返回 False：
+        不会触发任何网络请求；用户仍可手动点「检查更新」。
         """
         if not auto_update_supported():
             return False
-        if not self.auto_check:
-            return False
-        current = time.time() if now is None else float(now)
-        return (current - _as_float(self.last_check)) >= CHECK_INTERVAL_SECONDS
+        return bool(self.auto_check)
 
     def mark_checked(self, when: Optional[float] = None) -> None:
         self.last_check = time.time() if when is None else float(when)

@@ -21,7 +21,7 @@ python build.py --ui tui --variant slim --dry-run    # 只打印参数
 ## pack_release.py（发布包）
 
 ```bash
-python pack_release.py [--dist dist-release] [--version 5.6.3]
+python pack_release.py [--dist dist-release] [--version 5.6.4]
 ```
 
 - Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。
@@ -69,6 +69,8 @@ python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-ful
 | `package` | windows + ubuntu + macos（仅 main push） | Windows onedir、Linux AppImage、macOS `.app` + dmg，产物存 7 天 |
 
 `.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 zip/tar.gz/AppImage/dmg 四类资产齐全 → 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
+
+**`SHA256SUMS.txt` 硬断言**：汇总 job 在资产重命名之后生成校验文件，并逐个断言「每个 zip / setup.exe / tar.gz / AppImage / dmg 都能在文件里查到」。客户端校验是 fail-closed（拿不到校验值就拒绝安装），CI 漏传一条等于该变体的自动更新全部失效，所以这里必须 `::error::` 失败而不是告警。
 
 **Release 说明规则**：正文直接取 `CHANGELOG.md` 中该版本的段落（`### 子标题` 与列表原样保留），首行是 `# MediaConverter v<版本>`，**底部固定一行**「**完整更新日志**：<仓库>/blob/main/CHANGELOG.md」（与 v5.6.0 及更早版本一致）。因此：
 

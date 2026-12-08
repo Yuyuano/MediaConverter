@@ -72,6 +72,24 @@ class SubprocessFlagsTest(unittest.TestCase):
         with patch.object(pc, 'IS_WINDOWS', False):
             self.assertEqual(pc.detached_kwargs(), {'start_new_session': True})
 
+    def test_updater_launch_kwargs_on_windows(self):
+        """更新器必须用 CREATE_NO_WINDOW，**绝不能**带 DETACHED_PROCESS。
+
+        带 DETACHED_PROCESS 启动的 powershell.exe 会在启动阶段以退出码 0 静默
+        退出（不执行脚本、不写日志、不弹窗口），更新器等于完全失效。
+        """
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
+                patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200, create=True), \
+                patch.object(subprocess, 'DETACHED_PROCESS', 0x8, create=True):
+            flags = pc.updater_launch_kwargs()['creationflags']
+        self.assertEqual(flags, 0x08000200)
+        self.assertFalse(flags & 0x8, 'DETACHED_PROCESS 会让 PowerShell 静默退出')
+
+    def test_updater_launch_kwargs_on_posix(self):
+        with patch.object(pc, 'IS_WINDOWS', False):
+            self.assertEqual(pc.updater_launch_kwargs(), {})
+
     def test_decode_console_output(self):
         self.assertEqual(pc.decode_console_output(b'hello'), 'hello')
         self.assertEqual(pc.decode_console_output(b''), '')
