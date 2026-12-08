@@ -3,6 +3,10 @@
 锁定 WinUI 3 / Fluent 动效的数值契约：时长档位、缓动曲线、页面刷新过渡参数、
 「系统关闭动画」时的降级行为。数值来源见 ``gui/anim.py`` 模块 docstring。
 
+注意：动效总开关默认跟随系统。**Windows Server（CI runner）默认关闭「动画效果」**，
+所以行为类用例一律先 ``set_motion_enabled(True)`` 把状态钉死，只有专门验证
+系统开关语义的用例才去 patch ``pc.animations_enabled``。
+
 Qt 动画在测试里用 ``setCurrentTime()`` 手动驱动，不依赖真实事件循环。
 """
 import os
@@ -32,7 +36,8 @@ class _GuiTestBase(unittest.TestCase):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        anim.set_motion_enabled(None)
+        # 与宿主系统解耦：CI 的 Windows Server 默认不播放动画
+        anim.set_motion_enabled(True)
 
     def tearDown(self):
         anim.set_motion_enabled(None)
@@ -88,24 +93,37 @@ class TestMotionTokens(_GuiTestBase):
 class TestMotionEnabledGate(_GuiTestBase):
     """系统关闭「动画效果」时不播动画，直接落终态（WinUI 行为）。"""
 
-    def test_default_follows_platform(self):
-        self.assertTrue(anim.motion_enabled())
-        with patch.object(pc, 'animations_enabled', return_value=False):
+    def test_follows_platform_setting(self):
+        """跟随系统开关：平台允许 → 播放，平台禁止 → 不播放。"""
+        clean_env = {'MEDIACONVERTER_REDUCE_MOTION': ''}
+        with patch.object(pc, 'animations_enabled', return_value=True), \
+                patch.dict(os.environ, clean_env):
+            anim.set_motion_enabled(None)
+            self.assertTrue(anim.motion_enabled())
+        with patch.object(pc, 'animations_enabled', return_value=False), \
+                patch.dict(os.environ, clean_env):
             anim.set_motion_enabled(None)
             self.assertFalse(anim.motion_enabled())
 
     def test_env_variable_disables_motion(self):
-        with patch.dict(os.environ, {'MEDIACONVERTER_REDUCE_MOTION': '1'}):
+        with patch.object(pc, 'animations_enabled', return_value=True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_REDUCE_MOTION': '1'}):
             anim.set_motion_enabled(None)
             self.assertFalse(anim.motion_enabled())
+        with patch.object(pc, 'animations_enabled', return_value=True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_REDUCE_MOTION': ''}):
+            anim.set_motion_enabled(None)
+            self.assertTrue(anim.motion_enabled())
 
     def test_override_wins(self):
-        anim.set_motion_enabled(False)
-        self.assertFalse(anim.motion_enabled())
-        anim.set_motion_enabled(True)
-        self.assertTrue(anim.motion_enabled())
-        anim.set_motion_enabled(None)
-        self.assertTrue(anim.motion_enabled())
+        with patch.object(pc, 'animations_enabled', return_value=True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_REDUCE_MOTION': ''}):
+            anim.set_motion_enabled(False)
+            self.assertFalse(anim.motion_enabled())
+            anim.set_motion_enabled(True)
+            self.assertTrue(anim.motion_enabled())
+            anim.set_motion_enabled(None)
+            self.assertTrue(anim.motion_enabled())
 
 
 class TestAnimations(_GuiTestBase):
