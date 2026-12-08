@@ -8,6 +8,11 @@
 
 真实 ffmpeg 探测与转换在各用例里被 patch 或替换为轻量假 converter，
 因此不依赖本机是否安装 FFmpeg。
+
+性能约定（详见 ``tests/fakes.py``）：所有交互用例共享同一个 headless App
+会话（``AppHost``），用例之间由 :func:`_reset_shared_app` 复位；``async def``
+用例方法由 ``_TuiCase`` 投递到 App 所在的事件循环执行。等待一律走事件驱动
+的 :func:`tests.fakes.wait_until`，不再用固定 ``attempts × delay`` 轮询。
 """
 
 import importlib.util
@@ -43,7 +48,6 @@ from textual.widgets import (  # noqa: E402
 from core import platform_compat as pc  # noqa: E402
 from core import presets as preset_store  # noqa: E402
 from core import updater  # noqa: E402
-from core.options import ConvertOptions  # noqa: E402
 from tui import log_bridge  # noqa: E402
 from tui.app import (  # noqa: E402
     BatchModal,
@@ -57,6 +61,15 @@ from tui.app import (  # noqa: E402
 )
 from tui.i18n import configure_language, reset_language  # noqa: E402
 from platform_fixtures import windows_platform  # noqa: E402
+from tests.fakes import (  # noqa: E402
+    AppHost,
+    FakeConverter,
+    TuiAppCase,
+    close_screens,
+    restore_screen_state,
+    settle,
+    wait_until,
+)
 
 BOOTSTRAP_OK = {'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
                 'gpu_type': None, 'gpu_name': ''}
@@ -87,8 +100,55 @@ def _load_entry_module():
     return module
 
 
-class _NoUpdateCheckCase(unittest.IsolatedAsyncioTestCase):
-    """所有用例的基类：关闭自动更新检查、固定中文界面，退出时恢复环境"""
+# ==================== 共享 App 会话 ====================
+
+_HOST = AppHost(name='tui-app-tests', size=(120, 40))
+# 缺 FFmpeg 会话里 patch 出来的 mark_install_prompted（用例要断言调用参数）
+_MARKED: dict = {}
+# 「是否弹出安装询问」由用例逐条控制（同一个共享会话不能重复 patch 同一目标）
+_PROMPT_FLAG = {'prompt': True}
+
+
+def _host() -> AppHost:
+    """共享会话宿主（首次使用时启动；模块结束后由 ``tearDownModule`` 卸载）"""
+    return _HOST.start()
+
+
+@asynccontextmanager
+async def _make_default_session():
+    """挂载共享 App（bootstrap 用假结果，避免真实探测 FFmpeg）"""
+    converter = FakeConverter()
+    app = MediaConverterTUI(converter=converter)
+    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_OK)):
+        async with app.run_test(size=_HOST.size) as pilot:
+            await wait_until(pilot, lambda: app._runtime_ready)
+            yield app, pilot, converter
+
+
+@asynccontextmanager
+async def _make_missing_ffmpeg_session():
+    """挂载「本机 + 内置都没有 FFmpeg」的共享 App
+
+    询问与否由 :data:`_PROMPT_FLAG` 在用例复位时设置（session 只挂载一次，
+    不能为两种分支各挂一个——重复 patch 同一目标会互相覆盖）。
+    """
+    converter = FakeConverter()
+    converter.ffmpeg_path = None
+    app = MediaConverterTUI(converter=converter)
+    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_FAIL)), \
+            patch('tui.app.should_prompt_install',
+                  side_effect=lambda *a, **k: _PROMPT_FLAG['prompt']), \
+            patch('tui.app.mark_install_prompted') as marked:
+        _MARKED['no_ffmpeg'] = marked
+        async with app.run_test(size=_HOST.size) as pilot:
+            await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            yield app, pilot, converter
+
+
+class _TuiCase(TuiAppCase, unittest.TestCase):
+    """所有交互用例的基类：共用同一个 App 会话、关闭自动检查、固定中文界面"""
+
+    host = _HOST
 
     def setUp(self):
         self._previous_update_env = os.environ.get(UPDATE_ENV)
@@ -101,88 +161,117 @@ class _NoUpdateCheckCase(unittest.IsolatedAsyncioTestCase):
             os.environ.pop(UPDATE_ENV, None)
         else:
             os.environ[UPDATE_ENV] = self._previous_update_env
+        reset_language()
 
 
-class FakeConverter:
-    """轻量假 converter：只实现 TUI 用到的公开接口"""
+async def _reset_shared_app(session, profile: str = 'default') -> None:
+    """把共享 App 复位到刚启动时的状态（用例之间互不影响）
 
-    def __init__(self):
-        self.ffmpeg_path = 'ffmpeg.exe'
-        self.ffprobe_path = 'ffprobe.exe'
-        self.gpu_type = None
-        self.gpu_name = ''
-        self.history = SimpleNamespace(get_recent=lambda count=20: [])
-        self.callbacks = {}
-        self.cleaned = 0
-        self.convert_calls = 0
-
-    def init(self):
-        return True
-
-    def set_callbacks(self, **kwargs):
-        self.callbacks = kwargs
-
-    def reset_callbacks(self):
-        self.callbacks = {}
-
-    def cleanup(self):
-        self.cleaned += 1
-
-    def get_default_opts(self, fmt, media_type='video'):
-        return ConvertOptions()
-
-    def build_command(self, *args, **kwargs):
-        return ['ffmpeg', '-i', 'in.mp4', 'out.mkv']
-
-    def convert(self, *args, **kwargs):
-        self.convert_calls += 1
-        return True
-
-    def detect_crop(self, path):
-        return {'w': 1280, 'h': 720, 'x': 0, 'y': 0}
-
-    def get_file_summary(self, path):
-        return {
-            'valid': True, 'codec': 'h264', 'width': 1920, 'height': 1080,
-            'duration': 12.5, 'size_mb': 2.5, 'bitrate': 2_000_000, 'fps': 30.0,
-        }
+    只复位「值」与内部标志，不重建控件：重建会再次触发整棵界面样式应用，
+    正是本套测试要避免的开销。所有复位都先判断「是否真的偏离初值」——每次
+    赋值都会投递界面消息并触发 reactive 回调，整屏无脑复位反而更慢。
+    """
+    app, pilot = session.app, session.pilot
+    changed = False
+    if len(app.screen_stack) > 1:
+        await close_screens(app)
+        changed = True
+    if len(app.workers):
+        await app.workers.wait_for_complete()
+    # 用例可能替换掉的实例方法（test_concat_modal_opens_and_validates 换过 push_screen）
+    app.push_screen = session.push_screen
+    app.exit = session.exit
+    app._exit = False
+    app._busy = False
+    app._cancel_requested = False
+    app._mode = None
+    app._pending_request = None
+    app._batch_total = 0
+    app._batch_done = 0
+    app._batch_queue = None
+    app._batch_paused = False
+    app._installing_ffmpeg = False
+    app._file_info = {}
+    app._notified_versions.clear()
+    # 自动检查更新在共享会话里已由模块开头付过一次；用例之间不再触发真实网络
+    app._auto_check_started = True
+    app._set_running(False)
+    if app._media_type != 'video' or not app.query_one('#video-params').display:
+        app._apply_media_type('video')
+        changed = True
+    changed = restore_screen_state(session.snapshot) or changed
+    tabs = app.query_one('#tabs', TabbedContent)
+    if tabs.active != 'pane-log':
+        tabs.active = 'pane-log'
+        changed = True
+    sidebar = app.query_one('#sidebar')
+    if sidebar.scroll_offset.y or sidebar.scroll_target_y:
+        sidebar.scroll_home(animate=False)
+        # 滚动位置变了必须真的刷一次布局，否则下一用例读到的 region 仍是旧滚动坐标
+        await pilot.pause()
+        changed = True
+    filter_input = app.query_one('#filter', Input)
+    if filter_input.value:
+        filter_input.value = ''
+        changed = True
+    log = app.query_one('#log', RichLog)
+    if log.lines:
+        log.clear()
+        changed = True
+    session.converter.history = session.history
+    session.converter.cleaned = 0
+    session.converter.convert_calls = 0
+    if app._rows or app.query_one('#results', DataTable).rows:
+        app._load_history_rows()
+        changed = True
+    if app.theme != session.theme:
+        app.theme = session.theme
+        changed = True
+    app._refresh_theme_label()
+    app._mounted = True
+    if profile == 'no_ffmpeg':
+        app._runtime_ready = False
+        _MARKED['no_ffmpeg'].reset_mock()
+        app._maybe_prompt_install()
+        if _PROMPT_FLAG['prompt']:
+            await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+        else:
+            await wait_until(pilot, lambda: not isinstance(app.screen, InstallFFmpegModal))
+        changed = True
+    else:
+        app._runtime_ready = True
+    if changed:
+        await settle(pilot)
 
 
 @asynccontextmanager
 async def _app(size=(120, 40)):
-    """启动 headless App（bootstrap 用假结果，避免真实探测 FFmpeg）"""
-    converter = FakeConverter()
-    app = MediaConverterTUI(converter=converter)
-    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_OK)):
-        async with app.run_test(size=size) as pilot:
-            await pilot.pause()
-            yield app, pilot, converter
+    """进入共享默认会话（``size`` 仅为兼容旧调用；会话统一 120×40）"""
+    del size
+    session = await _host().acquire('default', _make_default_session)
+    # 用例代码必须跑在 App 的 contextvars 里（active_app / active_message_pump）：
+    # 否则弹窗挂载、reactive 回调里取 self.app 会抛 LookupError。
+    with session.app._context():
+        await _reset_shared_app(session)
+        yield session.app, session.pilot, session.converter
 
 
 @asynccontextmanager
 async def _app_no_ffmpeg(prompt: bool = True):
-    """启动 headless App：模拟「本机 + 内置都没有 FFmpeg」的场景"""
-    converter = FakeConverter()
-    converter.ffmpeg_path = None
-    app = MediaConverterTUI(converter=converter)
-    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_FAIL)), \
-            patch('tui.app.should_prompt_install', return_value=prompt), \
-            patch('tui.app.mark_install_prompted') as marked:
-        async with app.run_test(size=(120, 40)) as pilot:
-            await pilot.pause()
-            yield app, pilot, converter, marked
+    """进入共享「缺 FFmpeg」会话（``prompt=False`` 覆盖「不弹窗」分支）"""
+    _PROMPT_FLAG['prompt'] = prompt
+    session = await _host().acquire('no_ffmpeg', _make_missing_ffmpeg_session)
+    with session.app._context():
+        await _reset_shared_app(session, 'no_ffmpeg')
+        yield session.app, session.pilot, session.converter, _MARKED['no_ffmpeg']
 
 
-async def _wait_until(pilot, predicate, attempts=80, delay=0.05):
-    """轮询等待条件成立（跨线程投递需要事件循环转几圈）"""
-    for _ in range(attempts):
-        if predicate():
-            return True
-        await pilot.pause(delay)
-    return predicate()
+def tearDownModule():
+    """模块结束后卸载共享 App（事件循环与日志桥接不泄漏到其它测试模块）"""
+    _HOST.stop()
 
 
-class TestTuiLayout(_NoUpdateCheckCase):
+class TestTuiLayout(_TuiCase):
     """布局 = Header + 左栏配置 + 右栏(进度 + 日志/结果 TabbedContent) + Footer"""
 
     async def test_header_footer_and_body(self):
@@ -230,18 +319,20 @@ class TestTuiLayout(_NoUpdateCheckCase):
             self.assertGreaterEqual(output_dir.region.y, video.region.bottom)
             self.assertGreater(button_row.region.y, output_dir.region.y)
 
-            # 所有可见控件都必须落在侧栏宽度内（不能被右边界截断）
+            # 侧栏内所有可见控件都必须落在侧栏宽度内（不能被右边界截断）
             from textual.widgets import Select as _Select
-            for widget in list(app.query(_Select)) + list(app.query(Input)):
+            for widget in list(sidebar.query(_Select)) + list(sidebar.query(Input)):
                 if widget.display and widget.region.width > 0:
                     self.assertLessEqual(
                         widget.region.right, sidebar.region.right,
                         f'{widget.id} 超出侧栏右边界（会被截断）',
                     )
 
-            # 滚到底部后按钮可在视口内显示
+            # 滚到底部后按钮可在视口内显示（等布局刷新，而不是固定 sleep）
             sidebar.scroll_end(animate=False)
-            await pilot.pause(0.2)
+            await wait_until(
+                pilot, lambda: button_row.region.width > 0 and button_row.region.y >= 0
+                and button_row.region.bottom <= app.size.height)
             self.assertGreaterEqual(button_row.region.y, 0)
             self.assertLessEqual(button_row.region.bottom, app.size.height)
 
@@ -269,7 +360,20 @@ class TestTuiLayout(_NoUpdateCheckCase):
 
             # 音频页的标签：切到「音频」媒体类型后再检查（否则控件隐藏、区域为 0）
             app.query_one('#media-type', Select).value = 'audio'
-            await pilot.pause(0.3)
+
+            def _audio_labels_laid_out() -> bool:
+                pairs = (
+                    ('#lbl-a-audio-codec', '#a-audio-codec'),
+                    ('#lbl-a-audio-bitrate', '#a-audio-bitrate'),
+                )
+                for label_id, select_id in pairs:
+                    label = app.query_one(label_id, Label)
+                    select = app.query_one(select_id, Select)
+                    if select.region.height <= 0 or label.region.y >= select.region.y:
+                        return False
+                return True
+
+            await wait_until(pilot, _audio_labels_laid_out)
             _check_pair('#lbl-a-audio-codec', '#a-audio-codec')
             _check_pair('#lbl-a-audio-bitrate', '#a-audio-bitrate')
 
@@ -278,7 +382,10 @@ class TestTuiLayout(_NoUpdateCheckCase):
         async with _app(size=(120, 40)) as (app, pilot, _converter):
             sidebar = app.query_one('#sidebar')
             sidebar.scroll_end(animate=False)
-            await pilot.pause(0.3)
+            # 等最后一个按钮完成布局（不再固定 sleep 0.3s）
+            await wait_until(
+                pilot, lambda: app.query_one('#btn-preview', Button).region.width > 0
+                and app.query_one('#btn-preview', Button).region.bottom <= app.size.height)
             for button_id in ('#btn-convert', '#btn-cancel', '#btn-batch', '#btn-preview'):
                 button = app.query_one(button_id, Button)
                 self.assertTrue(button.display, button_id)
@@ -298,7 +405,7 @@ class TestTuiLayout(_NoUpdateCheckCase):
     async def test_runtime_ready_flag_set(self):
         """后台初始化完成后置位 runtime_ready（探测前置条件）"""
         async with _app() as (app, pilot, _converter):
-            await _wait_until(pilot, lambda: app._runtime_ready)
+            await wait_until(pilot, lambda: app._runtime_ready)
             self.assertTrue(app._runtime_ready)
 
     async def test_bindings_declared(self):
@@ -310,7 +417,7 @@ class TestTuiLayout(_NoUpdateCheckCase):
             self.assertIn(action, actions)
 
 
-class TestTuiInteractions(_NoUpdateCheckCase):
+class TestTuiInteractions(_TuiCase):
     """交互行为"""
 
     async def test_media_type_switch(self):
@@ -321,13 +428,13 @@ class TestTuiInteractions(_NoUpdateCheckCase):
             self.assertFalse(app.query_one('#audio-params').display)
 
             app.query_one('#media-type', Select).value = 'image'
-            await pilot.pause()
+            await settle(pilot)
             self.assertFalse(app.query_one('#video-params').display)
             self.assertTrue(app.query_one('#image-params').display)
             self.assertIn(app.query_one('#format', Select).value, ('jpg', 'png', 'webp', 'bmp'))
 
             app.query_one('#media-type', Select).value = 'audio'
-            await pilot.pause()
+            await settle(pilot)
             self.assertTrue(app.query_one('#audio-params').display)
             self.assertIn(app.query_one('#format', Select).value,
                           ('mp3', 'wav', 'aac', 'flac', 'ogg', 'wma', 'm4a'))
@@ -336,7 +443,7 @@ class TestTuiInteractions(_NoUpdateCheckCase):
         async with _app() as (app, pilot, _converter):
             self.assertFalse(app.query_one('#size-row').display)
             app.query_one('#resolution', Select).value = 'custom'
-            await pilot.pause()
+            await settle(pilot)
             self.assertTrue(app.query_one('#size-row').display)
 
     async def test_results_table_and_filter(self):
@@ -344,19 +451,19 @@ class TestTuiInteractions(_NoUpdateCheckCase):
             table = app.query_one('#results', DataTable)
             app._append_result('10:00:00', 'alpha.mp4', 'MP4', 'alpha_converted.mp4')
             app._append_result('10:01:00', 'beta.mp4', 'MKV', 'beta_converted.mkv')
-            await _wait_until(pilot, lambda: len(table.rows) == 2)
+            await wait_until(pilot, lambda: len(table.rows) == 2)
 
             app.query_one('#filter', Input).value = 'alpha'
-            await _wait_until(pilot, lambda: len(table.rows) == 1)
+            await wait_until(pilot, lambda: len(table.rows) == 1)
 
             app.query_one('#filter', Input).value = ''
-            await _wait_until(pilot, lambda: len(table.rows) == 2)
+            await wait_until(pilot, lambda: len(table.rows) == 2)
             self.assertEqual(len(table.rows), 2)
 
     async def test_filter_focus_action(self):
         async with _app() as (app, pilot, _converter):
             app.action_focus_filter()
-            await pilot.pause()
+            await settle(pilot)
             self.assertEqual(app.focused.id, 'filter')
             self.assertEqual(app.query_one('#tabs', TabbedContent).active, 'pane-result')
 
@@ -380,8 +487,12 @@ class TestTuiInteractions(_NoUpdateCheckCase):
             def rendered():
                 return ''.join(str(line) for line in log.lines)
 
-            await _wait_until(pilot, lambda: 'from-worker-thread-XYZ' in rendered())
-            thread.join(timeout=5)
+            await wait_until(pilot, lambda: 'from-worker-thread-XYZ' in rendered())
+            # call_from_thread 的返回值要等事件循环再转一圈才回传；这里必须在协程里
+            # 等线程自己退出，不能直接 join——join 会阻塞会话事件循环，反而让线程
+            # 卡在 future.result() 直到 join 超时。
+            await wait_until(pilot, lambda: not thread.is_alive())
+            thread.join(timeout=1)
             self.assertFalse(errors, f'工作线程投递异常: {errors}')
             self.assertIn('from-worker-thread-XYZ', rendered())
 
@@ -395,7 +506,7 @@ class TestTuiInteractions(_NoUpdateCheckCase):
                 app.query_one('#input-file', Input).value = str(source)
                 with patch('tui.app.probe_file') as probe:
                     app.action_probe()
-                    await pilot.pause()
+                    await settle(pilot)
                 self.assertFalse(probe.called)
                 self.assertEqual(app._file_info, {})
 
@@ -412,7 +523,7 @@ class TestTuiInteractions(_NoUpdateCheckCase):
                 app.query_one('#input-file', Input).value = str(source)
                 with patch('tui.app.probe_file', return_value=info):
                     app.action_probe()
-                    await _wait_until(pilot, lambda: bool(app._file_info))
+                    await wait_until(pilot, lambda: bool(app._file_info))
                 self.assertEqual(app._media_type, 'audio')
                 self.assertEqual(app._file_info.get('codec'), 'mp3')
                 self.assertIn('mp3', str(app.query_one('#file-info', Static).content))
@@ -421,11 +532,11 @@ class TestTuiInteractions(_NoUpdateCheckCase):
         async with _app() as (app, pilot, _converter):
             app.query_one('#input-file', Input).value = 'C:/definitely/missing.mp4'
             app.action_probe()
-            await pilot.pause()
+            await settle(pilot)
             self.assertEqual(app._file_info, {})
 
 
-class TestTuiFlows(_NoUpdateCheckCase):
+class TestTuiFlows(_TuiCase):
     """转换 / 批量 / 取消 / 预览 / 覆盖确认"""
 
     async def test_convert_flow(self):
@@ -436,7 +547,7 @@ class TestTuiFlows(_NoUpdateCheckCase):
                 app.query_one('#input-file', Input).value = str(source)
                 with patch('tui.app.run_conversion', return_value=True) as run:
                     app.action_convert()
-                    await _wait_until(pilot, lambda: not app._busy and run.called)
+                    await wait_until(pilot, lambda: not app._busy and run.called)
                 self.assertTrue(run.called)
                 self.assertFalse(app._busy)
                 self.assertIsNone(app._mode)
@@ -447,7 +558,7 @@ class TestTuiFlows(_NoUpdateCheckCase):
         async with _app() as (app, pilot, _converter):
             app.query_one('#input-file', Input).value = ''
             app.action_convert()
-            await pilot.pause()
+            await settle(pilot)
             self.assertFalse(app._busy)
             self.assertIsNone(app._pending_request)
 
@@ -460,7 +571,7 @@ class TestTuiFlows(_NoUpdateCheckCase):
                 app._busy = True
                 with patch('tui.app.run_conversion', return_value=True) as run:
                     app.action_convert()
-                    await pilot.pause()
+                    await settle(pilot)
                 self.assertFalse(run.called)
                 app._busy = False
 
@@ -473,11 +584,13 @@ class TestTuiFlows(_NoUpdateCheckCase):
             async with _app() as (app, pilot, _converter):
                 app.query_one('#input-file', Input).value = str(source)
                 app.action_convert()
-                await pilot.pause()
+                await wait_until(pilot, lambda: isinstance(app.screen, OverwriteModal))
+                await wait_until(
+                    pilot, lambda: app.screen.query_one('#rename', Button).region.width > 0)
                 self.assertIsInstance(app.screen, OverwriteModal)
                 with patch('tui.app.run_conversion', return_value=True) as run:
                     await pilot.click('#rename')
-                    await _wait_until(pilot, lambda: run.called)
+                    await wait_until(pilot, lambda: run.called)
                 self.assertTrue(run.called)
                 request = run.call_args.args[1]
                 self.assertTrue(request.output_file.endswith('_1.mp4'))
@@ -491,16 +604,17 @@ class TestTuiFlows(_NoUpdateCheckCase):
             async with _app() as (app, pilot, _converter):
                 app.query_one('#input-file', Input).value = str(source)
                 app.action_convert()
-                await pilot.pause()
+                await wait_until(pilot, lambda: isinstance(app.screen, OverwriteModal))
                 await pilot.press('escape')
-                await pilot.pause()
+                await wait_until(
+                    pilot, lambda: not isinstance(app.screen, OverwriteModal))
                 self.assertIsNone(app._pending_request)
                 self.assertFalse(app._busy)
 
     async def test_cancel_when_idle_does_not_cleanup(self):
         async with _app() as (app, pilot, converter):
             app.action_cancel()
-            await pilot.pause()
+            await settle(pilot)
             self.assertEqual(converter.cleaned, 0)
 
     async def test_cancel_when_busy_cleans_up_in_thread(self):
@@ -508,7 +622,7 @@ class TestTuiFlows(_NoUpdateCheckCase):
             app._busy = True
             app._mode = 'single'
             app.action_cancel()
-            await _wait_until(pilot, lambda: converter.cleaned > 0)
+            await wait_until(pilot, lambda: converter.cleaned > 0)
             self.assertGreaterEqual(converter.cleaned, 1)
             self.assertTrue(app._cancel_requested)
             app._busy = False
@@ -520,10 +634,11 @@ class TestTuiFlows(_NoUpdateCheckCase):
             async with _app() as (app, pilot, _converter):
                 app.query_one('#input-file', Input).value = str(source)
                 app.action_preview()
-                await pilot.pause()
+                await wait_until(pilot, lambda: isinstance(app.screen, CommandModal))
                 self.assertIsInstance(app.screen, CommandModal)
                 await pilot.press('escape')
-                await pilot.pause()
+                await wait_until(
+                    pilot, lambda: not isinstance(app.screen, CommandModal))
                 self.assertNotIsInstance(app.screen, CommandModal)
 
     async def test_batch_flow(self):
@@ -536,7 +651,7 @@ class TestTuiFlows(_NoUpdateCheckCase):
             async with _app() as (app, pilot, _converter):
                 with patch('tui.app.run_batch', return_value=(2, 2)) as run:
                     app._on_batch_text('\n'.join(files))
-                    await _wait_until(pilot, lambda: run.called and not app._busy)
+                    await wait_until(pilot, lambda: run.called and not app._busy)
                 self.assertTrue(run.called)
                 self.assertEqual(app._batch_total, 2)
                 self.assertFalse(app._busy)
@@ -546,7 +661,7 @@ class TestTuiFlows(_NoUpdateCheckCase):
         async with _app() as (app, pilot, _converter):
             with patch('tui.app.run_batch', return_value=(0, 0)) as run:
                 app._on_batch_text('C:/definitely/missing.mp4')
-                await pilot.pause()
+                await settle(pilot)
             self.assertFalse(run.called)
             self.assertFalse(app._busy)
 
@@ -557,38 +672,38 @@ class TestTuiFlows(_NoUpdateCheckCase):
             async with _app() as (app, pilot, _converter):
                 app.query_one('#input-file', Input).value = str(source)
                 app.action_detect_crop()
-                await _wait_until(pilot, lambda: app.query_one('#crop-w', Input).value == '1280')
+                await wait_until(pilot, lambda: app.query_one('#crop-w', Input).value == '1280')
                 self.assertEqual(app.query_one('#crop-w', Input).value, '1280')
                 self.assertEqual(app.query_one('#crop-h', Input).value, '720')
 
     async def test_batch_modal_composes(self):
         async with _app() as (app, pilot, _converter):
             app.action_batch()
-            await pilot.pause()
+            await wait_until(pilot, lambda: isinstance(app.screen, BatchModal))
             self.assertIsInstance(app.screen, BatchModal)
             await pilot.press('escape')
-            await pilot.pause()
+            await wait_until(pilot, lambda: not isinstance(app.screen, BatchModal))
             self.assertNotIsInstance(app.screen, BatchModal)
 
     async def test_running_state_disables_buttons(self):
         async with _app() as (app, pilot, _converter):
             app._set_running(True)
-            await pilot.pause()
+            await settle(pilot)
             self.assertTrue(app.query_one('#btn-convert', Button).disabled)
             self.assertFalse(app.query_one('#btn-cancel', Button).disabled)
             app._set_running(False)
-            await pilot.pause()
+            await settle(pilot)
             self.assertFalse(app.query_one('#btn-convert', Button).disabled)
             self.assertTrue(app.query_one('#btn-cancel', Button).disabled)
 
 
-class TestTuiFfmpegSetup(_NoUpdateCheckCase):
+class TestTuiFfmpegSetup(_TuiCase):
     """FFmpeg 缺失时的检测 / 询问 / winget 安装流程"""
 
     async def test_missing_ffmpeg_prompts_install_once(self):
         """本机与内置都没有时弹一次安装询问，并先落盘「已询问」"""
         async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
-            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
             self.assertIsInstance(app.screen, InstallFFmpegModal)
             self.assertFalse(app._runtime_ready)
             self.assertIn('asked', [call.args[0] for call in marked.call_args_list])
@@ -596,9 +711,9 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
     async def test_skip_marks_skipped(self):
         """选择跳过后记录状态（只提醒一次）"""
         async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
-            await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+            await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
             await pilot.press('escape')
-            await _wait_until(
+            await wait_until(
                 pilot, lambda: 'skipped' in [call.args[0] for call in marked.call_args_list])
             self.assertIn('skipped', [call.args[0] for call in marked.call_args_list])
             self.assertFalse(app._runtime_ready)
@@ -610,12 +725,14 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
         with windows_platform(), \
                 patch('tui.modals_install.auto_install_supported', return_value=True):
             async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
-                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
                 result = dict(BOOTSTRAP_OK)
                 result['installed'] = True
                 with patch('tui.app.install_ffmpeg', return_value=result) as install:
+                    await wait_until(
+                        pilot, lambda: app.screen.query_one('#install', Button).region.width > 0)
                     await pilot.click('#install')
-                    await _wait_until(
+                    await wait_until(
                         pilot, lambda: install.called and not app._installing_ffmpeg)
                 self.assertTrue(install.called)
                 self.assertIn('install', [call.args[0] for call in marked.call_args_list])
@@ -626,19 +743,21 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
         with windows_platform(), \
                 patch('tui.modals_install.auto_install_supported', return_value=True):
             async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
-                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
                 failure = {'installed': False, 'ok': False, 'ffmpeg': None,
                            'source': None, 'gpu_type': None, 'gpu_name': ''}
                 with patch('tui.app.install_ffmpeg', return_value=failure):
+                    await wait_until(
+                        pilot, lambda: app.screen.query_one('#install', Button).region.width > 0)
                     await pilot.click('#install')
-                    await _wait_until(pilot, lambda: not app._installing_ffmpeg)
+                    await wait_until(pilot, lambda: not app._installing_ffmpeg)
                 self.assertFalse(app._installing_ffmpeg)
                 self.assertFalse(app._runtime_ready)
 
     async def test_no_prompt_when_disabled(self):
         """winget 不可用 / 已询问过时不弹窗"""
         async with _app_no_ffmpeg(prompt=False) as (app, pilot, _converter, marked):
-            await pilot.pause()
+            await settle(pilot)
             self.assertNotIsInstance(app.screen, InstallFFmpegModal)
             self.assertFalse(app._runtime_ready)
             self.assertEqual(marked.call_args_list, [])
@@ -653,7 +772,7 @@ class TestTuiFfmpegSetup(_NoUpdateCheckCase):
                 app._installing_ffmpeg = True
                 with patch('tui.app.run_conversion', return_value=True) as run:
                     app.action_convert()
-                    await pilot.pause()
+                    await settle(pilot)
                 self.assertFalse(run.called)
                 app._installing_ffmpeg = False
 
@@ -717,15 +836,16 @@ class TestTuiStdio(unittest.TestCase):
             entry._prepare_stdio()  # 不应抛异常
 
 
-class TestTuiPlatformBranches(_NoUpdateCheckCase):
+class TestTuiPlatformBranches(_TuiCase):
     """非 Windows 分支：安装提示、命令预览、ASCII 符号、构建类型"""
 
     async def test_posix_install_modal_has_no_winget_button(self):
         """Linux/macOS 询问窗不提供自动安装按钮，只展示包管理器命令"""
         with _posix(), patch.object(pc, 'package_manager', return_value='brew'):
             async with _app_no_ffmpeg() as (app, pilot, _converter, _marked):
-                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
                 modal = app.screen
+                await wait_until(pilot, lambda: modal.query_one('#skip', Button).display)
                 with self.assertRaises(NoMatches):
                     modal.query_one('#install', Button)
                 self.assertTrue(modal.query_one('#skip', Button).display)
@@ -740,9 +860,9 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
         with _posix(), patch.object(pc, 'package_manager', return_value='apt'), \
                 patch('tui.app.install_ffmpeg') as install:
             async with _app_no_ffmpeg() as (app, pilot, _converter, marked):
-                await _wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
+                await wait_until(pilot, lambda: isinstance(app.screen, InstallFFmpegModal))
                 await pilot.press('escape')
-                await _wait_until(
+                await wait_until(
                     pilot, lambda: 'skipped' in [c.args[0] for c in marked.call_args_list])
                 self.assertIn('skipped', [c.args[0] for c in marked.call_args_list])
                 self.assertFalse(install.called)
@@ -753,7 +873,7 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
             with _posix(), patch.object(pc, 'package_manager', return_value='apt'), \
                     patch('tui.app.install_ffmpeg') as install:
                 app._start_ffmpeg_install()
-                await pilot.pause()
+                await settle(pilot)
             self.assertFalse(install.called, '非 Windows 平台不得启动安装线程')
             self.assertFalse(app._installing_ffmpeg)
             rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
@@ -769,7 +889,9 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
                 app.query_one('#input-file', Input).value = str(source)
                 with _posix(), patch('tui.app.command_preview', return_value=command):
                     app.action_preview()
-                    await pilot.pause()
+                    await wait_until(pilot, lambda: isinstance(app.screen, CommandModal))
+                    await wait_until(
+                        pilot, lambda: app.screen.query_one('#cmd-text', Static).content)
                 self.assertIsInstance(app.screen, CommandModal)
                 text = str(app.screen.query_one('#cmd-text', Static).content)
                 self.assertIn("'$HOME/out.mp4'", text)
@@ -782,7 +904,7 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
             with patch.dict(os.environ, {'MEDIACONVERTER_ASCII': '1'}):
                 app._write_log_level('error', 'boom-ascii')
                 app._write_log_level('warning', 'warn-ascii')
-            await pilot.pause()
+            await settle(pilot)
             rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
             self.assertIn('x boom-ascii', rendered)
             self.assertIn('! warn-ascii', rendered)
@@ -793,7 +915,7 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
         async with _app() as (app, pilot, _converter):
             os.environ.pop('MEDIACONVERTER_ASCII', None)
             app._write_log_level('error', 'boom-default')
-            await pilot.pause()
+            await settle(pilot)
             rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
             self.assertIn('✖ boom-default', rendered)
 
@@ -819,7 +941,7 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
                 'usable': True, 'hardware_type': 'apple',
                 'hardware_name': 'Apple M2', 'encoder': 'h264_videotoolbox',
             }})
-            await pilot.pause()
+            await settle(pilot)
             rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
             self.assertIn('Apple M2', rendered)
             self.assertIn('h264_videotoolbox', rendered)
@@ -831,7 +953,7 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
                 'usable': True, 'hardware_type': 'nvidia',
                 'hardware_name': 'RTX 3060', 'encoder': 'h264_nvenc',
             }})
-            await pilot.pause()
+            await settle(pilot)
             rendered = ''.join(str(line) for line in app.query_one('#log', RichLog).lines)
             self.assertIn('GPU 加速: RTX 3060', rendered)
             self.assertNotIn('h264_nvenc', rendered)
@@ -876,7 +998,7 @@ class TestTuiPlatformBranches(_NoUpdateCheckCase):
             self.assertIn('ffmpeg.exe', MediaConverterTUI._ffmpeg_missing_text(None))
 
 
-class TestTuiNewFeatures(_NoUpdateCheckCase):
+class TestTuiNewFeatures(_TuiCase):
     """主题切换 / 历史回放 / 队列暂停恢复 / 视频拼接入口 / GPU 高级参数。"""
 
     async def test_theme_toggle_persists_and_switches(self):
@@ -886,11 +1008,11 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
                 async with _app() as (app, pilot, _converter):
                     start = app.theme
                     app.action_toggle_theme()
-                    await pilot.pause()
+                    await settle(pilot)
                     self.assertNotEqual(app.theme, start)
                     self.assertEqual(pref.read_text(encoding='utf-8'), app.theme)
                     app.action_toggle_theme()
-                    await pilot.pause()
+                    await settle(pilot)
                     self.assertEqual(app.theme, start)
 
     async def test_history_replay_restores_all_params(self):
@@ -910,11 +1032,11 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
         async with _app() as (app, pilot, converter):
             converter.history = SimpleNamespace(get_recent=lambda count=20: [record])
             app._load_history_rows()
-            await pilot.pause()
+            await settle(pilot)
             table = app.query_one('#results', DataTable)
             table.move_cursor(row=0)
             app.action_replay_history()
-            await pilot.pause()
+            await settle(pilot)
             self.assertEqual(app.query_one('#input-file', Input).value, record['file'])
             self.assertEqual(app.query_one('#format', Select).value, 'mkv')
             self.assertEqual(app.query_one('#width', Input).value, '1280')
@@ -944,11 +1066,11 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
             app._batch_queue = queue
             app._batch_paused = False
             app.action_toggle_pause()
-            await pilot.pause()
+            await settle(pilot)
             self.assertTrue(queue.paused)
             self.assertTrue(app._batch_paused)
             app.action_toggle_pause()
-            await pilot.pause()
+            await settle(pilot)
             self.assertFalse(queue.paused)
             self.assertFalse(app._batch_paused)
             app._mode = None
@@ -962,9 +1084,10 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
             second.write_bytes(b'')
             async with _app() as (app, pilot, _converter):
                 app.action_concat()
-                await pilot.pause()
-                self.assertIsInstance(app.screen, ConcatModal)
+                await wait_until(pilot, lambda: isinstance(app.screen, ConcatModal))
                 modal = app.screen
+                await wait_until(pilot, lambda: modal.query_one('#concat-copy').display)
+                self.assertIsInstance(app.screen, ConcatModal)
                 modal.query_one('#concat-inputs').text = f'{first}\n{second}'
                 modal.query_one('#concat-output').value = str(Path(tmp) / 'merged.mp4')
                 captured = []
@@ -978,9 +1101,10 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
     async def test_batch_modal_reorders_lines(self):
         async with _app() as (app, pilot, _converter):
             app.action_batch()
-            await pilot.pause()
+            await wait_until(pilot, lambda: isinstance(app.screen, BatchModal))
             modal = app.screen
             self.assertIsInstance(modal, BatchModal)
+            await wait_until(pilot, lambda: modal.query_one('#batch-input').display)
             area = modal.query_one('#batch-input')
             area.text = 'a.mp4\nb.mp4'
             area.move_cursor((0, 0))
@@ -989,7 +1113,7 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
             modal._move_line(-1)
             self.assertEqual(area.text, 'a.mp4\nb.mp4')
             await pilot.press('escape')
-            await pilot.pause()
+            await settle(pilot)
 
     async def test_preset_save_refresh_and_apply(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1002,12 +1126,12 @@ class TestTuiNewFeatures(_NoUpdateCheckCase):
                     output_format='mp4')
                 async with _app() as (app, pilot, _converter):
                     app._refresh_presets()
-                    await pilot.pause()
+                    await settle(pilot)
                     self.assertEqual(app._preset_choices[0]['name'], 'TUI预设')
                     app.query_one('#quality', Input).value = '40'
                     app.query_one('#rate-control', Select).value = ''
                     app._apply_selected_preset()
-                    await pilot.pause()
+                    await settle(pilot)
                     self.assertEqual(app.query_one('#format', Select).value, 'mp4')
                     self.assertEqual(app.query_one('#width', Input).value, '1920')
                     self.assertEqual(app.query_one('#height', Input).value, '1080')

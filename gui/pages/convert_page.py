@@ -117,6 +117,8 @@ class ConvertPage(QWidget):
         self.btn_concat.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_concat.setToolTip("把多段视频按顺序合并成一个文件")
         self.btn_concat.clicked.connect(self._open_concat)
+        # 必须挂到页头动作区，否则按钮没有父控件、界面上完全不显示（漏过一版）
+        self.header.add_action(self.btn_concat)
         if self._media_type != 'video':
             self.btn_concat.setVisible(False)
         body_layout.addWidget(self.header)

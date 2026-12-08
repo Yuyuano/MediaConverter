@@ -75,3 +75,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 ```
 
 平台分支用例用 `tests/platform_fixtures.py` 的 `windows_platform()` / `posix_platform()`；布局与 `print` 约束由 `test_tui_layers.py` 静态兜底。
+
+`test_tui_app.py` / `test_tui_update.py` 走 `tests/fakes.py` 的**共享 App 会话**（`AppHost` + `TuiAppCase`）：
+新用例继承 `_TuiCase` / `_UpdateCase`，不要自己 `run_test()`；等待用 `wait_until` / `settle`，不要固定 `pilot.pause(0.2)`。
+细节与回退预案见 [`docs/agent-guides/testing.md`](../docs/agent-guides/testing.md) 的「共享假件与共享 App 会话」。

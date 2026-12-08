@@ -52,6 +52,15 @@ class TestCommandBuilder(unittest.TestCase):
         result = self.builder.get_gpu_encoder('.webm')
         self.assertIsNone(result)
 
+    def test_get_gpu_encoder_amd(self):
+        """AMD 走 h264_amf（原实现只在 converter 侧测过，抽取后钉在这里）"""
+        self.mgr.gpu_type = 'amd'
+        self.assertEqual(self.builder.get_gpu_encoder('.mov'), 'h264_amf')
+
+    def test_get_gpu_encoder_intel(self):
+        self.mgr.gpu_type = 'intel'
+        self.assertEqual(self.builder.get_gpu_encoder('.mkv'), 'h264_qsv')
+
     def test_get_gpu_encoder_none(self):
         self.mgr.gpu_type = None
         result = self.builder.get_gpu_encoder('.mp4')

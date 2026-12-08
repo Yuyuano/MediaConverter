@@ -1,133 +1,85 @@
 import os
+import sys
+import tempfile
 import unittest
 import subprocess
-import sys
 from pathlib import Path
 from queue import Empty
 from unittest.mock import patch, MagicMock, PropertyMock
 
-from core.converter import MediaConverter
-from core.options import ConvertOptions
+sys.path.insert(0, str(Path(__file__).parent))
+
+from isolation import DataRootIsolation  # noqa: E402
+
+from core.converter import MediaConverter  # noqa: E402
+from core.options import ConvertOptions  # noqa: E402
+
+# 这些用例会经真实 HistoryManager 落盘（_run_ffmpeg 成功即 add_record），
+# 统一把运行时数据根目录钉到临时目录，避免改写项目里的 history/history.json。
+_ISOLATION = DataRootIsolation()
 
 
-class TestMediaConverterHelpers(unittest.TestCase):
+def setUpModule():
+    _ISOLATION.start()
+
+
+def tearDownModule():
+    _ISOLATION.stop()
+
+
+class TestMediaConverterDelegation(unittest.TestCase):
+    """converter → CommandBuilder / ProgressParser 的委托包装
+
+    具体逻辑（滤镜拼接、GPU 编码器选择、进度解析）在 test_command_builder.py
+    与 test_progress_parser.py 里逐条覆盖；这里只钉「包装确实转发了参数」，
+    防止抽取子模块后某一层漏接线（曾经有过一次）。
+    """
 
     def setUp(self):
         self.conv = MediaConverter()
-        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
-        self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self.conv._cmd_builder = MagicMock()
+        self.conv._progress = MagicMock()
 
-    # ── _build_filter ──
+    def test_command_builder_wrappers_forward(self):
+        opts = ConvertOptions(width=1280)
 
-    def test_build_filter_empty(self):
-        opts = ConvertOptions()
-        result = self.conv._build_filter(opts)
-        self.assertEqual(result, [])
+        self.conv._build_filter(opts)
+        self.conv._cmd_builder.build_filter.assert_called_once_with(opts)
 
-    def test_build_filter_width_only(self):
-        opts = ConvertOptions(width=1920)
-        result = self.conv._build_filter(opts)
-        self.assertEqual(result, ['-vf', 'scale=1920:-1'])
+        self.conv._get_gpu_encoder('.mp4')
+        self.conv._cmd_builder.get_gpu_encoder.assert_called_once_with('.mp4')
 
-    def test_build_filter_height_only(self):
-        opts = ConvertOptions(height=1080)
-        result = self.conv._build_filter(opts)
-        self.assertEqual(result, ['-vf', 'scale=-1:1080'])
+        self.conv._get_gpu_quality_args(23)
+        self.conv._cmd_builder.get_gpu_quality_args.assert_called_once_with(23)
 
-    def test_build_filter_both(self):
-        opts = ConvertOptions(width=1920, height=1080)
-        result = self.conv._build_filter(opts)
-        self.assertEqual(result, ['-vf', 'scale=1920:1080'])
+        self.conv._map_gpu_preset('medium')
+        self.conv._cmd_builder.map_gpu_preset.assert_called_once_with('medium')
 
-    def test_build_filter_fps_only(self):
-        opts = ConvertOptions(fps=30)
-        result = self.conv._build_filter(opts)
-        self.assertEqual(result, ['-vf', 'fps=30'])
+        self.conv._build_video_opts('.mp4', opts)
+        self.conv._cmd_builder.build_video_opts.assert_called_once_with('.mp4', opts)
 
-    def test_build_filter_combined(self):
-        opts = ConvertOptions(width=1280, height=720, fps=60)
-        result = self.conv._build_filter(opts)
-        self.assertIn('scale=1280:720', result[1])
-        self.assertIn('fps=60', result[1])
+        self.conv._build_gif_opts(opts)
+        self.conv._cmd_builder.build_gif_opts.assert_called_once_with(opts)
 
-    # ── _get_gpu_encoder ──
+        self.conv._build_audio_opts('.mp3', opts)
+        self.conv._cmd_builder.build_audio_opts.assert_called_once_with('.mp3', opts)
 
-    def test_get_gpu_encoder_nvidia_mp4(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'nvidia'
-        result = self.conv._get_gpu_encoder('.mp4')
-        self.assertEqual(result, 'h264_nvenc')
+        self.conv._build_image_opts('.jpg', opts)
+        self.conv._cmd_builder.build_image_opts.assert_called_once_with('.jpg', opts)
 
-    def test_get_gpu_encoder_amd(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'amd'
-        result = self.conv._get_gpu_encoder('.mov')
-        self.assertEqual(result, 'h264_amf')
+        self.conv._build_stream_copy_cmd(opts)
+        self.conv._cmd_builder.build_stream_copy_cmd.assert_called_once_with(opts)
 
-    def test_get_gpu_encoder_intel(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'intel'
-        result = self.conv._get_gpu_encoder('.mkv')
-        self.assertEqual(result, 'h264_qsv')
+        self.conv._build_img_to_video_cmd('in.jpg', opts, ['ffmpeg'])
+        self.conv._cmd_builder.build_img_to_video_cmd.assert_called_once_with(
+            'in.jpg', opts, ['ffmpeg'])
 
-    def test_get_gpu_encoder_unsupported_format(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'nvidia'
-        result = self.conv._get_gpu_encoder('.webm')
-        self.assertIsNone(result)
+    def test_progress_parser_wrappers_forward(self):
+        self.conv._parse_time_to_seconds('00:00:30')
+        self.conv._progress.parse_time_to_seconds.assert_called_once_with('00:00:30')
 
-    def test_get_gpu_encoder_none(self):
-        result = self.conv._get_gpu_encoder('.mp4')
-        self.assertIsNone(result)
-
-    # ── _map_gpu_preset ──
-
-    def test_map_gpu_preset_nvidia(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'nvidia'
-        self.assertEqual(self.conv._map_gpu_preset('ultrafast'), 'p1')
-        self.assertEqual(self.conv._map_gpu_preset('medium'), 'p5')
-        self.assertEqual(self.conv._map_gpu_preset('veryslow'), 'p7')
-        self.assertEqual(self.conv._map_gpu_preset('unknown'), 'p4')
-
-    def test_map_gpu_preset_non_nvidia(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'amd'
-        self.assertEqual(self.conv._map_gpu_preset('medium'), 'balanced')
-        self.conv._ffmpeg_mgr.gpu_type = 'intel'
-        self.assertEqual(self.conv._map_gpu_preset('medium'), 'medium')
-
-    # ── _get_gpu_quality_args ──
-
-    def test_gpu_quality_nvidia(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'nvidia'
-        result = self.conv._get_gpu_quality_args(23)
-        self.assertEqual(result, ['-cq', '23'])
-
-    def test_gpu_quality_amd(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'amd'
-        result = self.conv._get_gpu_quality_args(23)
-        self.assertEqual(result, ['-qp_i', '23', '-qp_p', '23'])
-
-    def test_gpu_quality_intel(self):
-        self.conv._ffmpeg_mgr.gpu_type = 'intel'
-        result = self.conv._get_gpu_quality_args(23)
-        self.assertEqual(result, ['-global_quality', '23'])
-
-    def test_gpu_quality_default(self):
-        result = self.conv._get_gpu_quality_args(23)
-        self.assertEqual(result, ['-crf', '23'])
-
-    # ── parse_ffmpeg_progress ──
-
-    def test_parse_progress(self):
-        line = 'frame=100 fps=30 time=00:00:30.50 bitrate=1000k'
-        pct = self.conv._parse_ffmpeg_progress(line, 60.0)
-        self.assertAlmostEqual(pct, 50, delta=1)
-
-    def test_parse_progress_no_duration(self):
-        line = 'frame=100 fps=30 time=00:00:30.50 bitrate=1000k'
-        pct = self.conv._parse_ffmpeg_progress(line, 0.0)
-        self.assertIsNone(pct)
-
-    def test_parse_progress_exceeds_100(self):
-        line = 'frame=999 time=02:00:00.00'
-        pct = self.conv._parse_ffmpeg_progress(line, 10.0)
-        self.assertEqual(pct, 100)
+        self.conv._parse_ffmpeg_progress('frame=1', 60.0)
+        self.conv._progress.parse_progress.assert_called_once_with('frame=1', 60.0)
 
 
 class TestMediaConverterBuildVideoOpts(unittest.TestCase):
@@ -137,14 +89,9 @@ class TestMediaConverterBuildVideoOpts(unittest.TestCase):
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
 
     # ── _build_video_opts ──
-
-    def test_video_opts_mp4_default(self):
-        opts = ConvertOptions()
-        result = self.conv._build_video_opts('.mp4', opts)
-        self.assertIn('-c:v', result)
-        self.assertIn('libx264', result)
-        self.assertIn('-c:a', result)
-        self.assertIn('aac', result)
+    # 说明：与 test_command_builder.py 完全同构的断言（mp4 默认基线 / -crf 质量）
+    # 只保留在 test_command_builder.py 一份；这里只留下 CommandBuilder 用例没覆盖
+    # 的格式与选项组合，避免同一逻辑两条用例各测一遍。
 
     def test_video_opts_webm_audio_codec(self):
         opts = ConvertOptions()
@@ -162,12 +109,6 @@ class TestMediaConverterBuildVideoOpts(unittest.TestCase):
         opts = ConvertOptions()
         result = self.conv._build_video_opts('.avi', opts)
         self.assertIn('libxvid', result)
-
-    def test_video_opts_with_quality(self):
-        opts = ConvertOptions(quality=20)
-        result = self.conv._build_video_opts('.mp4', opts)
-        self.assertIn('-crf', result)
-        self.assertIn('20', result)
 
     def test_video_opts_with_bitrate(self):
         opts = ConvertOptions(bitrate='5M')
@@ -206,23 +147,7 @@ class TestMediaConverterBuildVideoOpts(unittest.TestCase):
         self.assertIn('yuv420p', result)
 
     # ── _build_image_opts ──
-
-    def test_image_opts_jpg(self):
-        opts = ConvertOptions(quality=5)
-        result = self.conv._build_image_opts('.jpg', opts)
-        self.assertIn('-q:v', result)
-        self.assertNotIn('yuvj420p', result)
-
-    def test_image_opts_png(self):
-        opts = ConvertOptions(quality=5)
-        result = self.conv._build_image_opts('.png', opts)
-        self.assertIn('-compression_level', result)
-
-    def test_image_opts_webp(self):
-        opts = ConvertOptions(quality=85)
-        result = self.conv._build_image_opts('.webp', opts)
-        self.assertIn('-q:v', result)
-        self.assertIn('85', result)
+    # jpg / png / webp 的基线断言已在 test_command_builder.py，这里只留缩放组合。
 
     def test_image_opts_with_resize(self):
         opts = ConvertOptions(width=800, height=600)
@@ -231,94 +156,94 @@ class TestMediaConverterBuildVideoOpts(unittest.TestCase):
 
     # ── _build_audio_opts ──
 
-    def test_audio_opts_mp3(self):
-        result = self.conv._build_audio_opts('.mp3', ConvertOptions())
-        self.assertIn('-c:a', result)
-        self.assertIn('libmp3lame', result)
-
-    def test_audio_opts_wav(self):
-        result = self.conv._build_audio_opts('.wav', ConvertOptions())
-        self.assertIn('pcm_s16le', result)
-
     def test_audio_opts_flac(self):
         result = self.conv._build_audio_opts('.flac', ConvertOptions())
         self.assertIn('flac', result)
 
-    def test_audio_opts_custom_bitrate(self):
-        opts = ConvertOptions(audio_bitrate='320k')
-        result = self.conv._build_audio_opts('.mp3', opts)
-        self.assertIn('320k', result)
-
 
 class TestMediaConverterConvert(unittest.TestCase):
+    """convert() 的模态分支
+
+    输入用临时目录里**真实存在**的文件，而不是 ``@patch('os.path.exists',
+    return_value=True)``：后者会把整个进程的文件系统判断都改成 True，既掩盖
+    「文件不存在」分支，又让用例依赖别的模块不碰 os.path。
+    """
 
     def setUp(self):
         self.conv = MediaConverter()
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
         self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-tests-')
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
+
+    def _src(self, name: str) -> str:
+        """造一个真实存在的输入文件（convert() 会先检查 os.path.exists）"""
+        path = self.workdir / name
+        path.write_bytes(b'fake-media')
+        return str(path)
+
+    def _dst(self, name: str) -> str:
+        return str(self.workdir / name)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    @patch('os.path.getsize', return_value=1024000)
-    def test_convert_video_to_video(self, mock_size, mock_exists, mock_run):
+    def test_convert_video_to_video(self, mock_run):
         opts = ConvertOptions(quality=23, preset='medium')
-        result = self.conv.convert('input.mp4', 'output.avi', opts)
+        result = self.conv.convert(self._src('input.mp4'), self._dst('output.avi'), opts)
         self.assertTrue(result)
+        self.assertIn('-c:v', mock_run.call_args[0][0])
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_image_to_image(self, mock_exists, mock_run):
+    def test_convert_image_to_image(self, mock_run):
         opts = ConvertOptions(quality=5)
-        result = self.conv.convert('input.jpg', 'output.png', opts)
+        result = self.conv.convert(self._src('input.jpg'), self._dst('output.png'), opts)
         self.assertTrue(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_video_to_image(self, mock_exists, mock_run):
+    def test_convert_video_to_image(self, mock_run):
         opts = ConvertOptions()
-        result = self.conv.convert('input.mp4', 'output.jpg', opts)
+        result = self.conv.convert(self._src('input.mp4'), self._dst('output.jpg'), opts)
         self.assertTrue(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_video_to_audio(self, mock_exists, mock_run):
+    def test_convert_video_to_audio(self, mock_run):
         opts = ConvertOptions()
-        result = self.conv.convert('input.mp4', 'output.mp3', opts)
+        result = self.conv.convert(self._src('input.mp4'), self._dst('output.mp3'), opts)
         self.assertTrue(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_audio_to_audio(self, mock_exists, mock_run):
+    def test_convert_audio_to_audio(self, mock_run):
         opts = ConvertOptions(audio_bitrate='320k')
-        result = self.conv.convert('input.wav', 'output.mp3', opts)
+        result = self.conv.convert(self._src('input.wav'), self._dst('output.mp3'), opts)
         self.assertTrue(result)
 
     def test_convert_file_not_found(self):
-        result = self.conv.convert('/nonexistent/file.mp4', '/tmp/out.mp4')
+        result = self.conv.convert(self._dst('missing.mp4'), self._dst('out.mp4'))
         self.assertFalse(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_image_to_video(self, mock_exists, mock_run):
+    def test_convert_image_to_video(self, mock_run):
         opts = ConvertOptions(trim_duration='10')
-        result = self.conv.convert('input.jpg', 'output.mp4', opts)
+        result = self.conv.convert(self._src('input.jpg'), self._dst('output.mp4'), opts)
         self.assertTrue(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_with_trim(self, mock_exists, mock_run):
+    def test_convert_with_trim(self, mock_run):
         opts = ConvertOptions(start_time='00:01:00', trim_duration='00:00:30')
-        result = self.conv.convert('input.mp4', 'output.mp4', opts)
+        result = self.conv.convert(self._src('input.mp4'), self._dst('output.mp4'), opts)
         self.assertTrue(result)
+        cmd = mock_run.call_args[0][0]
+        self.assertIn('-ss', cmd)
+        self.assertIn('-t', cmd)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_with_gpu(self, mock_exists, mock_run):
+    def test_convert_with_gpu(self, mock_run):
         self.conv._ffmpeg_mgr.gpu_type = 'nvidia'
         self.conv._ffmpeg_mgr._hwaccel = 'cuda'
         opts = ConvertOptions(use_gpu=True)
-        result = self.conv.convert('input.mp4', 'output.mp4', opts)
+        result = self.conv.convert(self._src('input.mp4'), self._dst('output.mp4'), opts)
         self.assertTrue(result)
+        self.assertIn('-hwaccel', mock_run.call_args[0][0])
 
 
 class TestMediaConverterGetDefaultOpts(unittest.TestCase):
@@ -453,8 +378,7 @@ class TestMediaConverterRunFfmpeg(unittest.TestCase):
         self.assertFalse(self.conv._active_processes)
 
     @patch('subprocess.Popen')
-    @patch('os.path.exists', return_value=True)
-    def test_convert_rejected_after_cancel_without_reset(self, mock_exists, mock_popen):
+    def test_convert_rejected_after_cancel_without_reset(self, mock_popen):
         self.conv.cleanup()
         result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions())
         self.assertFalse(result)
@@ -592,23 +516,29 @@ class TestMediaConverterConvertErrorPaths(unittest.TestCase):
         self.conv = MediaConverter()
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
         self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-tests-')
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
+
+    def _src(self, name: str) -> str:
+        path = self.workdir / name
+        path.write_bytes(b'fake-media')
+        return str(path)
 
     def test_convert_no_ffmpeg(self):
         conv = MediaConverter()
-        result = conv.convert('in.mp4', 'out.mp4', ConvertOptions())
+        result = conv.convert(self._src('in.mp4'), 'out.mp4', ConvertOptions())
         self.assertFalse(result)
 
-    @patch('os.path.exists', return_value=True)
-    def test_convert_invalid_output_dir(self, mock_exists):
+    def test_convert_invalid_output_dir(self):
         opts = ConvertOptions(output_dir='..\\..\\Windows')
-        result = self.conv.convert('in.mp4', 'out.mp4', opts)
+        result = self.conv.convert(self._src('in.mp4'), 'out.mp4', opts)
         self.assertFalse(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('os.path.exists', return_value=True)
-    def test_convert_stream_copy(self, mock_exists, mock_run):
+    def test_convert_stream_copy(self, mock_run):
         opts = ConvertOptions(stream_copy=True)
-        result = self.conv.convert('in.mp4', 'out.mp4', opts)
+        result = self.conv.convert(self._src('in.mp4'), 'out.mp4', opts)
         self.assertTrue(result)
         cmd = mock_run.call_args[0][0]
         self.assertIn('-c:v', cmd)
@@ -621,11 +551,18 @@ class TestBuildCommand(unittest.TestCase):
         self.conv = MediaConverter()
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
         self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-tests-')
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
 
-    @patch('os.path.exists', return_value=True)
-    def test_build_command_success(self, mock_exists):
+    def _src(self, name: str) -> str:
+        path = self.workdir / name
+        path.write_bytes(b'fake-media')
+        return str(path)
+
+    def test_build_command_success(self):
         opts = ConvertOptions(quality=23)
-        cmd = self.conv.build_command('in.mp4', 'out.mp4', opts)
+        cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4', opts)
         self.assertIsNotNone(cmd)
         self.assertIn('out.mp4', cmd)
 
@@ -638,37 +575,36 @@ class TestBuildCommand(unittest.TestCase):
         cmd = self.conv.build_command('/nonexistent.mp4', 'out.mp4', ConvertOptions())
         self.assertIsNone(cmd)
 
-    @patch('os.path.exists', return_value=True)
-    def test_build_command_invalid_output_dir(self, mock_exists):
+    def test_build_command_invalid_output_dir(self):
         # 用 os.path.join 构造穿越路径：POSIX 上反斜杠是合法文件名字符，
         # 硬编码 '..\\..\\Windows' 不会被判成路径穿越
         opts = ConvertOptions(output_dir=os.path.join('..', '..', 'Windows'))
-        cmd = self.conv.build_command('in.mp4', 'out.mp4', opts)
+        cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4', opts)
         self.assertIsNone(cmd)
 
-    @patch('os.path.exists', return_value=True)
-    def test_build_command_vaapi_injects_device(self, mock_exists):
+    def test_build_command_vaapi_injects_device(self):
         """Linux VAAPI：必须在 -i 之前注入 -vaapi_device，否则 FFmpeg 报无法打开设备"""
         self.conv._ffmpeg_mgr._hwaccel = 'vaapi'
         with patch('core.converter.vaapi_devices', return_value=['/dev/dri/renderD128']):
-            cmd = self.conv.build_command('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+            cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4',
+                                          ConvertOptions(use_gpu=True))
         self.assertIn('-vaapi_device', cmd)
         self.assertEqual(cmd[cmd.index('-vaapi_device') + 1], '/dev/dri/renderD128')
         self.assertLess(cmd.index('-vaapi_device'), cmd.index('-i'))
 
-    @patch('os.path.exists', return_value=True)
-    def test_build_command_vaapi_without_render_node(self, mock_exists):
+    def test_build_command_vaapi_without_render_node(self):
         """没有渲染节点时不注入设备参数（让 FFmpeg 报错并走 CPU 回退）"""
         self.conv._ffmpeg_mgr._hwaccel = 'vaapi'
         with patch('core.converter.vaapi_devices', return_value=[]):
-            cmd = self.conv.build_command('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+            cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4',
+                                          ConvertOptions(use_gpu=True))
         self.assertNotIn('-vaapi_device', cmd)
 
-    @patch('os.path.exists', return_value=True)
-    def test_build_command_cuda_has_no_vaapi_device(self, mock_exists):
+    def test_build_command_cuda_has_no_vaapi_device(self):
         """Windows / NVIDIA 路径不允许出现 VAAPI 专有参数"""
         self.conv._ffmpeg_mgr._hwaccel = 'cuda'
-        cmd = self.conv.build_command('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4',
+                                      ConvertOptions(use_gpu=True))
         self.assertNotIn('-vaapi_device', cmd)
         self.assertIn('-hwaccel', cmd)
 
@@ -889,11 +825,13 @@ class TestGpuStatusReporting(unittest.TestCase):
             usable=False, message='驱动过旧', advice='请更新驱动')
         logs = []
         self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
-        with patch('os.path.exists', return_value=True), \
-                patch('core.converter.MediaConverter.build_command', return_value=['ffmpeg']), \
-                patch('core.converter.MediaConverter._run_ffmpeg', return_value=True):
-            self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
-            self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+        with tempfile.TemporaryDirectory(prefix='mediaconverter-tests-') as tmp:
+            src = Path(tmp) / 'in.mp4'
+            src.write_bytes(b'fake-media')
+            with patch('core.converter.MediaConverter.build_command', return_value=['ffmpeg']), \
+                    patch('core.converter.MediaConverter._run_ffmpeg', return_value=True):
+                self.conv.convert(str(src), 'out.mp4', ConvertOptions(use_gpu=True))
+                self.conv.convert(str(src), 'out.mp4', ConvertOptions(use_gpu=True))
         gpu_warnings = [msg for lvl, msg in logs if lvl == 'warning' and 'GPU 加速不可用' in msg]
         self.assertEqual(len(gpu_warnings), 1, "GPU 回退提示只应出现一次，避免刷屏")
 
@@ -911,13 +849,16 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
         self.gpu_cmd = ['ffmpeg', '-y', '-hwaccel', 'qsv', '-i', 'in.mp4',
                         '-c:v', 'h264_qsv', 'out.mp4']
         self.cpu_cmd = ['ffmpeg', '-y', '-i', 'in.mp4', '-c:v', 'libx264', 'out.mp4']
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-tests-')
+        self.addCleanup(self._tmp.cleanup)
+        self.src = str(Path(self._tmp.name) / 'in.mp4')
+        Path(self.src).write_bytes(b'fake-media')
 
     def _fake_build(self, *_args, **_kwargs):
         opts = _args[2]
         return self.gpu_cmd if opts.use_gpu else self.cpu_cmd
 
-    @patch('os.path.exists', return_value=True)
-    def test_gpu_failure_retries_with_cpu(self, mock_exists):
+    def test_gpu_failure_retries_with_cpu(self):
         calls = []
 
         def fake_run(cmd, input_file, output_file, output_ext, opts,
@@ -932,7 +873,7 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
         self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
         with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
                 patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
-            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+            result = self.conv.convert(self.src, 'out.mp4', ConvertOptions(use_gpu=True))
 
         self.assertTrue(result)
         self.assertEqual(len(calls), 2)
@@ -941,8 +882,7 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
         self.assertIn('libx264', calls[1][0])
         self.assertTrue(any('自动改用 CPU' in msg for _, msg in logs))
 
-    @patch('os.path.exists', return_value=True)
-    def test_no_retry_when_gpu_not_requested(self, mock_exists):
+    def test_no_retry_when_gpu_not_requested(self):
         calls = []
 
         def fake_run(cmd, *args, **kwargs):
@@ -951,12 +891,11 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
 
         with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
                 patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
-            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=False))
+            result = self.conv.convert(self.src, 'out.mp4', ConvertOptions(use_gpu=False))
         self.assertFalse(result)
         self.assertEqual(len(calls), 1)
 
-    @patch('os.path.exists', return_value=True)
-    def test_no_retry_for_disk_or_permission_errors(self, mock_exists):
+    def test_no_retry_for_disk_or_permission_errors(self):
         calls = []
 
         def fake_run(cmd, input_file, output_file, output_ext, opts,
@@ -970,12 +909,11 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
 
         with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
                 patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
-            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+            result = self.conv.convert(self.src, 'out.mp4', ConvertOptions(use_gpu=True))
         self.assertFalse(result)
         self.assertEqual(len(calls), 1, "磁盘/权限问题换 CPU 也不会成功，不该重试")
 
-    @patch('os.path.exists', return_value=True)
-    def test_no_retry_after_cancel(self, mock_exists):
+    def test_no_retry_after_cancel(self):
         calls = []
 
         def fake_run(cmd, *args, **kwargs):
@@ -985,7 +923,7 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
 
         with patch.object(self.conv, 'build_command', side_effect=self._fake_build), \
                 patch.object(self.conv, '_run_ffmpeg', side_effect=fake_run):
-            result = self.conv.convert('in.mp4', 'out.mp4', ConvertOptions(use_gpu=True))
+            result = self.conv.convert(self.src, 'out.mp4', ConvertOptions(use_gpu=True))
         self.assertFalse(result)
         self.assertEqual(len(calls), 1)
 

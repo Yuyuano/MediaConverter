@@ -13,6 +13,11 @@
 
 所有网络 / 下载 / 安装调用全部 mock，设置文件只写用例自建的临时目录，
 不产生真实网络请求，也不写项目的 ``history/`` 与 ``tmp/``。
+
+性能约定（详见 ``tests/fakes.py``）：弹窗 / 按钮交互用例共享同一个 headless
+App 会话（``AppHost``），用例之间由 :func:`_reset_update_app` 复位；只有需要验证
+「App 启动那一刻」行为的用例（启动自动检查更新）才用 :func:`_fresh_app` 新建
+一个 App。等待走事件驱动的 :func:`tests.fakes.wait_until`，不再固定轮询。
 """
 
 import json
@@ -22,7 +27,6 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 ROOT = Path(__file__).parent.parent
@@ -34,10 +38,17 @@ from textual.widgets import Button, Static  # noqa: E402
 from core import platform_compat as pc  # noqa: E402
 from core import updater  # noqa: E402
 from core.constants import APP_REPO_URL, APP_VERSION  # noqa: E402
-from core.options import ConvertOptions  # noqa: E402
 from tui.app import AboutModal, MediaConverterTUI, UpdateModal  # noqa: E402
 from tui.i18n import configure_language, reset_language  # noqa: E402
 from platform_fixtures import windows_platform  # noqa: E402
+from tests.fakes import (  # noqa: E402
+    AppHost,
+    FakeConverter,
+    TuiAppCase,
+    close_screens,
+    settle,
+    wait_until,
+)
 
 UPDATE_ENV = 'MEDIACONVERTER_NO_UPDATE_CHECK'
 
@@ -51,32 +62,96 @@ def _posix(macos: bool = False):
         IS_LINUX=not macos,
         AUTO_UPDATE_SUPPORTED=False,
     )
+
+
 BOOTSTRAP_OK = {'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
                 'gpu_type': None, 'gpu_name': ''}
 
 
-class FakeConverter:
-    """轻量假 converter：只实现 TUI 启动与结果表用到的接口"""
+# ==================== 共享 App 会话 ====================
 
-    def __init__(self):
-        self.ffmpeg_path = 'ffmpeg.exe'
-        self.ffprobe_path = 'ffprobe.exe'
-        self.gpu_type = None
-        self.gpu_name = ''
-        self.history = SimpleNamespace(get_recent=lambda count=20: [])
-        self.callbacks = {}
+_HOST = AppHost(name='tui-update-tests', size=(120, 40))
+# 会话级临时设置：只落在临时目录，绝不读写项目的 history/update.json
+_SESSION_TMP = tempfile.TemporaryDirectory()
+_SESSION_SETTINGS = updater.UpdateSettings.load(Path(_SESSION_TMP.name) / 'update.json')
 
-    def init(self):
-        return True
 
-    def set_callbacks(self, **kwargs):
-        self.callbacks = kwargs
+def _host() -> AppHost:
+    """共享会话宿主（首次使用时启动；模块结束后由 ``tearDownModule`` 卸载）"""
+    return _HOST.start()
 
-    def cleanup(self):
-        pass
 
-    def get_default_opts(self, fmt, media_type='video'):
-        return ConvertOptions()
+@asynccontextmanager
+async def _make_session():
+    """挂载共享 App（bootstrap 用假结果，避免真实探测 FFmpeg）"""
+    converter = FakeConverter()
+    app = MediaConverterTUI(converter=converter, update_settings=_SESSION_SETTINGS)
+    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_OK)):
+        async with app.run_test(size=_HOST.size) as pilot:
+            await wait_until(pilot, lambda: app._runtime_ready)
+            yield app, pilot, converter
+
+
+async def _reset_update_app(session, settings) -> None:
+    """把共享 App 复位到用例开始前的状态（弹窗全部关闭、状态清空）"""
+    app, pilot = session.app, session.pilot
+    changed = False
+    if len(app.screen_stack) > 1:
+        await close_screens(app)
+        changed = True
+    if len(app.workers):
+        await app.workers.wait_for_complete()
+    app.push_screen = session.push_screen
+    app.exit = session.exit
+    app._exit = False
+    app._busy = False
+    app._installing_ffmpeg = False
+    app._update_settings = settings
+    # 启动自动检查已在模块开头付过一次；共享会话里不再触发真实网络
+    app._auto_check_started = True
+    app._notified_versions.clear()
+    app._mounted = True
+    if changed:
+        await settle(pilot)
+
+
+async def _press_button(modal, selector: str) -> None:
+    """触发弹窗按钮动作（直接调用 ``Button.press``）
+
+    ``pilot.click`` 会走一遍鼠标事件分发 + ``wait_for_screen``（整屏约 40 个
+    控件）并触发 0.2s 点击动画，对「动作是否正确执行」类断言没有额外价值；
+    按钮位置是否越界由 ``*_not_clipped`` 用例单独断言。这里直接触发
+    ``Button.Pressed``，事件链与应用内点击完全一致。
+    """
+    modal.query_one(selector, Button).press()
+    await settle(modal.app)
+
+
+@asynccontextmanager
+async def _app(settings: updater.UpdateSettings):
+    """进入共享会话（每次用例注入自己的 UpdateSettings）"""
+    session = await _host().acquire('default', _make_session)
+    # 用例代码必须跑在 App 的 contextvars 里（active_app），否则推窗挂载会抛 LookupError
+    with session.app._context():
+        await _reset_update_app(session, settings)
+        yield session.app, session.pilot
+
+
+@asynccontextmanager
+async def _fresh_app(settings: updater.UpdateSettings):
+    """新建一个 headless App（验证「启动时」行为：启动自动检查更新）"""
+    converter = FakeConverter()
+    app = MediaConverterTUI(converter=converter, update_settings=settings)
+    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_OK)):
+        async with app.run_test(size=_HOST.size) as pilot:
+            with app._context():
+                yield app, pilot
+
+
+def tearDownModule():
+    """模块结束后卸载共享 App 并清理会话级临时设置目录"""
+    _HOST.stop()
+    _SESSION_TMP.cleanup()
 
 
 def _release(version='5.7.0', assets=True):
@@ -138,30 +213,6 @@ def _settings(tmp: Path, **overrides) -> updater.UpdateSettings:
     return settings
 
 
-@asynccontextmanager
-async def _app(settings: updater.UpdateSettings):
-    """启动 headless App（bootstrap 用假结果，避免真实探测 FFmpeg）"""
-    converter = FakeConverter()
-    app = MediaConverterTUI(converter=converter, update_settings=settings)
-    with patch('tui.app.bootstrap', return_value=dict(BOOTSTRAP_OK)):
-        async with app.run_test(size=(120, 40)) as pilot:
-            await pilot.pause()
-            yield app, pilot
-
-
-async def _wait_until(pilot, predicate, attempts=400, delay=0.05):
-    """轮询等待条件成立（跨线程投递需要事件循环转几圈）
-
-    CI runner 上线程调度可能偶发延迟数秒，默认最多等 20 秒；调用方应检查
-    返回值，超时失败时给出可读断言，而不是继续读取过期界面状态。
-    """
-    for _ in range(attempts):
-        if predicate():
-            return True
-        await pilot.pause(delay)
-    return predicate()
-
-
 def _about_status(modal) -> str:
     """读取关于窗的更新状态文本"""
     return str(modal.query_one('#about-update', Static).content)
@@ -170,19 +221,51 @@ def _about_status(modal) -> str:
 async def _click_check(pilot, modal) -> bool:
     """点击「检查更新」（等按钮从 Textual 点击动画中恢复后再点）
 
-    Textual Button 在 ``active_effect_duration`` 期间带 ``-active`` class 并忽略
-    新点击；连续快速点击会在测试里表现为“第二次点击没反应”，必须等动画结束。
+    Textual Button 在 ``active_effect_duration``（0.2s）期间带 ``-active`` class
+    并忽略新点击；连续快速点击会在测试里表现为「第二次点击没反应」。点击后
+    立刻摘掉该动画 class（不改变按钮的处理逻辑），避免每个用例白等 0.2s。
     """
     button = modal.query_one('#about-check', Button)
-    ready = await _wait_until(
+    ready = await wait_until(
         pilot, lambda: (not button.disabled) and not button.has_class('-active'))
     if ready:
-        await pilot.click('#about-check')
+        button.press()
+        # 点击动画的 -active class 持续 0.2s 并会吞掉后续点击，这里直接摘掉
+        button.remove_class('-active')
+        await settle(pilot)
     return ready
 
 
-class _UpdateCase(unittest.IsolatedAsyncioTestCase):
+async def _wait_modal(pilot, app, screen_type, selector: str = '') -> bool:
+    """等待模态窗成为当前屏，并（可选）等关键控件完成布局
+
+    Args:
+        pilot: Textual Pilot
+        app: App 实例
+        screen_type: 期望的 Screen 类型
+        selector: 关键控件选择器（等它的 ``region.width > 0``，保证可点击）
+
+    Returns:
+        bool: 是否就绪
+    """
+    if not await wait_until(pilot, lambda: isinstance(app.screen, screen_type)):
+        return False
+    if not selector:
+        return True
+    return await wait_until(
+        pilot, lambda: app.screen.query_one(selector).region.width > 0)
+
+
+async def _open_about(pilot, app) -> bool:
+    """按 F1 打开关于窗，并等窗口与按钮完成挂载"""
+    await pilot.press('f1')
+    return await _wait_modal(pilot, app, AboutModal, '#about-check')
+
+
+class _UpdateCase(TuiAppCase, unittest.TestCase):
     """所有用例的基类：默认关闭自动检查（避免真实网络），提供临时设置目录"""
+
+    host = _HOST
 
     def setUp(self):
         self._previous_env = os.environ.get(UPDATE_ENV)
@@ -214,8 +297,7 @@ class TestAboutModal(_UpdateCase):
     async def test_f1_opens_about_modal_with_expected_content(self):
         """F1 打开关于窗，内容含 5.6.1 / 遇缘 / 仓库 URL / GPLv3 / 源码运行"""
         async with _app(_settings(self.tmp, auto_check=False)) as (app, pilot):
-            await pilot.press('f1')
-            await pilot.pause()
+            await _open_about(pilot, app)
             self.assertIsInstance(app.screen, AboutModal)
             modal = app.screen
             title = str(modal.query_one('.title', Static).content)
@@ -230,19 +312,18 @@ class TestAboutModal(_UpdateCase):
     async def test_escape_closes_about_modal(self):
         """Esc 关闭关于窗，不退出 App"""
         async with _app(_settings(self.tmp, auto_check=False)) as (app, pilot):
-            await pilot.press('f1')
-            await pilot.pause()
+            await _open_about(pilot, app)
             self.assertIsInstance(app.screen, AboutModal)
             await pilot.press('escape')
-            await pilot.pause()
+            await wait_until(
+                pilot, lambda: not isinstance(app.screen, (AboutModal, UpdateModal)))
             self.assertNotIsInstance(app.screen, AboutModal)
             self.assertFalse(getattr(app, '_exit', False))
 
     async def test_about_modal_buttons_not_clipped(self):
         """按钮一行放得下，不越过关于窗右边界（文字不被裁切）"""
         async with _app(_settings(self.tmp, auto_check=False)) as (app, pilot):
-            await pilot.press('f1')
-            await pilot.pause()
+            await _open_about(pilot, app)
             modal = app.screen
             box = modal.query_one('#about-box')
             for button_id in ('#about-repo', '#about-check', '#about-releases', '#about-close'):
@@ -257,15 +338,14 @@ class TestAboutModal(_UpdateCase):
         """手动检查：有更新 → 已最新 → 失败，三种状态就地回填"""
         settings = _settings(self.tmp, auto_check=False)
         async with _app(settings) as (app, pilot):
-            await pilot.press('f1')
-            await pilot.pause()
+            await _open_about(pilot, app)
             modal = app.screen
             self.assertIsInstance(modal, AboutModal)
 
             result_update = _update_result()
             with patch('core.updater.check_for_update', return_value=result_update) as check:
                 clicked = await _click_check(pilot, modal)
-                ready = await _wait_until(
+                ready = await wait_until(
                     pilot, lambda: '新版本' in _about_status(modal))
             self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
             self.assertTrue(ready, f'检查更新后状态未刷新：{_about_status(modal)!r}')
@@ -281,7 +361,7 @@ class TestAboutModal(_UpdateCase):
             result_latest = _latest_result()
             with patch('core.updater.check_for_update', return_value=result_latest):
                 clicked = await _click_check(pilot, modal)
-                ready = await _wait_until(
+                ready = await wait_until(
                     pilot, lambda: '最新版本' in _about_status(modal))
             self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
             self.assertTrue(ready, f'再次检查后状态未刷新：{_about_status(modal)!r}')
@@ -292,7 +372,7 @@ class TestAboutModal(_UpdateCase):
             result_failure = _failure_result()
             with patch('core.updater.check_for_update', return_value=result_failure):
                 clicked = await _click_check(pilot, modal)
-                ready = await _wait_until(
+                ready = await wait_until(
                     pilot, lambda: '检查失败' in _about_status(modal))
             self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
             self.assertTrue(ready, f'失败检查后状态未刷新：{_about_status(modal)!r}')
@@ -304,17 +384,16 @@ class TestAboutModal(_UpdateCase):
     async def test_view_update_opens_update_modal(self):
         """「查看更新」打开 UpdateModal（源码运行 → 浏览器手动更新）"""
         async with _app(_settings(self.tmp, auto_check=False)) as (app, pilot):
-            await pilot.press('f1')
-            await pilot.pause()
+            await _open_about(pilot, app)
             modal = app.screen
             with patch('core.updater.check_for_update', return_value=_update_result()):
                 clicked = await _click_check(pilot, modal)
-                ready = await _wait_until(
+                ready = await wait_until(
                     pilot, lambda: '新版本' in _about_status(modal))
             self.assertTrue(clicked, '「检查更新」按钮未进入可点击状态')
             self.assertTrue(ready, f'检查更新后状态未刷新：{_about_status(modal)!r}')
-            await pilot.click('#about-view')
-            await pilot.pause()
+            await _press_button(modal, '#about-view')
+            await wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
             self.assertIsInstance(app.screen, UpdateModal)
             self.assertEqual(app.screen._version, '5.7.0')
 
@@ -323,15 +402,14 @@ class TestAboutModal(_UpdateCase):
         settings = _settings(self.tmp, auto_check=False)
         settings.ignore_version('5.7.0')
         async with _app(settings) as (app, pilot):
-            await pilot.press('f1')
-            await pilot.pause()
+            await _open_about(pilot, app)
             modal = app.screen
             row = modal.query_one('#about-ignored-row')
             self.assertTrue(row.display)
             ignored = str(modal.query_one('#about-ignored', Static).content)
             self.assertIn('5.7.0', ignored)
-            await pilot.click('#about-restore')
-            await pilot.pause()
+            await _press_button(modal, '#about-restore')
+            await wait_until(pilot, lambda: settings.ignored_version == '')
             self.assertEqual(settings.ignored_version, '')
             self.assertFalse(modal.query_one('#about-ignored-row').display)
             self.assertEqual(self._settings_file().get('ignored_version'), '')
@@ -346,7 +424,7 @@ class TestUpdateModalActions(_UpdateCase):
         async with _app(settings) as (app, pilot):
             modal = UpdateModal(_update_result(), settings, _source_build(self.tmp))
             app.push_screen(modal)
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             self.assertIn('5.7.0', str(modal.query_one('.title', Static).content))
             subtitle = str(modal.query_one('#update-subtitle', Static).content)
             self.assertIn(APP_VERSION, subtitle)
@@ -366,10 +444,10 @@ class TestUpdateModalActions(_UpdateCase):
         settings = _settings(self.tmp, auto_check=False)
         async with _app(settings) as (app, pilot):
             app.push_screen(UpdateModal(_update_result(), settings, _source_build(self.tmp)))
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             self.assertIsInstance(app.screen, UpdateModal)
-            await pilot.click('#update-later')
-            await pilot.pause()
+            await _press_button(app.screen, '#update-later')
+            await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertIn('5.7.0', app._notified_versions)
             self.assertEqual(settings.ignored_version, '')
@@ -379,9 +457,10 @@ class TestUpdateModalActions(_UpdateCase):
         settings = _settings(self.tmp, auto_check=False)
         async with _app(settings) as (app, pilot):
             app.push_screen(UpdateModal(_update_result(), settings, _source_build(self.tmp)))
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             await pilot.press('escape')
-            await pilot.pause()
+            await wait_until(
+                pilot, lambda: not isinstance(app.screen, (AboutModal, UpdateModal)))
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertIn('5.7.0', app._notified_versions)
             self.assertFalse(getattr(app, '_exit', False))
@@ -391,9 +470,9 @@ class TestUpdateModalActions(_UpdateCase):
         settings = _settings(self.tmp, auto_check=False)
         async with _app(settings) as (app, pilot):
             app.push_screen(UpdateModal(_update_result(), settings, _source_build(self.tmp)))
-            await pilot.pause()
-            await pilot.click('#update-never')
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+            await _press_button(app.screen, '#update-never')
+            await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertEqual(settings.ignored_version, '5.7.0')
             self.assertEqual(self._settings_file().get('ignored_version'), '5.7.0')
@@ -404,12 +483,12 @@ class TestUpdateModalActions(_UpdateCase):
         async with _app(settings) as (app, pilot):
             modal = UpdateModal(_update_result(), settings, _source_build(self.tmp))
             app.push_screen(modal)
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             with patch('core.updater.open_url', return_value=True) as opened, \
                     patch('core.updater.download_update') as download, \
                     patch.object(app, 'exit') as quit_mock:
-                await pilot.click('#update-apply')
-                await pilot.pause()
+                await _press_button(modal, '#update-apply')
+                await settle(pilot)
             opened.assert_called_once_with(modal._result.page_url)
             self.assertFalse(download.called)
             self.assertFalse(quit_mock.called)
@@ -421,11 +500,11 @@ class TestUpdateModalActions(_UpdateCase):
         async with _app(settings) as (app, pilot):
             modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
             app.push_screen(modal)
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             with patch('core.updater.open_url', return_value=True) as opened, \
                     patch('core.updater.download_update') as download:
-                await pilot.click('#update-apply')
-                await pilot.pause()
+                await _press_button(modal, '#update-apply')
+                await settle(pilot)
             opened.assert_called_once_with(modal._result.page_url)
             self.assertFalse(download.called)
 
@@ -446,14 +525,14 @@ class TestUpdateModalActions(_UpdateCase):
             async with _app(settings) as (app, pilot):
                 modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
                 app.push_screen(modal)
-                await pilot.pause()
+                await _wait_modal(pilot, app, UpdateModal, '#update-apply')
                 self.assertEqual(str(modal.query_one('#update-apply', Button).label),
                                  '下载并更新')
                 with patch('core.updater.download_update', side_effect=fake_download) as download, \
                         patch('core.updater.apply_update') as apply_mock, \
                         patch.object(app, 'exit') as quit_mock:
-                    await pilot.click('#update-apply')
-                    await _wait_until(pilot, lambda: apply_mock.called and quit_mock.called)
+                    await _press_button(modal, '#update-apply')
+                    await wait_until(pilot, lambda: apply_mock.called and quit_mock.called)
                 self.assertTrue(download.called)
                 self.assertTrue(apply_mock.called)
                 args = apply_mock.call_args.args
@@ -472,7 +551,7 @@ class TestUpdateModalActions(_UpdateCase):
             async with _app(settings) as (app, pilot):
                 modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
                 app.push_screen(modal)
-                await pilot.pause()
+                await _wait_modal(pilot, app, UpdateModal, '#update-apply')
                 modal._package_path = package
                 app._busy = True
                 try:
@@ -480,7 +559,7 @@ class TestUpdateModalActions(_UpdateCase):
                             patch.object(app, 'exit') as quit_mock, \
                             patch.object(modal, 'notify') as notify:
                         modal._apply_now()
-                        await pilot.pause()
+                        await settle(pilot)
                     self.assertFalse(apply_mock.called, '任务进行中不得启动更新器')
                     self.assertFalse(quit_mock.called, '任务进行中不得退出 App')
                     self.assertTrue(notify.called, '应提示用户先结束任务')
@@ -501,7 +580,8 @@ class TestUpdateModalActions(_UpdateCase):
                 modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
                 with patch('core.updater.download_update') as download:
                     app.push_screen(modal)
-                    await _wait_until(pilot, lambda: modal._package_path is not None)
+                    await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+                    await wait_until(pilot, lambda: modal._package_path is not None)
                 self.assertFalse(download.called)
                 self.assertEqual(modal._package_path, package)
                 self.assertIn('更新包已就绪', str(modal.query_one('#update-package', Static).content))
@@ -517,8 +597,8 @@ class TestAutoUpdateCheck(_UpdateCase):
         settings = _settings(self.tmp, auto_check=True, last_check=0.0)
         with windows_platform(), patch.dict(os.environ, {UPDATE_ENV: '0'}), \
                 patch('core.updater.check_for_update', return_value=_update_result()) as check:
-            async with _app(settings) as (app, pilot):
-                pushed = await _wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
+            async with _fresh_app(settings) as (app, pilot):
+                pushed = await wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
                 self.assertTrue(pushed, '自动检查发现新版本后应弹出 UpdateModal')
                 self.assertTrue(check.called)
                 self.assertIn('5.7.0', app._notified_versions)
@@ -531,9 +611,9 @@ class TestAutoUpdateCheck(_UpdateCase):
         settings = _settings(self.tmp, auto_check=False)
         with patch.dict(os.environ, {UPDATE_ENV: '0'}), \
                 patch('core.updater.check_for_update') as check:
-            async with _app(settings) as (app, pilot):
-                await _wait_until(pilot, lambda: app._runtime_ready)
-                await pilot.pause()
+            async with _fresh_app(settings) as (app, pilot):
+                await wait_until(pilot, lambda: app._runtime_ready)
+                await settle(pilot)
                 self.assertFalse(check.called)
                 self.assertNotIsInstance(app.screen, UpdateModal)
 
@@ -542,8 +622,8 @@ class TestAutoUpdateCheck(_UpdateCase):
         settings = _settings(self.tmp, auto_check=True, last_check=1_800_000_000.0)
         with windows_platform(), patch.dict(os.environ, {UPDATE_ENV: '0'}), \
                 patch('core.updater.check_for_update', return_value=_latest_result()) as check:
-            async with _app(settings) as (app, pilot):
-                checked = await _wait_until(pilot, lambda: check.called)
+            async with _fresh_app(settings) as (app, pilot):
+                checked = await wait_until(pilot, lambda: check.called)
                 self.assertTrue(checked, '最近检查过也必须再次检查')
 
     async def test_auto_check_busy_degrades_to_notify(self):
@@ -553,7 +633,7 @@ class TestAutoUpdateCheck(_UpdateCase):
             app._busy = True
             with patch.object(app, 'notify') as notify:
                 app._on_auto_update_result(_update_result())
-                await pilot.pause()
+                await settle(pilot)
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertTrue(notify.called)
             self.assertIn('5.7.0', str(notify.call_args.args[0]))
@@ -565,26 +645,28 @@ class TestAutoUpdateCheck(_UpdateCase):
         settings = _settings(self.tmp, auto_check=False)
         async with _app(settings) as (app, pilot):
             app.push_screen(AboutModal(settings, _source_build(self.tmp)))
-            await pilot.pause()
+            await _wait_modal(pilot, app, AboutModal, '#about-check')
             with patch.object(app, 'notify') as notify:
                 app._on_auto_update_result(_update_result())
-                await pilot.pause()
+                await settle(pilot)
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertTrue(notify.called)
             await pilot.press('escape')
-            await pilot.pause()
+            await wait_until(
+                pilot, lambda: not isinstance(app.screen, (AboutModal, UpdateModal)))
 
     async def test_same_version_only_reminds_once_per_session(self):
         """同一版本一次会话内只提醒一次（第二次不再推窗/通知）"""
         settings = _settings(self.tmp, auto_check=False)
         async with _app(settings) as (app, pilot):
             app._on_auto_update_result(_update_result())
-            await _wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
+            await wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
             await pilot.press('escape')
-            await pilot.pause()
+            await wait_until(
+                pilot, lambda: not isinstance(app.screen, (AboutModal, UpdateModal)))
             with patch.object(app, 'notify') as notify:
                 app._on_auto_update_result(_update_result())
-                await pilot.pause()
+                await settle(pilot)
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertFalse(notify.called)
 
@@ -595,7 +677,7 @@ class TestAutoUpdateCheck(_UpdateCase):
         async with _app(settings) as (app, pilot):
             with patch.object(app, 'notify') as notify:
                 app._on_auto_update_result(_update_result())
-                await pilot.pause()
+                await settle(pilot)
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertFalse(notify.called)
 
@@ -605,7 +687,7 @@ class TestAutoUpdateCheck(_UpdateCase):
         async with _app(settings) as (app, pilot):
             with patch.object(app, 'notify') as notify:
                 app._on_auto_update_result(_failure_result())
-                await pilot.pause()
+                await settle(pilot)
             self.assertFalse(notify.called)
             self.assertEqual(settings.last_check, 0.0)
             self.assertNotIsInstance(app.screen, UpdateModal)
@@ -626,14 +708,14 @@ class TestUpdatePlatformFallback(_UpdateCase):
         async with _app(settings) as (app, pilot):
             modal = self._modal(settings)
             app.push_screen(modal)
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             with _posix(), \
                     patch('core.updater.open_url', return_value=True) as opened, \
                     patch('core.updater.apply_update') as apply_mock, \
                     patch.object(app, 'exit') as quit_mock:
                 modal._package_path = package
                 modal._apply_now()
-                await pilot.pause()
+                await settle(pilot)
             opened.assert_called_once_with(modal._result.page_url)
             self.assertFalse(apply_mock.called, '非 Windows 平台不得调用 apply_update')
             self.assertFalse(quit_mock.called, '非 Windows 平台不退出程序')
@@ -647,14 +729,14 @@ class TestUpdatePlatformFallback(_UpdateCase):
         async with _app(settings) as (app, pilot):
             modal = self._modal(settings)
             app.push_screen(modal)
-            await pilot.pause()
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
             with _posix(), \
                     patch('core.updater.open_url', return_value=False), \
                     patch('core.updater.apply_update') as apply_mock, \
                     patch.object(app, 'notify') as notify:
                 modal._package_path = package
                 modal._apply_now()
-                await pilot.pause()
+                await settle(pilot)
             self.assertFalse(apply_mock.called)
             self.assertTrue(notify.called)
             status = str(modal.query_one('#update-package', Static).content)
@@ -668,7 +750,7 @@ class TestUpdatePlatformFallback(_UpdateCase):
                 modal = self._modal(settings)
                 with patch('core.updater.download_update') as download:
                     app.push_screen(modal)
-                    await pilot.pause()
+                    await _wait_modal(pilot, app, UpdateModal, '#update-apply')
                 self.assertIsNone(modal._asset, '非 Windows 不应选中任何更新包')
                 self.assertFalse(download.called)
                 self.assertEqual(
@@ -684,13 +766,13 @@ class TestUpdatePlatformFallback(_UpdateCase):
             async with _app(settings) as (app, pilot):
                 modal = self._modal(settings)
                 app.push_screen(modal)
-                await pilot.pause()
+                await _wait_modal(pilot, app, UpdateModal, '#update-apply')
                 with patch('core.updater.open_url', return_value=True) as opened, \
                         patch('core.updater.download_update') as download, \
                         patch('core.updater.apply_update') as apply_mock, \
                         patch.object(app, 'exit') as quit_mock:
-                    await pilot.click('#update-apply')
-                    await pilot.pause()
+                    await _press_button(modal, '#update-apply')
+                    await settle(pilot)
                 opened.assert_called_once_with(modal._result.page_url)
                 self.assertFalse(download.called)
                 self.assertFalse(apply_mock.called)

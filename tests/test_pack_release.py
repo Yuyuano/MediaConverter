@@ -2,12 +2,14 @@
 
 覆盖：包名规则、归档格式（Windows .zip / POSIX .tar.gz）、归档内路径分隔符、
 可执行权限位保留，以及 packaging/ 目录下 shell 脚本的静态约定（LF 换行、
-`set -euo pipefail`、AppRun / hdiutil 等关键步骤）。
+`set -euo pipefail`、AppRun / hdiutil 等关键步骤、`${VAR}` 花括号写法、
+版本号取自 `core.constants.APP_VERSION`）。
 """
 
 import contextlib
 import io
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -34,6 +36,10 @@ from pack_release import (  # noqa: E402
     pack,
     product_source,
 )
+
+# 裸变量紧跟非 ASCII 字符（中文 / 全角括号等）——macOS bash 3.2 的解析陷阱，
+# 见 TestPackagingScripts.test_scripts_brace_variables_before_non_ascii
+_BARE_VAR_BEFORE_NON_ASCII = re.compile(r'\$[A-Za-z_][A-Za-z0-9_]*(?=[^\x00-\x7F])')
 
 
 @contextlib.contextmanager
@@ -341,19 +347,40 @@ class TestPackagingScripts(unittest.TestCase):
             self.assertTrue(text.startswith('#!/usr/bin/env bash'), relative)
             self.assertIn('set -euo pipefail', text, relative)
 
+    def test_scripts_brace_variables_before_non_ascii(self):
+        """裸变量紧跟非 ASCII 字符时必须写成 ``${VAR}``
+
+        macOS 自带的 bash 3.2 会把紧跟变量的多字节字符（中文 / 全角括号）首字节
+        当成变量名的一部分，例如 ``$OUT_NAME（...）`` 报 ``OUT_NAME<乱码>: unbound
+        variable``（CI 上真实踩过），所以 ``$VAR`` 后面紧跟中文一律不合格。
+        """
+        for relative in ('packaging/linux/build_appimage.sh', 'packaging/macos/make_dmg.sh'):
+            with self.subTest(script=relative):
+                text = self._read(relative)
+                offenders = [
+                    line.strip()
+                    for line in text.splitlines()
+                    if _BARE_VAR_BEFORE_NON_ASCII.search(line)
+                ]
+                self.assertEqual(offenders, [],
+                                 f'{relative} 有裸变量紧跟非 ASCII 字符，请改用 ${{VAR}}')
+
     def test_build_appimage_script_contract(self):
         text = self._read('packaging/linux/build_appimage.sh')
-        # 用法：<app-dir> <out-dir>
+        # 用法：<app-dir> <out-dir>，参数个数不对时打印用法并以非 0 退出
         self.assertIn('APP_DIR=$1', text)
         self.assertIn('OUT_DIR=$2', text)
+        self.assertIn('if [ "$#" -ne 2 ]', text)
         # AppDir 结构
         self.assertIn('usr/bin', text)
         self.assertIn('usr/share/icons/hicolor/256x256/apps', text)
         self.assertIn('usr/share/applications', text)
         self.assertIn('ln -sfn', text)
         self.assertIn('AppRun', text)
-        # appimagetool：可用环境变量覆盖，找不到时给下载地址并非 0 退出
+        # appimagetool：可用环境变量覆盖，找不到时给下载地址并非 0 退出。
+        # 无 FUSE 的 CI / 容器里用 --appimage-extract-and-run 解包运行。
         self.assertIn('APPIMAGETOOL', text)
+        self.assertIn('--appimage-extract-and-run', text)
         self.assertIn('https://github.com/AppImage/appimagetool/releases', text)
         self.assertIn('exit 1', text)
 
@@ -379,6 +406,21 @@ class TestPackagingScripts(unittest.TestCase):
         self.assertIn('-format UDZO', text)
         self.assertIn('-srcfolder', text)
         self.assertIn('-ov', text)
+
+    def test_scripts_read_version_from_project(self):
+        """版本号唯一来源是 core/constants.py：Info.plist 默认 0.0.0 不能进包名
+
+        两个脚本都先 ``from core.constants import APP_VERSION``；make_dmg 只有在
+        项目版本读不到时才退回 PlistBuddy 读 Info.plist，所以项目读取必须在前。
+        """
+        for relative in ('packaging/linux/build_appimage.sh', 'packaging/macos/make_dmg.sh'):
+            with self.subTest(script=relative):
+                self.assertIn('core.constants import APP_VERSION', self._read(relative))
+
+        text = self._read('packaging/macos/make_dmg.sh')
+        self.assertLess(text.index('core.constants import APP_VERSION'),
+                        text.index('PlistBuddy'),
+                        '应先读项目 APP_VERSION，读不到才退回 Info.plist')
 
     def test_gen_icon_script_contract(self):
         text = self._read('packaging/gen_icon.py')

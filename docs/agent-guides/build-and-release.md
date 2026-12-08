@@ -21,7 +21,7 @@ python build.py --ui tui --variant slim --dry-run    # 只打印参数
 ## pack_release.py（发布包）
 
 ```bash
-python pack_release.py [--dist dist-release] [--version 5.6.4]
+python pack_release.py [--dist dist-release] [--version 5.6.5]
 ```
 
 - Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。
@@ -40,7 +40,7 @@ bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release
 - `gen_icon.py` 只用 PyQt6（不需要 Pillow / iconutil）。**必须用文件路径执行**：`python packaging/gen_icon.py`；不要 `python -m packaging.gen_icon`（PyPI 的 `packaging` 包会遮蔽这个隐式命名空间包），也不要在 `packaging/` 里加 `__init__.py`。
 - AppImage：脚本构造 AppDir（`usr/bin` 放整个 onedir、`.desktop`、256px 图标、`AppRun`），调用 `appimagetool`；CI 里用 `$APPIMAGETOOL` + `APPIMAGETOOL_EXTRACT=1`（无 FUSE 时 `--appimage-extract-and-run`）。
 - dmg：`hdiutil create -srcfolder ... -format UDZO`，仅 macOS（其它平台立即退出）。版本号优先级：`APP_VERSION` 环境变量 → `core/constants.py` → `.app/Contents/Info.plist`（PyInstaller 默认写 `0.0.0`，所以 `build.py` 打包后会用 `_stamp_macos_bundle_version()` 把 Info.plist 改写成 `APP_VERSION`，否则包名会变成 `*-v0.0.0-*.dmg`、App 内版本也显示 0.0.0）。
-- **bash 变量陷阱**：变量紧跟中文/全角字符时必须写 `${VAR}`，macOS 自带 bash 3.2 会把多字节首字节吃进变量名（真实 CI 失败：`OUT_NAME<?>: unbound variable`）。`tests/test_packaging_scripts.py` 会静态扫描这条以及 shebang / `set -euo pipefail` / LF 换行。
+- **bash 变量陷阱**：变量紧跟中文/全角字符时必须写 `${VAR}`，macOS 自带 bash 3.2 会把多字节首字节吃进变量名（真实 CI 失败：`OUT_NAME<?>: unbound variable`）。`tests/test_pack_release.py`（`TestPackagingScripts`）会静态扫描这条以及 shebang / `set -euo pipefail` / LF 换行。
 
 ## Inno Setup 安装包（仅 Windows）
 

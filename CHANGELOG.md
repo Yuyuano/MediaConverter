@@ -4,6 +4,21 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.6.5（2026-12-08）
+
+### 修复
+
+- **GUI「视频拼接」入口不可见**：单文件转换页创建并接线了「视频拼接」按钮，却漏了 `header.add_action()` 把它挂到页头动作区，按钮成为无父控件的孤儿、界面上完全不显示（「批量转换」按钮正常，所以一直没被发现）。现在视频页正常显示、图片 / 音频页隐藏。
+
+### 测试
+
+- **TUI 交互用例降耗 275s → 19s，全量 332s → 约 32s**：`test_tui_app.py` / `test_tui_update.py` 改用 `tests/fakes.py` 的常驻 headless App 会话（`AppHost` + `TuiAppCase`），把 Textual 每次 `run_test()` 的整树 CSS 解析与首次挂载 Screen 的样式重应用成本摊成一次；固定 `pilot.pause(0.2)` / 点击动画等待改为事件驱动 `wait_until` / `settle`。用例数与断言数均未减少。
+- **测试不再改写项目运行时数据**：新增 `tests/isolation.py`，会把 `core.paths.data_root()` 钉到临时目录；跑全量用例不再覆盖 `history/history.json`。
+- **消除重复覆盖**：删除与 `test_command_builder.py` 同构的 converter 侧委托包装用例（20 个收敛为 2 个转发断言）、8 个重复的格式基线用例；打包脚本静态契约合并进 `test_pack_release.TestPackagingScripts` 并删除 `test_packaging_scripts.py`（独有断言全部保留）。
+- **补 GUI 主窗口 / 转换页用例**：新增 `test_gui_main_window.py` / `test_gui_convert_page.py`（156 个用例），GUI 测试 / 源码比从 0.19 提升到约 0.49；用例全部 offscreen 运行，FFmpeg、网络、QThread、对话框与文件对话框均为替身。
+- **去掉 `os.path.exists` 全局布尔补丁**：转换 / 命令构建用例改用临时目录里真实存在的输入文件，不再把整个进程的文件系统判断改成 True。
+- 全量用例 981 → 1107。
+
 ## v5.6.4（2026-12-08）
 
 ### 修复

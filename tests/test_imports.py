@@ -4,6 +4,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from isolation import temp_data_root  # noqa: E402
 
 
 class TestImports(unittest.TestCase):
@@ -130,8 +133,11 @@ class TestImports(unittest.TestCase):
                       (platform_compat.PLATFORM_WINDOWS, platform_compat.PLATFORM_MACOS,
                        platform_compat.PLATFORM_LINUX, platform_compat.PLATFORM_OTHER))
         self.assertTrue(platform_compat.FFMPEG_EXE.startswith('ffmpeg'))
-        self.assertTrue(paths.history_dir().is_dir())
-        self.assertTrue(paths.tmp_dir().is_dir())
+        # 运行时目录按需创建：钉到临时目录里验证，别在仓库里真的造 history/ 与 tmp/
+        with temp_data_root() as root:
+            self.assertEqual(paths.history_dir(), root / 'history')
+            self.assertTrue(paths.history_dir().is_dir())
+            self.assertTrue(paths.tmp_dir().is_dir())
 
     def test_import_gui_workers(self):
         from gui.workers.convert_worker import ConvertWorker, BatchWorker

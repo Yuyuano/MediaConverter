@@ -21,8 +21,9 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 | `test_updater.py` | 版本比较、资产选择、下载、**SHA256 校验（fail-closed / 缓存复核 / zip-slip）**、更新器脚本、非 Windows 降级 |
 | `test_paths.py` / `test_platform_compat.py` | 只读安装回落、兼容层 API 与三平台分支 |
 | `test_gui_platform.py` / `test_param_panel.py` / `test_form_helpers.py` / `test_options_builder.py` / `test_gui_no_flash_windows.py` / `test_gui_update_dialogs.py` / `test_workers.py` | GUI 控件、通用表单件、格式基线合并、平台行为、闪窗回归、更新对话框、worker |
+| `test_gui_main_window.py` / `test_gui_convert_page.py` | 主窗口装配（折叠 / 响应式 / GPU 徽章 / 更新与安装流程 / 快捷键 / 回放 / 关闭清理）与转换页行为（格式联动 / 参数合并 / 预览 / 开始与取消 / 批量与拼接入口），全部 offscreen + 替身化外部依赖 |
 | `test_tui_app.py` / `test_tui_worker.py` / `test_tui_layers.py` / `test_tui_i18n.py` / `test_tui_update.py` / `test_tui_log_bridge.py` | TUI 分层、线程约束、布局回归、双语文案、更新降级、日志闸门引用计数 |
-| `test_build_ui.py` / `test_pack_release.py` / `test_build_installer.py` / `test_packaging_scripts.py` | 打包参数、归档命名、Inno 参数、shell 脚本静态契约 |
+| `test_build_ui.py` / `test_pack_release.py` / `test_build_installer.py` | 打包参数、归档命名、Inno 参数、shell 脚本静态契约（AppImage / dmg 的 shebang、`set -euo pipefail`、LF、`${VAR}`、版本号来源） |
 | `test_imports.py` | 全模块导入冒烟（结构改动的第一道闸） |
 | `test_e2e_smoke.py` | `scripts/e2e_smoke.py` 的可导入性与"无 FFmpeg 时优雅退出"（真实转换不在 CI 跑） |
 
@@ -61,6 +62,67 @@ class TestSomething(WindowsBehaviorMixin, unittest.TestCase):
 - `path_sep()` 读的是本机真实 `os.pathsep`，夹具会一并 patch —— 只改 `IS_WINDOWS` 不够；
 - `os.name == 'nt'` 的 `skipUnless` 在夹具里不会生效（夹具只 patch 常量，不改 `os.name`），别依赖它。
 
+## 运行时数据隔离（tests/isolation.py）
+
+`MediaConverter()` 内部持有真实 `HistoryManager`，默认落盘到程序目录的 `history/`。
+用例只要让 `_run_ffmpeg` 走成功路径（哪怕 `subprocess.Popen` 是 mock 的），
+`add_record` 就会写进开发者本机真实的历史文件——**曾经每跑一次
+`tests.test_converter_core` 都会改写 `history/history.json` 的时间戳**。
+
+`tests/isolation.py` 把 `core.paths.data_root()` 钉到临时目录（`history/`、`tmp/`、
+`presets.json`、FFmpeg 指纹缓存全部跟着走），两种用法：
+
+```python
+from isolation import DataRootIsolation, temp_data_root
+
+# 1) 整个模块（会实例化 MediaConverter 的模块推荐这样写）
+_ISOLATION = DataRootIsolation()
+
+def setUpModule():
+    _ISOLATION.start()
+
+def tearDownModule():
+    _ISOLATION.stop()
+
+# 2) 单个用例
+with temp_data_root() as root:
+    ...
+```
+
+规则：
+
+- 新增用例只要可能走到 `convert()` / `_run_ffmpeg()` / `HistoryManager` 落盘，就套上面的隔离；
+- **不要**给 `tests/test_paths.py` 套：它专门验证 `data_root()` 的回落逻辑，patch 掉会失去意义；
+- 验收方式：跑完用例后 `git status` 里 `history/` 的 mtime 不应变化（该目录本身被 gitignore，看时间戳）。
+
+## 共享假件与共享 App 会话（tests/fakes.py）
+
+TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施都在 `tests/fakes.py`：
+
+- **`FakeConverter`**：两个文件原先各有一份、接口已经漂移的假 converter 合并为唯一实现（取并集）。
+  新用例直接 `from tests.fakes import FakeConverter`，不要再复制一份。
+- **`AppHost` + `TuiAppCase`**：headless App 会话**常驻复用**，而不是每个用例 `run_test()` 新建。
+  原因：`App.run_test()` 每次挂载都要解析并应用整棵界面的 CSS（约 90 个控件，单次 ≈0.7s），
+  Textual 首次挂载某个 `Screen` 子类还会 `stylesheet.reparse()` + 全树重应用（≈0.4s）。
+  逐个用例新建 App 会把这两笔成本乘以用例数——这是 TUI 用例原先 275s 的主因；复用后两文件合计约 19s。
+- **`wait_until` / `settle`**：事件驱动等待（`sleep(0)` 转圈 → 1ms~20ms 退避，10s 有界），
+  用来替代 `pilot.pause(0.2/0.3)` 这类固定睡眠；普通状态断言用 `settle` 即可。
+- **`_reset_shared_app()` / `_reset_update_app()`**：用例之间复位控件值、内部标志与结果表。
+
+写 TUI 用例的规则：
+
+- 继承 `_TuiCase`（`test_tui_app.py`）或 `_UpdateCase`（`test_tui_update.py`），**不要**自己 `run_test()`；
+  确实需要「全新启动语义」（例如启动那一刻的自动更新检查）才用文件里的 `_fresh_app()`。
+- 断言前用 `wait_until(条件)` 而不是睡固定时间；等 worker 线程时先 `not thread.is_alive()` 再 `join`，
+  别在会话协程里阻塞 `join`（会卡住会话事件循环）。
+- 弹窗按钮动作用 `Button.press()`，别连点触发 0.2s 点击动画。
+- 依赖了 Textual 私有 API（`textual.widgets._select`），**升级 textual 后必须重跑 TUI 用例**。
+- 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
+  把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
+
+**耗时预算**：全量 `unittest discover tests` 本机约 32s（约 1100 个用例）；超过 ~90s 视为回归，
+先看是不是有人又在 TUI 用例里逐用例新建 App 或加固定睡眠。
+
 ## 跨平台验证（已删除 POSIX 模拟层）
 
 历史上 `scripts/sim_posix_tests.py` 在 Windows 上把 `core.platform_compat` 的常量钉成 Linux 跑全量。
@@ -79,7 +141,7 @@ class TestSomething(WindowsBehaviorMixin, unittest.TestCase):
 - **超时测试**：`test_run_ffmpeg_timeout_kills_hung_process` 用 `patch('queue.Queue.get', side_effect=Empty())` + 伪造 `time.monotonic` 模拟挂起。**不要**用无限 stdout 迭代器模拟（读取线程被喂饱，永远到不了截止分支，实测会死锁）。
 - **GPU 缓存**：`test_ffmpeg.py` 的 `setUp` 必须 `clear_gpu_cache()`，否则模块级 `_GPU_DETECT_CACHE` 会跨用例泄漏。
 - **路径断言归一化**：Windows runner 的 `%TEMP%` 是 8.3 短路径，与 `realpath` 展开结果不同；统一用 `_real()` = `os.path.normcase(os.path.realpath(...))`。
-- **测试不得写项目外文件**：用 `tempfile.TemporaryDirectory()` 并在 `tearDown` 清理。
+- **测试不得写项目目录**：临时文件用 `tempfile.TemporaryDirectory()`，运行时数据目录用 `tests/isolation.py` 隔离（见上），别让用例在仓库里造 `history/`、`tmp/` 或改写真实历史记录。
 - **TUI 禁止 print** 与布局回归由 `test_tui_layers.py` / `test_tui_app.py` 静态与运行时兜底，改 TUI 必跑。
 - **GUI 闪窗**：构造期间对无父控件调用 `setVisible/show` 会产生顶层窗口，`test_gui_no_flash_windows.py` 会抓。
 
@@ -91,4 +153,4 @@ class TestSomething(WindowsBehaviorMixin, unittest.TestCase):
 | ubuntu/macos: 断言 Windows 字符串失败 | 用例没钉平台 → 用 `windows_platform()`，或改可移植断言 |
 | macOS: `bash: VAR<?>: unbound variable` | 变量紧跟中文没写 `${VAR}`（bash 3.2） |
 | Windows: 中文日志编码错误 | 缺 `PYTHONUTF8=1` / `PYTHONIOENCODING=utf-8` |
-| 打包 job: 缺产物 | `build.py` 参数变化、AppImage/dmg 脚本契约变化（跑 `test_packaging_scripts.py`） |
+| 打包 job: 缺产物 | `build.py` 参数变化、AppImage/dmg 脚本契约变化（跑 `test_pack_release.py` 的 `TestPackagingScripts`） |
