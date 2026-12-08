@@ -37,6 +37,42 @@ QToolTip {{
     font-size: 12px;
 }}
 
+/* ── 菜单 / 上下文菜单（托盘右键等）：WinUI MenuFlyout ──
+   注意：QMenu 也是 QWidget，会被上面的通用透明背景规则命中；不显式给
+   底板颜色时弹出层会透出黑色（实机托盘右键菜单全黑就是这个原因）。 */
+QMenu {{
+    background-color: {popup};
+    color: {text};
+    border: 1px solid {flyout_stroke};
+    border-radius: 8px;              /* OverlayCornerRadius */
+    padding: 4px;
+}}
+QMenu::item {{
+    background-color: transparent;
+    color: {text};
+    min-width: 132px;
+    padding: 6px 12px;               /* 14px 字 + 12px → 32epx 菜单项高度 */
+    border-radius: 4px;
+}}
+QMenu::item:selected {{
+    background-color: {control_secondary};
+    color: {text};
+}}
+QMenu::item:pressed {{
+    background-color: {control_tertiary};
+}}
+QMenu::item:disabled {{
+    color: {text_disabled};
+}}
+QMenu::separator {{
+    height: 1px;
+    background-color: {divider};
+    margin: 4px 8px;
+}}
+QMenu::icon {{
+    padding-left: 8px;
+}}
+
 /* ── 滚动条（条形控件：4px 圆角）── */
 QScrollBar:vertical {{
     background: transparent;
@@ -115,7 +151,7 @@ QLabel#pageTitle {{
 }}
 QLabel#appTitle {{
     color: {text};
-    font-size: 24px;
+    font-size: 28px;   /* WinUI Title：Fluent 2 字阶 28（原 24 不在字阶上） */
     font-weight: 600;
     background-color: transparent;
 }}

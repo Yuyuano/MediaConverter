@@ -413,6 +413,13 @@ class UpdateDialog(QDialog):
         super().accept()
 
     def closeEvent(self, event):
+        """窗口 × / 系统关闭：按「下次再说」处理并发出 finished。
+
+        与 :class:`AboutDialog` 同理，必须调用 ``super().closeEvent()``
+        让 ``QDialog`` 走 ``reject()`` → ``finished``，否则主窗口会一直缓存
+        这个已隐藏的对话框，之后再发现新版本也弹不出来（只会 ``raise_()``
+        一个不可见的窗口）。
+        """
         self.cleanup()
         self._handle_dismiss()
-        event.accept()
+        super().closeEvent(event)

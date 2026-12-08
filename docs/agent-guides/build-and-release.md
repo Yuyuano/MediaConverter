@@ -21,7 +21,7 @@ python build.py --ui tui --variant slim --dry-run    # 只打印参数
 ## pack_release.py（发布包）
 
 ```bash
-python pack_release.py [--dist dist-release] [--version 5.6.5]
+python pack_release.py [--dist dist-release] [--version 5.6.6]
 ```
 
 - Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。

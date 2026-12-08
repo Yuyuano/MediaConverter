@@ -28,10 +28,12 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
+from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QKeySequence, QResizeEvent, QShortcut  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox  # noqa: E402
 
 from core import updater  # noqa: E402
+from core.app_settings import AppSettings  # noqa: E402
 from core.constants import APP_VERSION  # noqa: E402
 from gui import design as D  # noqa: E402
 from gui.main_window import MainWindow, _as_text, _fmt_to_media_type  # noqa: E402
@@ -103,6 +105,7 @@ class _GuiTestBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
         self.settings = updater.UpdateSettings.load(self.dir / 'update.json')
+        self.app_settings = AppSettings.load(self.dir / 'settings.json')
         self.build_info = updater.BuildInfo(
             ui='gui', variant='source', frozen=False, installed=False,
             program_dir=self.dir / 'MediaConverter', exe_path=None)
@@ -117,6 +120,12 @@ class _GuiTestBase(unittest.TestCase):
         self._patch('gui.main_window.DetectWorker', return_value=self.detect_worker)
         self._patch_new('gui.main_window.QTimer', self.qTimer)
         self._patch_object(updater, 'detect_build_info', return_value=self.build_info)
+        # 托盘默认不可用：除 TestTray 外，所有用例都跑「没有托盘」这条路径
+        self.tray_cls = self._patch('gui.main_window.QSystemTrayIcon')
+        self.tray_cls.isSystemTrayAvailable.return_value = False
+        self.tray_cls.MessageIcon.Information = 'info'
+        self.tray_cls.ActivationReason.Trigger = 'trigger'
+        self.tray_cls.ActivationReason.DoubleClick = 'double'
 
     # ── 替身 / 生命周期 ──
     def _make_converter(self):
@@ -153,7 +162,8 @@ class _GuiTestBase(unittest.TestCase):
         self._patches = []
 
     def _window(self, theme_mgr=None):
-        window = MainWindow(theme_mgr=theme_mgr, update_settings=self.settings)
+        window = MainWindow(theme_mgr=theme_mgr, update_settings=self.settings,
+                            app_settings=self.app_settings)
         self._windows.append(window)
         return window
 
@@ -562,9 +572,11 @@ class TestAboutDialogFlow(_GuiTestBase):
         self.assertEqual(dialog_cls.call_args.kwargs['current_version'], APP_VERSION)
         self.assertIs(dialog_cls.call_args.kwargs['build_info'], self.build_info)
         self.assertIs(dialog_cls.call_args.kwargs['settings'], self.settings)
+        self.assertIs(dialog_cls.call_args.kwargs['app_settings'], self.app_settings)
         dialog.show.assert_called_once()
         dialog.raise_.assert_called_once()
         dialog.activateWindow.assert_called_once()
+        dialog.tray_setting_changed.connect.assert_called_once()
         self.assertIs(window._about_dialog, dialog)
 
     def test_open_about_raises_existing_dialog(self):
@@ -586,6 +598,25 @@ class TestAboutDialogFlow(_GuiTestBase):
         dialog_cls.assert_called_once()
         self.assertIs(window._about_dialog, dialog_cls.return_value)
 
+    def test_open_about_recreates_when_cached_dialog_hidden(self):
+        """缓存里的对话框已隐藏（关闭流程留下的僵尸实例）时必须重建。
+
+        回归：只 ``raise_()`` 一个不可见窗口等于什么都没发生，用户看到的是
+        「关于窗口只能打开一次，关掉后再也打不开」。
+        """
+        window = self._window()
+        stale = MagicMock(name='HiddenAboutDialog')
+        stale.isVisible.return_value = False
+        window._about_dialog = stale
+        dialog_cls = self._patch('gui.main_window.AboutDialog')
+        window._open_about()
+        dialog_cls.assert_called_once()
+        dialog_cls.return_value.show.assert_called_once()
+        self.assertIs(window._about_dialog, dialog_cls.return_value)
+        stale.raise_.assert_not_called()
+        stale.cleanup.assert_called_once()
+        stale.deleteLater.assert_called_once()
+
     def test_clear_about_dialog_only_clears_matching(self):
         window = self._window()
         dialog = MagicMock()
@@ -597,6 +628,241 @@ class TestAboutDialogFlow(_GuiTestBase):
         window._clear_about_dialog(dialog)
         self.assertIsNone(window._about_dialog)
         dialog.deleteLater.assert_called_once()
+
+
+class TestTray(_GuiTestBase):
+    """关闭到系统托盘：默认开启，首次关闭询问，最小化行为不变。"""
+
+    def setUp(self):
+        super().setUp()
+        # 关闭窗口可能会弹「缩小到托盘 / 直接关闭」询问框：默认按「直接关闭」处理，
+        # 需要弹窗语义的用例自己覆盖返回值。
+        self.ask = self._patch_object(MainWindow, '_ask_close_action',
+                                      return_value=('quit', True))
+
+    def _tray_window(self, theme_mgr=None, **settings):
+        self.tray_cls.isSystemTrayAvailable.return_value = True
+        for key, value in settings.items():
+            setattr(self.app_settings, key, value)
+        return self._window(theme_mgr=theme_mgr)
+
+    def test_tray_created_by_default(self):
+        window = self._tray_window()
+        self.assertIsNotNone(window._tray)
+        self.tray_cls.assert_called_once()
+        tray = self.tray_cls.return_value
+        tray.setContextMenu.assert_called_once()
+        tray.show.assert_called_once()
+        self.assertIn('MediaConverter', tray.setToolTip.call_args.args[0])
+
+    def test_no_tray_when_setting_disabled(self):
+        window = self._tray_window(close_to_tray=False)
+        self.assertIsNone(window._tray)
+        self.tray_cls.assert_not_called()
+
+    def test_no_tray_when_desktop_has_no_tray(self):
+        """GNOME 没装 AppIndicator 等场景：不能启用，否则窗口会被藏进不存在的地方。"""
+        window = self._window()          # 基类默认 isSystemTrayAvailable=False
+        self.assertIsNone(window._tray)
+        self.tray_cls.assert_not_called()
+
+    # ── 最小化：保持普通行为 ──
+    def test_minimize_keeps_window_visible(self):
+        window = self._tray_window(close_tray_asked=True)
+        window.show()
+        window.showMinimized()
+        self.assertTrue(window.isVisible())
+        self.qTimer.singleShot.assert_not_called()   # 不再有「最小化→托盘」的延迟隐藏
+
+    # ── 关闭：首次询问 / 记住选择 ──
+    def test_first_close_asks_and_hides_to_tray(self):
+        window = self._tray_window(close_tray_asked=False)
+        window.show()
+        self.ask.return_value = ('tray', True)
+        window.close()
+        self.assertFalse(window.isVisible())          # 收进托盘而不是退出
+        self.assertIsNotNone(window._tray)
+        self.ask.assert_called_once()
+        self.assertTrue(self.app_settings.close_to_tray)
+        self.assertTrue(self.app_settings.close_tray_asked)
+        window._tray.showMessage.assert_called_once()  # 首次收进托盘给气泡提示
+
+    def test_first_close_quit_remembers_choice(self):
+        window = self._tray_window(close_tray_asked=False)
+        window.show()
+        self.ask.return_value = ('quit', True)
+        window.close()
+        self.assertFalse(window.isVisible())
+        self.assertIsNone(window._tray)                # 退出时托盘图标被清理
+        self.assertFalse(self.app_settings.close_to_tray)
+        self.assertTrue(self.app_settings.close_tray_asked)
+
+    def test_first_close_without_remember_asks_next_time(self):
+        window = self._tray_window(close_tray_asked=False)
+        window.show()
+        self.ask.return_value = ('tray', False)
+        window.close()
+        self.assertFalse(window.isVisible())
+        self.assertFalse(self.app_settings.close_tray_asked)
+        window.show()
+        window.close()
+        self.assertEqual(self.ask.call_count, 2)
+
+    def test_close_cancel_keeps_window(self):
+        window = self._tray_window(close_tray_asked=False)
+        window.show()
+        self.ask.return_value = ('cancel', False)
+        window.close()
+        self.assertTrue(window.isVisible())
+        self.assertTrue(self.app_settings.close_to_tray)   # 未做任何改动
+
+    def test_close_after_remembering_tray_hides_without_asking(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=True)
+        window.show()
+        window.close()
+        self.assertFalse(window.isVisible())
+        self.ask.assert_not_called()
+
+    def test_close_after_remembering_quit_exits_without_asking(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=False)
+        window.show()
+        window.close()
+        self.assertFalse(window.isVisible())
+        self.assertIsNone(window._tray)
+        self.ask.assert_not_called()
+
+    # ── 托盘菜单 ──
+    def test_tray_menu_quit_bypasses_close_to_tray(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=True)
+        window.show()
+        window._quit_from_tray()
+        self.assertFalse(window.isVisible())
+        self.assertIsNone(window._tray)
+        self.ask.assert_not_called()
+
+    def test_tray_restore_shows_window_again(self):
+        window = self._tray_window(close_tray_asked=True)
+        window.show()
+        window.close()
+        self.assertFalse(window.isVisible())
+        window._on_tray_activated('double')
+        self.assertTrue(window.isVisible())
+
+    def test_quitting_tray_removes_icon(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=True)
+        tray = window._tray
+        window._quit_from_tray()
+        self.assertIsNone(window._tray)
+        tray.hide.assert_called_once()
+
+    # ── 「关于」里的开关 ──
+    def test_tray_menu_is_styled_popup(self):
+        """托盘菜单必须是带样式底板的弹出层（否则实机上会渲染成全黑）。"""
+        window = self._tray_window(close_tray_asked=True)
+        menu = window._tray.setContextMenu.call_args.args[0]
+        self.assertIsInstance(menu, QMenu)
+        self.assertTrue(menu.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground))
+        labels = [action.text() for action in menu.actions() if not action.isSeparator()]
+        self.assertIn('显示主窗口', labels)
+        self.assertIn('退出', labels)
+
+    def test_tray_menu_scheme_items(self):
+        """菜单项：显示主窗口 / 打开输出目录 / 关于 / 分隔 / 退出。"""
+        window = self._tray_window(close_tray_asked=True)
+        menu = window._tray.setContextMenu.call_args.args[0]
+        labels = [action.text() for action in menu.actions() if not action.isSeparator()]
+        self.assertEqual(labels, ['显示主窗口', '打开输出目录', '关于', '退出'])
+        self.assertEqual(len([a for a in menu.actions() if a.isSeparator()]), 1)
+
+    def test_tray_show_action_restores_window(self):
+        window = self._tray_window(close_tray_asked=True)
+        window.show()
+        window.close()             # 收进托盘（已记住 → 不问）
+        self.assertFalse(window.isVisible())
+        window._tray_show_action.trigger()
+        self.assertTrue(window.isVisible())
+
+    def test_tray_about_action_opens_dialog(self):
+        window = self._tray_window(close_tray_asked=True)
+        dialog_cls = self._patch('gui.main_window.AboutDialog')
+        window._tray_about_action.trigger()
+        dialog_cls.assert_called_once()
+
+    def test_tray_output_action_disabled_without_output(self):
+        window = self._tray_window(close_tray_asked=True)
+        window._refresh_tray_menu()
+        self.assertFalse(window._tray_output_action.isEnabled())
+        window._open_tray_output_dir()
+        self.assertIn('没有输出目录', window._status_label.text())
+
+    def test_tray_output_action_opens_last_output_dir(self):
+        window = self._tray_window(close_tray_asked=True)
+        out_dir = self.dir / 'out'
+        out_dir.mkdir()
+        page = window.pages['video']
+        page.last_output_dir = lambda: str(out_dir)
+        window._refresh_tray_menu()
+        self.assertTrue(window._tray_output_action.isEnabled())
+        with patch('gui.main_window.pc.open_path', return_value=True) as opened:
+            window._open_tray_output_dir()
+        opened.assert_called_once_with(str(out_dir))
+
+    def test_tray_icons_follow_theme(self):
+        """菜单图标来自主题图标集（主题管理器缺失时不崩、返回空图标）。"""
+        icon_path = ROOT / 'ico' / 'Miku.ico'
+        manager = SimpleNamespace(
+            icon_path=lambda name, variant='fg': str(icon_path))
+        window = self._tray_window(theme_mgr=manager, close_tray_asked=True)
+        self.assertFalse(window._tray_show_action.icon().isNull())
+        self.assertFalse(window._tray_quit_action.icon().isNull())
+        # 主题管理器缺失时安全降级
+        window._theme_mgr = None
+        window._apply_tray_icons()
+        self.assertTrue(window._tray_show_action.icon().isNull())
+
+    def test_tray_quit_confirms_while_converting(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=True)
+        window.pages['video'].is_converting = lambda: True
+        with patch('gui.main_window.QMessageBox.question',
+                   return_value=QMessageBox.StandardButton.No) as ask:
+            window._quit_from_tray()
+        ask.assert_called_once()
+        self.assertIsNotNone(window._tray)          # 取消 → 程序还在
+        self.assertTrue(window.isVisible())         # 并把窗口还给用户
+        with patch('gui.main_window.QMessageBox.question',
+                   return_value=QMessageBox.StandardButton.Yes):
+            window._quit_from_tray()
+        self.assertIsNone(window._tray)             # 确认 → 真正退出
+
+    def test_tray_quit_without_conversion_skips_confirm(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=True)
+        window.pages['video'].is_converting = lambda: False
+        with patch('gui.main_window.QMessageBox.question') as ask:
+            window._quit_from_tray()
+        ask.assert_not_called()
+        self.assertIsNone(window._tray)
+
+    def test_toggle_off_from_about_removes_tray(self):
+        window = self._tray_window(close_tray_asked=True)
+        tray = window._tray
+        window._set_close_to_tray(False)
+        self.assertIsNone(window._tray)
+        tray.hide.assert_called_once()
+        self.assertFalse(self.app_settings.close_to_tray)
+        self.assertIn('已关闭', window._status_label.text())
+
+    def test_toggle_on_from_about_creates_tray(self):
+        window = self._tray_window(close_tray_asked=True, close_to_tray=False)
+        self.assertIsNone(window._tray)
+        window._set_close_to_tray(True)
+        self.assertIsNotNone(window._tray)
+        self.assertIn('已开启', window._status_label.text())
+
+    def test_toggle_on_without_platform_tray_reports_status(self):
+        window = self._window()          # 当前桌面没有托盘
+        window._set_close_to_tray(True)
+        self.assertIsNone(window._tray)
+        self.assertIn('没有系统托盘', window._status_label.text())
 
 
 class TestUpdateCheckFlow(_GuiTestBase):
@@ -652,6 +918,26 @@ class TestUpdateCheckFlow(_GuiTestBase):
         loaded = updater.UpdateSettings.load(self.dir / 'update.json')
         self.assertEqual(loaded.last_check, 0.0)
         self.assertEqual(window._status_label.text(), '就绪')
+
+    def test_rate_limited_result_defers_auto_check(self):
+        """被 GitHub 限流：不写检查时间，但暂停一段时间的自动检查。"""
+        window = self._checked_window()
+        result = updater.UpdateCheckResult(
+            False, APP_VERSION, error='受限', rate_limited=True)
+        with windows_platform():
+            window._on_update_checked(result)
+        window._show_update_dialog.assert_not_called()
+        loaded = updater.UpdateSettings.load(self.dir / 'update.json')
+        self.assertTrue(loaded.auto_check_deferred())
+        self.assertEqual(loaded.last_check, 0.0)
+        with windows_platform():
+            self.assertFalse(loaded.should_auto_check())
+
+    def test_plain_failure_does_not_defer_auto_check(self):
+        window = self._checked_window()
+        window._on_update_checked(
+            updater.UpdateCheckResult(False, APP_VERSION, error='网络不可用'))
+        self.assertFalse(self.settings.auto_check_deferred())
 
     def test_no_update_marks_checked_without_dialog(self):
         window = self._checked_window()
@@ -732,6 +1018,20 @@ class TestUpdateCheckFlow(_GuiTestBase):
         window._show_update_dialog(result)
         dialog_cls.assert_called_once()
         self.assertEqual(dialog.raise_.call_count, 2)
+
+    def test_show_update_dialog_recreates_when_cached_dialog_hidden(self):
+        """缓存里的更新窗已隐藏时重建，避免「发现新版本却弹不出来」。"""
+        window = self._window()
+        stale = MagicMock(name='HiddenUpdateDialog')
+        stale.isVisible.return_value = False
+        window._update_dialog = stale
+        dialog_cls = self._patch('gui.main_window.UpdateDialog')
+        window._show_update_dialog(_result())
+        dialog_cls.assert_called_once()
+        dialog_cls.return_value.show.assert_called_once()
+        self.assertIs(window._update_dialog, dialog_cls.return_value)
+        stale.raise_.assert_not_called()
+        stale.deleteLater.assert_called_once()
 
     def test_clear_update_dialog_only_clears_matching(self):
         window = self._window()
@@ -815,15 +1115,15 @@ class TestShortcutsAndNavigation(_GuiTestBase):
 
     def test_page_changed_animates_current_page_only_when_visible(self):
         window = self._window()
-        fade_in = self._patch('gui.main_window.anim.fade_in')
+        page_enter = self._patch('gui.main_window.anim.page_enter')
         window._on_page_changed(1)
         self.assertEqual(window.stack.currentIndex(), 1)
         self.assertEqual(window._status_label.text(), '当前：图片转换')
-        fade_in.assert_not_called()   # 窗口不可见时不加动画
+        page_enter.assert_not_called()   # 窗口不可见时不加动画
         window.isVisible = lambda: True
         window._on_page_changed(2)
-        fade_in.assert_called_once()
-        self.assertIs(fade_in.call_args.args[0], window.pages['audio'])
+        page_enter.assert_called_once()
+        self.assertIs(page_enter.call_args.args[0], window.pages['audio'])
 
     def test_page_changed_history_refreshes_table(self):
         window = self._window()

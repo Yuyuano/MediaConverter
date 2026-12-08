@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -617,14 +618,28 @@ class TestAutoUpdateCheck(_UpdateCase):
                 self.assertFalse(check.called)
                 self.assertNotIsInstance(app.screen, UpdateModal)
 
-    async def test_auto_check_runs_even_if_checked_recently(self):
-        """每次启动都检查：last_check 很近也不阻止（不再做 24h 节流）"""
-        settings = _settings(self.tmp, auto_check=True, last_check=1_800_000_000.0)
+    async def test_auto_check_throttled_within_six_hours(self):
+        """6 小时节流：刚检查/尝试过就不再请求（每天首次启动才检查一次）"""
+        now = time.time()
+        settings = _settings(self.tmp, auto_check=True,
+                             last_check=now - 600, last_attempt=now - 600)
+        with windows_platform(), patch.dict(os.environ, {UPDATE_ENV: '0'}), \
+                patch('core.updater.check_for_update', return_value=_latest_result()) as check:
+            async with _fresh_app(settings) as (app, pilot):
+                await wait_until(pilot, lambda: app._runtime_ready)
+                await settle(pilot)
+                self.assertFalse(check.called, '6 小时内不应重复检查')
+
+    async def test_auto_check_runs_after_throttle_window(self):
+        """超过 6 小时（例如第二天第一次启动）会重新检查"""
+        now = time.time()
+        settings = _settings(self.tmp, auto_check=True,
+                             last_check=now - 7 * 3600, last_attempt=now - 7 * 3600)
         with windows_platform(), patch.dict(os.environ, {UPDATE_ENV: '0'}), \
                 patch('core.updater.check_for_update', return_value=_latest_result()) as check:
             async with _fresh_app(settings) as (app, pilot):
                 checked = await wait_until(pilot, lambda: check.called)
-                self.assertTrue(checked, '最近检查过也必须再次检查')
+                self.assertTrue(checked, '超过 6 小时应重新检查')
 
     async def test_auto_check_busy_degrades_to_notify(self):
         """忙碌时自动检查只 notify，不打断当前流程"""

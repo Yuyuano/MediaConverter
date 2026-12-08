@@ -410,6 +410,8 @@ _ICON_BODIES: Dict[str, str] = {
                  'M2.5 12h2M19.5 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>',
     'moon':      '<path d="M20 14.2A8.3 8.3 0 0 1 9.8 4 7.2 7.2 0 1 0 20 14.2z"/>',
     'sidebar':   '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M9 4.5v15"/>',
+    'window':    '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9h18"/>',
+    'power':     '<path d="M12 4v8"/><path d="M7.8 6.2a7.5 7.5 0 1 0 8.4 0"/>',
     'play':      '<path d="M8 5.5l11 6.5-11 6.5z"/>',
     'log':       '<path d="M5 7.5l4 4-4 4"/><path d="M12 15.5h7"/>',
     'warning':   '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4"/>'
@@ -519,22 +521,32 @@ class ThemeManager:
             self._icon_dir = render_icons(self.tokens, fallback)
 
     # ── 主题切换 ──
+    def qss_text(self) -> str:
+        """渲染当前主题的 QSS 文本（**不**把它应用到整个应用上）。
+
+        独立出来便于测试：用例可以只给某个控件 ``setStyleSheet(qss_text())``，
+        避免影响同一进程里其它 GUI 用例的渲染结果。
+        """
+        if not self._template:
+            return ''
+        tokens = dict(self.tokens)
+        tokens['icons_dir'] = (self._icon_dir or self._icon_root).as_posix()
+        # 字体栈按平台注入（Windows 前缀与改造前一致，Linux/macOS 追加 CJK 回退）
+        tokens['font_family'] = gui_font_family_token()
+        tokens['font_mono'] = monospace_font_family_token()
+        # 控件最小高度同样按平台注入：QSS 的 min-height 会在 polish 时覆盖
+        # setMinimumHeight，跨平台增高必须写进样式表（Windows 值不变）
+        tokens.update(D.qss_min_heights())
+        return self._template.format(**tokens)
+
     def load_theme(self, name: str):
         if name not in self.THEMES:
             logger.warning(f"Unknown theme: {name}")
             return
         self._current = name
         self._ensure_icons()
-        if self._template:
-            tokens = dict(self.tokens)
-            tokens['icons_dir'] = (self._icon_dir or self._icon_root).as_posix()
-            # 字体栈按平台注入（Windows 前缀与改造前一致，Linux/macOS 追加 CJK 回退）
-            tokens['font_family'] = gui_font_family_token()
-            tokens['font_mono'] = monospace_font_family_token()
-            # 控件最小高度同样按平台注入：QSS 的 min-height 会在 polish 时覆盖
-            # setMinimumHeight，跨平台增高必须写进样式表（Windows 值不变）
-            tokens.update(D.qss_min_heights())
-            qss = self._template.format(**tokens)
+        qss = self.qss_text()
+        if qss:
             self._app.setStyleSheet(qss)
         self._save_pref()
 

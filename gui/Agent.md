@@ -14,6 +14,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 | `workers/` | QThread 封装：转换、批量、GPU 检测、裁剪、信息、拼接、缩略图、安装 FFmpeg、更新 |
 | `theme.py` + `styles/material.qss` | 双主题 token + QSS 模板（`{token}` 占位） |
 | `design.py` | 布局数字唯一来源（间距 / 圆角 / 控件高度 / 断点 / 快捷键序列） |
+| `anim.py` | 动效唯一来源：WinUI 时长档位、cubic-bezier 缓动、页面刷新过渡、系统动画开关 |
 
 ## 主题与 QSS（硬规则）
 
@@ -31,7 +32,26 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - **结束后必须把 worker 置 None**（`_on_convert_done` / `_on_cancel` / `cleanup`），别只依赖 `deleteLater`。
 - **禁止 `QThread.terminate()`**；`_stop_worker(worker, wait_ms)` 超时后把 worker 放进 `_pending_workers` 并连 `finished → deleteLater`（不能删除运行中的 QThread）。
 - 对话框 `closeEvent` 先断开 `log/progress/progress_pct/eta/finished` 再取消 worker，防止信号投递到已销毁对象。
+- 对话框 `closeEvent` 清理完必须调 `super().closeEvent(event)`：`QDialog` 的默认实现内部 `reject()` 才会发 `finished`，只 `event.accept()` 会跳过它，主窗口缓存的对话框永不清理 → 表现为「关于 / 更新窗口只能打开一次」。主窗口复用缓存实例前用 `MainWindow._reopen_dialog()` 判 `isVisible()`，隐藏未销毁的旧实例走 `_discard_dialog()` 后重建（`raise_()` 对不可见窗口是空操作）。
 - 无父控件的 `QWidget` 本身就是顶层窗口：构造期间先 `addWidget`/`setParent` 再 `setVisible`，否则 Windows 启动会连续闪窗（回归测试 `test_gui_no_flash_windows.py`）。
+
+## 动效规范（WinUI 3 / Fluent）
+
+**唯一来源是 `gui/anim.py`**：控件里禁止 `setDuration(160)`、`QEasingCurve.Type.OutCubic` 这类自写参数（`tests/test_winui_spec.py` 用 AST 扫描兜底，新增违规会直接失败）。
+
+| 用途 | 参数 | WinUI 依据 |
+|---|---|---|
+| 时长档位 | `DURATION_FASTER 83` / `DURATION_FAST 167` / `DURATION_NORMAL 250` / `DURATION_SLOW 333` | `ControlFaster/Fast/NormalAnimationDuration`（333ms 是 Flyout 等大面板的字面量） |
+| 进场缓动 | `EASE_ENTER` = `cubic-bezier(0, 0, 0, 1)`（Fast Out, Slow In） | Timing and easing |
+| 退场缓动 | `EASE_EXIT` = `cubic-bezier(1, 0, 1, 1)`（Slow Out, Fast In） | 同上 |
+| 既有元素点到点 | `EASE_MOVE` = `cubic-bezier(0.55, 0.55, 0, 1)` | Motion in Windows 用途表 |
+| 纯透明度 | `EASE_FADE` = Linear，83ms | 同上「Bare Minimum」 |
+| 页面切换 | `page_enter()`：上滑 24epx / 400ms（`EASE_ENTER`）+ 淡入 200ms | `NavigationThemeTransition` / 页面刷新（`EntranceNavigationTransitionInfo`） |
+
+- 切页一律 `anim.page_enter(page)`；内容出现/消失用 `fade_in` / `fade_out`；折叠展开、侧栏折叠、进度条取值用 `animate_height` / `animate_fixed_width` / `EASE_MOVE`。
+- 位移必须走布局（`contentsMargins`），**不能**直接改 widget 几何——后者会被布局在下一帧覆盖；`page_enter` 结束（或被中断）时恢复原始边距。
+- **必须尊重系统动画开关**：`anim.motion_enabled()` 的优先级是「代码覆盖 > `MEDIACONVERTER_REDUCE_MOTION=1` > Windows『设置 → 辅助功能 → 动画效果』（`pc.animations_enabled()`，读 `SPI_GETCLIENTAREAANIMATION`）」。关闭时不播动画、直接落终态并同步调用 `on_finished`，绝不把控件留在半透明 / 半高状态。
+- Qt 限制：QSS 没有 transition，也没有 focus-visible（鼠标点击同样触发 `:focus`），因此焦点视觉仍是 1px 强调色描边，不做 WinUI 的 2px 外置焦点矩形——写进规范前先确认不会让鼠标用户看到“键盘焦点”。
 
 ## 平台适配（GUI 侧）
 
@@ -54,6 +74,18 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - `progress_panel` 用 `QTextEdit` + `insertHtml()`/`insertBlock()`（`appendHtml()` 已在 PyQt6 6.7 移除）；ffmpeg 原始行先 `html.escape`；日志默认折叠，warning/error 自动展开。
 - 状态栏消息用动态属性 `level` 驱动 QSS，不写 inline stylesheet。
 - 关于 / 更新设置：`about_dialog.py`；更新提醒：`update_dialog.py`；网络与版本比较全部在 `core/updater.py`。
+
+## 系统托盘（关闭到托盘）
+
+- **点窗口 × 时收进托盘**（**不是**最小化——最小化仍是普通最小化，`changeEvent` 不再拦截）；偏好存 `history/settings.json`（`core.app_settings.AppSettings`：`close_to_tray` 默认开、`close_tray_asked` 记录是否问过），「关于」→「窗口」卡片的「关闭窗口时缩小到系统托盘」可关闭，切换后立即生效（`MainWindow._set_close_to_tray()`），不需要重启。
+- **首次关闭询问**：`_resolve_close_action()` 在 `closeEvent` 里决定 `'tray' / 'quit' / 'cancel'`；未询问过时弹「缩小到托盘 / 直接关闭 / 取消」+「记住我的选择」，勾选则写回 `close_to_tray` 并标记 `close_tray_asked`；不勾选则下次关闭继续问；取消 = `event.ignore()`，什么都不改。
+- **必须能真正退出**：托盘菜单「退出」、自动更新重启会先置 `_force_quit = True` 再 `close()`，绕过「关闭到托盘」；`_teardown_tray()` 只在真正退出（或用户在「关于」里关掉开关）时调用。
+- `MainWindow._setup_tray()` 只在 `close_to_tray` 为真 **且** `QSystemTrayIcon.isSystemTrayAvailable()` 为真时创建托盘图标。GNOME 未装 AppIndicator 扩展等场景没有托盘，此时 `close_to_tray` 不生效、关闭窗口直接退出——否则窗口会被藏进不存在的地方。
+- 托盘菜单「显示主窗口 / 打开输出目录 / 关于 / 分隔 / 退出」，全部带 Fluent 线性图标（`theme.icon_path()` 的 `window` / `folder` / `info` / `power`，主题切换后 `_apply_tray_icons()` 重取）；`aboutToShow` 时 `_refresh_tray_menu()` 按「当前页 → 任意页最近一次输出」把「打开输出目录」置灰/启用。
+- 托盘「退出」前若任一页 `is_converting()` 为真，先弹确认（默认「否」）；取消时把窗口还给用户，避免误点打断转换。
+- 双击图标恢复（`showNormal()` + `raise_()` + `activateWindow()`）；首次收进托盘弹一次气泡提示。
+- **菜单样式**：`material.qss` 里有完整的 `QMenu` 规则（`popup` 底板 + `flyout_stroke` 描边 + 8px 圆角 + 32epx 项 + `control_secondary` 悬停 + `divider` 分隔线）。缺了它菜单会**整块变黑**——顶层 `QWidget { background-color: transparent }` 会命中 `QMenu`，弹出层没有底板就透出黑色；托盘菜单还要 `WA_TranslucentBackground` 才能显示圆角。回归测试见 `tests/test_gui_menu_style.py`。
+- 测试见 `tests/test_gui_main_window.py::TestTray`：`QSystemTrayIcon` 整体替身，`_ask_close_action` 默认返回「直接关闭」，需要弹窗语义的用例自己覆盖；`tests/test_app_settings.py` 覆盖默认值、落盘、「记住 / 不记住」以及 `minimize_to_tray` 旧键迁移。
 
 ## 测试入口
 

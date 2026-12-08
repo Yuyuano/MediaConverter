@@ -252,17 +252,17 @@ class FileDropWidget(QWidget):
         self._hide_info_row()
         self.file_selected.emit('')
 
-    # ── 信息条进出场（淡入淡出，避免生硬闪现）──
+    # ── 信息条进出场（WinUI「Bare Minimum」：线性淡入淡出 83ms）──
     def _show_info_row(self):
         if self._info_row.isVisible():
             return
         self._info_row.setVisible(True)
-        anim.fade_in(self._info_row, duration=anim.DURATION_BASE)
+        anim.fade_in(self._info_row)
 
     def _hide_info_row(self):
         if not self._info_row.isVisible():
             return
-        anim.fade_out(self._info_row, duration=anim.DURATION_FAST,
+        anim.fade_out(self._info_row,
                       on_finished=lambda: self._info_row.setVisible(False))
 
     def set_file_info(self, info: dict):

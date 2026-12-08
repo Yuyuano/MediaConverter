@@ -10,7 +10,7 @@ from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QProgressBar, QTextEdit,
     QPushButton, QLabel, QSizePolicy,
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QEasingCurve
+from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation
 from PyQt6.QtGui import QIcon
 
 from gui import anim
@@ -167,15 +167,20 @@ class ProgressPanel(QWidget):
             except RuntimeError:
                 pass
             self._anim = None
-        anim = QPropertyAnimation(self.progress_bar, b"value")
-        anim.setDuration(300)
-        anim.setStartValue(self.progress_bar.value())
-        anim.setEndValue(target)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if not anim.motion_enabled():
+            self.progress_bar.setRange(0, 100)
+            self.progress_bar.setValue(int(target))
+            return
+        # WinUI「既有元素点到点」：250ms + cubic-bezier(0.55,0.55,0,1)
+        animation = QPropertyAnimation(self.progress_bar, b"value")
+        animation.setDuration(anim.DURATION_NORMAL)
+        animation.setStartValue(self.progress_bar.value())
+        animation.setEndValue(target)
+        animation.setEasingCurve(anim.EASE_MOVE)
         self.progress_bar.setRange(0, 100)
-        anim.finished.connect(lambda a=anim: self._on_anim_finished(a))
-        anim.start()
-        self._anim = anim
+        animation.finished.connect(lambda a=animation: self._on_anim_finished(a))
+        animation.start()
+        self._anim = animation
 
     def _on_anim_finished(self, anim):
         try:

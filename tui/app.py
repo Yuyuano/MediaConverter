@@ -771,6 +771,14 @@ class MediaConverterTUI(App):
         if not isinstance(result, updater.UpdateCheckResult):
             return
         if not result.ok:
+            # 失败也记一次「尝试」：6 小时节流据此生效
+            self._update_settings.mark_attempted()
+            if getattr(result, 'rate_limited', False):
+                # GitHub API 限流：暂停一段时间的自动检查，避免反复撞限流
+                self._update_settings.defer_auto_check(updater.RATE_LIMIT_BACKOFF)
+                logger.info(
+                    '自动检查更新被 GitHub 限流，已暂停自动检查 %s 分钟',
+                    updater.RATE_LIMIT_BACKOFF // 60)
             logger.debug('自动检查更新失败: %s', result.error)
             return
         self._update_settings.mark_checked()

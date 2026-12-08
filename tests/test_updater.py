@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 from pathlib import Path
@@ -67,6 +68,36 @@ def _release_payload(version='5.7.0', assets=None):
 def _sha256(payload: bytes) -> str:
     """测试用 SHA256（小写 hex）。"""
     return hashlib.sha256(payload).hexdigest()
+
+
+def _feed_xml(entries=None) -> str:
+    """构造 GitHub ``releases.atom`` 片段（条目顺序故意打乱，还带预发布版本）。"""
+    if entries is None:
+        entries = [
+            ('v5.6.4', '2026-12-01T08:00:00Z'),
+            ('v5.8.0-beta.1', '2026-12-09T08:00:00Z'),
+            ('v5.7.0', '2026-12-08T08:39:46Z'),
+        ]
+    body = []
+    for tag, updated in entries:
+        body.append(
+            '  <entry>\n'
+            f'    <id>tag:github.com,2008:Repository/1148831442/{tag}</id>\n'
+            f'    <updated>{updated}</updated>\n'
+            '    <link rel="alternate" type="text/html" '
+            f'href="https://github.com/Yuyuano/MediaConverter/releases/tag/{tag}"/>\n'
+            f'    <title>MediaConverter {tag}</title>\n'
+            '    <content type="html">&lt;h1&gt;更新内容&lt;/h1&gt;'
+            '&lt;ul&gt;&lt;li&gt;修复若干问题&lt;/li&gt;&lt;/ul&gt;</content>\n'
+            '  </entry>'
+        )
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<feed xmlns="http://www.w3.org/2005/Atom">\n'
+        '  <id>tag:github.com,2008:/Yuyuano/MediaConverter/releases</id>\n'
+        '  <title>Release notes from MediaConverter</title>\n'
+        + '\n'.join(body) + '\n</feed>\n'
+    )
 
 
 def _asset(name, size=100, digest=''):
@@ -161,27 +192,87 @@ class TestReleaseParsing(unittest.TestCase):
     def test_check_for_update_http_errors(self):
         error = urllib.error.HTTPError('https://x', 403, 'Forbidden', {}, None)
         with patch.object(updater, '_http_get_json', side_effect=error):
-            result = updater.check_for_update()
+            result = updater.check_for_update(allow_feed_fallback=False)
         self.assertFalse(result.ok)
         self.assertIn('受限', result.error)
+        self.assertTrue(result.rate_limited)
 
         not_found = urllib.error.HTTPError('https://x', 404, 'Not Found', {}, None)
         with patch.object(updater, '_http_get_json', side_effect=not_found):
-            result = updater.check_for_update()
+            result = updater.check_for_update(allow_feed_fallback=False)
         self.assertFalse(result.ok)
         self.assertIn('Release', result.error)
+        self.assertFalse(result.rate_limited)
 
     def test_check_for_update_network_error(self):
         with patch.object(updater, '_http_get_json',
                           side_effect=urllib.error.URLError('offline')):
-            result = updater.check_for_update()
+            result = updater.check_for_update(allow_feed_fallback=False)
         self.assertFalse(result.ok)
         self.assertIn('无法连接', result.error)
+
+    def test_rate_limited_falls_back_to_release_feed(self):
+        """API 被限流（403）时改用不消耗配额的 Atom 源，仍能发现新版本。"""
+        error = urllib.error.HTTPError('https://x', 403, 'Forbidden', {}, None)
+        with patch.object(updater, '_http_get_json', side_effect=error), \
+                patch.object(updater, '_http_get_text', return_value=_feed_xml()) as feed:
+            result = updater.check_for_update('5.6.1')
+        feed.assert_called_once_with(updater.RELEASES_FEED_URL, 15.0)
+        self.assertTrue(result.ok)
+        self.assertTrue(result.update_available)
+        self.assertEqual(result.latest_version, '5.7.0')
+        # Atom 源没有附件列表：Windows 端会退化为「打开下载页」手动下载
+        self.assertEqual(result.latest.assets, ())
+
+    def test_network_error_falls_back_to_release_feed(self):
+        """api.github.com 连不上（被墙 / DNS 失败）时同样降级到 Atom 源。"""
+        with patch.object(updater, '_http_get_json',
+                          side_effect=urllib.error.URLError('blocked')), \
+                patch.object(updater, '_http_get_text', return_value=_feed_xml()):
+            result = updater.check_for_update('5.6.1')
+        self.assertTrue(result.ok)
+        self.assertEqual(result.latest_version, '5.7.0')
+
+    def test_rate_limited_when_feed_also_fails(self):
+        error = urllib.error.HTTPError('https://x', 429, 'Too Many Requests', {}, None)
+        with patch.object(updater, '_http_get_json', side_effect=error), \
+                patch.object(updater, '_http_get_text',
+                             side_effect=urllib.error.URLError('offline')):
+            result = updater.check_for_update('5.6.1')
+        self.assertFalse(result.ok)
+        self.assertTrue(result.rate_limited)
+        self.assertIn('60', result.error)
 
     def test_check_for_update_parse_error(self):
         with patch.object(updater, '_http_get_json', return_value={'tag_name': ''}):
             result = updater.check_for_update()
         self.assertFalse(result.ok)
+
+
+class TestReleaseFeedParsing(unittest.TestCase):
+    """Release Atom 源（API 限流时的降级来源）解析。"""
+
+    def test_parse_feed_picks_highest_stable_version(self):
+        info = updater.parse_release_feed(_feed_xml())
+        self.assertEqual(info.version, '5.7.0')
+        self.assertEqual(info.tag, 'v5.7.0')
+        self.assertEqual(info.published_at, '2026-12-08T08:39:46Z')
+        self.assertEqual(
+            info.page_url,
+            'https://github.com/Yuyuano/MediaConverter/releases/tag/v5.7.0')
+        self.assertIn('修复若干问题', info.notes)
+        self.assertNotIn('<li>', info.notes)
+        # Atom 源没有附件列表，下载动作由 UI 退化为「打开下载页」
+        self.assertEqual(info.assets, ())
+
+    def test_parse_feed_skips_prerelease(self):
+        with self.assertRaises(ValueError):
+            updater.parse_release_feed(
+                _feed_xml([('v5.8.0-beta.1', '2026-12-09T08:00:00Z')]))
+
+    def test_parse_feed_rejects_garbage(self):
+        with self.assertRaises(ValueError):
+            updater.parse_release_feed('not xml at all')
 
 
 class TestBuildInfo(WindowsBehaviorMixin, unittest.TestCase):
@@ -277,17 +368,37 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
         self.assertTrue(settings.auto_check)
         self.assertEqual(settings.ignored_version, '')
 
-    def test_should_auto_check_every_launch(self):
-        """每次启动都检查一次：最近刚查过也不阻止（不再做 24h 节流）。"""
+    def test_should_auto_check_once_per_day_throttled_six_hours(self):
+        """每天首次启动检查一次；距上次尝试不足 6 小时不再检查。"""
         settings = updater.UpdateSettings.load(self.path)
-        settings.last_check = 1_800_000_000.0      # 假装刚检查过
-        self.assertTrue(settings.should_auto_check())
+        now = time.time()
+        settings.last_attempt = now - 60
         with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}):
+            self.assertFalse(settings.should_auto_check())
+            self.assertFalse(updater.should_auto_check(settings))
+            settings.last_attempt = now - updater.AUTO_CHECK_INTERVAL + 60
+            self.assertFalse(settings.should_auto_check())
+            settings.last_attempt = now - updater.AUTO_CHECK_INTERVAL - 60
+            self.assertTrue(settings.should_auto_check())
             self.assertTrue(updater.should_auto_check(settings))
         settings.auto_check = False
-        self.assertFalse(settings.should_auto_check())
         with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}):
-            self.assertFalse(updater.should_auto_check(settings))
+            self.assertFalse(settings.should_auto_check())
+
+    def test_attempt_counts_for_throttle_but_not_last_check(self):
+        """失败也计入 6 小时节流，但不污染「关于」里的上次检查时间。"""
+        settings = updater.UpdateSettings.load(self.path)
+        settings.mark_attempted(1_800_000_000.0)
+        loaded = updater.UpdateSettings.load(self.path)
+        self.assertEqual(loaded.last_attempt, 1_800_000_000.0)
+        self.assertEqual(loaded.last_check, 0.0)
+
+    def test_mark_checked_sets_both_timestamps(self):
+        settings = updater.UpdateSettings.load(self.path)
+        settings.mark_checked(1_800_000_000.0)
+        loaded = updater.UpdateSettings.load(self.path)
+        self.assertEqual(loaded.last_check, 1_800_000_000.0)
+        self.assertEqual(loaded.last_attempt, 1_800_000_000.0)
 
     def test_mark_checked_persists(self):
         settings = updater.UpdateSettings.load(self.path)
@@ -322,6 +433,26 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
             self.assertFalse(updater.should_auto_check(settings))
         with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': '0'}):
             self.assertTrue(updater.should_auto_check(settings))
+
+    def test_rate_limit_backoff_pauses_auto_check(self):
+        """被限流后暂停自动检查：不写 last_check，但退避窗口内不再自动请求。"""
+        settings = updater.UpdateSettings.load(self.path)
+        self.assertFalse(settings.auto_check_deferred())
+        settings.defer_auto_check(600)
+        self.assertTrue(settings.auto_check_deferred())
+        loaded = updater.UpdateSettings.load(self.path)
+        self.assertTrue(loaded.auto_check_deferred())
+        with patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}):
+            self.assertFalse(loaded.should_auto_check())
+        # 退避不影响手动检查，也不写「上次检查时间」
+        self.assertEqual(loaded.last_check, 0.0)
+
+    def test_mark_checked_clears_backoff(self):
+        settings = updater.UpdateSettings.load(self.path)
+        settings.defer_auto_check(600)
+        settings.mark_checked(1_800_000_000.0)
+        self.assertFalse(settings.auto_check_deferred())
+        self.assertFalse(updater.UpdateSettings.load(self.path).auto_check_deferred())
 
 
 class TestAssetSelection(WindowsBehaviorMixin, unittest.TestCase):

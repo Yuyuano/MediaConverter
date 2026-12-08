@@ -27,9 +27,10 @@
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QLabel, QPushButton, QGridLayout, QSizePolicy,
 )
-from PyQt6.QtCore import Qt, QPropertyAnimation, QEasingCurve
+from PyQt6.QtCore import Qt, QPropertyAnimation
 from PyQt6.QtGui import QIcon
 
+from gui import anim as motion
 from gui import design as D
 from gui.theme import get_theme
 
@@ -167,26 +168,36 @@ class CollapsibleSection(QWidget):
             except RuntimeError:
                 pass
             self._current_anim = None
-        anim = QPropertyAnimation(self.content, b"maximumHeight")
-        anim.setDuration(160)
-        anim.setEasingCurve(QEasingCurve.Type.OutCubic)
+        if not motion.motion_enabled():
+            # 系统关闭动画（WinUI 行为一致）：直接切到终态，不留半透明/半高状态
+            self.content.setMaximumHeight(16777215 if desired else 0)
+            self.content.setVisible(desired)
+            self._animating = False
+            self._expanded = desired
+            self._update_arrow()
+            self._flush_pending()
+            return
+        animation = QPropertyAnimation(self.content, b"maximumHeight")
+        # WinUI：折叠展开属于「既有元素点到点」，250ms + cubic-bezier(0.55,0.55,0,1)
+        animation.setDuration(motion.DURATION_NORMAL)
+        animation.setEasingCurve(motion.EASE_MOVE)
 
         if self._expanded:
             self._target_height = self.content.height()
-            anim.setStartValue(self._target_height)
-            anim.setEndValue(0)
-            anim.finished.connect(self._on_collapse_end)
+            animation.setStartValue(self._target_height)
+            animation.setEndValue(0)
+            animation.finished.connect(self._on_collapse_end)
         else:
             self.content.show()
             self.content.setMaximumHeight(0)
             self.content.adjustSize()
             full = self.content.sizeHint().height()
-            anim.setStartValue(0)
-            anim.setEndValue(full)
-            anim.finished.connect(self._on_expand_end)
+            animation.setStartValue(0)
+            animation.setEndValue(full)
+            animation.finished.connect(self._on_expand_end)
 
-        self._current_anim = anim
-        anim.start()
+        self._current_anim = animation
+        animation.start()
 
     def _on_collapse_end(self):
         self._expanded = False

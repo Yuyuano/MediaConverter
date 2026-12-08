@@ -22,6 +22,7 @@
 | `constants.py` | 扩展名集合、`APP_VERSION`（唯一版本来源）、默认编码参数、超时 |
 | `ffmpeg.py` / `ffmpeg_setup.py` | FFmpeg 探测 + GPU 检测 / 安装提示，见 `docs/agent-guides/ffmpeg-and-gpu.md` |
 | `updater.py` | 更新检查 / 资产选择 / 下载 / **SHA256 校验编排** / 设置持久化；**非 Windows 只提示手动下载** |
+| `app_settings.py` | 界面偏好（`history/settings.json`）：目前只有「最小化到托盘」，**默认开启**，`AppSettings.load()/save()` 原子写；GUI 专用，TUI 不读 |
 | `updater_script.py` | 更新器 PowerShell 模板 + 脚本生成 / 拉起（含 zip-slip 防护）；由 `updater.py` re-export |
 
 ## converter.py 关键机制（改前必看）
@@ -86,7 +87,8 @@
 ## updater.py 要点
 
 - `check_for_update()` 把网络 / API / 解析错误统一转成 `UpdateCheckResult(ok=False)`，**不向 UI 抛异常**。
-- `UpdateSettings`（`history/update.json`，原子写）：`should_auto_check()` 只判「平台支持 + 开关」，**每次启动都检查一次**（不再 24h 节流；`last_check` 仅用于「关于」展示）；`auto_update_supported()` 仅 Windows 为 True。
+- `UpdateSettings`（`history/update.json`，原子写）：`should_auto_check()` 判「平台支持 + 开关 + **6 小时节流** + 限流退避」，即**每天第一次启动检查一次**（距 `last_attempt` 满 `AUTO_CHECK_INTERVAL` 才再检查；失败也记 `last_attempt`，`last_check` 只在成功时写、仅供「关于」展示）；`auto_update_supported()` 仅 Windows 为 True。
+- **GitHub 限流降级**：未登录的 `api.github.com` 每个 IP 每小时仅 60 次请求，共享网络很容易触发 403 / 429。`check_for_update()` 在这两种状态码或 api 连不上时自动改用不消耗配额的 `releases.atom`（`parse_release_feed()`，能拿到版本号 / 发布时间 / 说明 / Release 页面，**没有 assets** → Windows 端退化为「打开下载页」手动下载）；两条路都失败才返回 `rate_limited=True`，GUI / TUI 据此调 `UpdateSettings.defer_auto_check()` 暂停 30 分钟自动检查（手动检查不受影响，`mark_checked()` 成功时自动解除退避）。
 - **非 Windows**：`should_auto_check()` 直接 False、资产匹配返回空、`build_update_script()` / `apply_update()` 抛 `UpdateError` 且**不产生 `.ps1`、不启动 PowerShell**；UI 只保留「检查更新 / 打开 Release 页面」。
 - Windows 更新器脚本用 `@@TOKEN@@` 模板（`_render_script` 一次扫描替换），PowerShell 的 `{0}` / `$var` / `{}` 不需要转义；`test_portable_script` / `test_installer_script` 锁定脚本形态。
 - **显式安装**：安装版脚本**不带 `/SILENT`**，等待主进程退出后可见地拉起 Inno Setup 向导（带 `/DIR="<AppDir>"` 钉住当前目录），装完以主程序 `LastWriteTimeUtc` 是否前进校验「确实装到了本目录」；用户取消（Inno 返回 2）或安装失败一律 `throw`，由模板 catch 重新启动原版本，不会让用户面对「程序不见了」。

@@ -101,6 +101,36 @@ def is_frozen() -> bool:
     return bool(getattr(sys, 'frozen', False))
 
 
+#: SystemParametersInfoW 的 ``SPI_GETCLIENTAREAANIMATION``（「设置 → 辅助功能 →
+#: 视觉效果 → 动画效果」开关，与 WinUI ``UISettings.AnimationsEnabled`` 同源）
+_SPI_GETCLIENTAREAANIMATION = 0x1042
+
+
+def animations_enabled() -> bool:
+    """系统是否允许播放动画（WinUI 的 ``UISettings.AnimationsEnabled``）
+
+    Windows 读 ``SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)``——和 WinUI
+    读的是同一个系统开关；POSIX 暂无可移植的等价接口（GNOME / macOS 的「减少
+    动态效果」语义不同），按 True 处理。任何异常都回退 True：读不到设置时宁可
+    正常播放，也不能因为一次查询失败就让全应用没有过渡。
+
+    Returns:
+        bool: True 表示可以播放动画
+    """
+    if not IS_WINDOWS:
+        return True
+    try:
+        value = ctypes.c_int(1)
+        ok = ctypes.windll.user32.SystemParametersInfoW(
+            _SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(value), 0)
+        if not ok:
+            return True
+        return bool(value.value)
+    except (AttributeError, OSError, ValueError, ctypes.ArgumentError) as exc:
+        logger.debug(f"读取系统动画开关失败，按允许动画处理: {exc}")
+        return True
+
+
 def app_executable(name: str) -> str:
     """
     按平台补全可执行文件名

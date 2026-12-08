@@ -8,8 +8,10 @@
 * 间距：按钮之间 8epx、控件与标签 12epx、内容区之间 12epx、表面到边缘文本 16epx。
   见 learn.microsoft.com「Content layout and spacing」。
 * 控件高度：Button / TextBox / ComboBox 默认 32epx；NavigationView 导航项 36epx。
-* 字阶：Caption 12、Body 14、Body Strong 14 Semibold、Subtitle 20 Semibold。
-  见 learn.microsoft.com「Typography in Windows apps」。
+* 字阶：Caption 12、Body 14、Body Strong 14 Semibold、Subtitle 20 Semibold、
+  Title 28 Semibold。见 learn.microsoft.com「Typography in Windows apps」。
+* 动效：**不在本模块**——时长 / 缓动 / 页面过渡参数集中在 :mod:`gui.anim`
+  （WinUI 3 ``Control*AnimationDuration`` 与 Fluent 缓动曲线），控件里禁止另写。
 
 **禁止**在控件代码里散落 `setFixedHeight(30)` / `setContentsMargins(12, ...)`
 这类魔法数字：所有间距、高度、断点都从这里取。
@@ -73,6 +75,7 @@ FONT_CAPTION = 12
 FONT_BODY = 14
 FONT_BODY_STRONG = 14
 FONT_SUBTITLE = 20
+FONT_TITLE = 28          # WinUI Title（应用名 / 对话框主标题）
 FONT_MONO = 12
 
 # ── 其他 ────────────────────────────────────────────────

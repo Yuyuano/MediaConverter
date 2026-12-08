@@ -626,6 +626,23 @@ class ConvertPage(QWidget):
         if not pc.open_path(folder):
             self.status_message.emit("无法打开输出目录")
 
+    # ── 供主窗口 / 托盘菜单查询的接口 ──
+    def is_converting(self) -> bool:
+        """当前页是否正在转换（托盘「退出」前需要确认）。"""
+        worker = getattr(self, '_worker', None)
+        if worker is None:
+            return False
+        try:
+            return bool(worker.isRunning())
+        except RuntimeError:
+            return False
+
+    def last_output_dir(self) -> str:
+        """最近一次成功输出所在目录；没有时返回空串。"""
+        if not self._last_output:
+            return ''
+        return str(Path(self._last_output).parent)
+
     def _on_cancel(self):
         if self._worker and self._worker.isRunning():
             try:

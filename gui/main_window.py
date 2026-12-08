@@ -14,6 +14,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QStackedWidget, QMessageBox, QLabel, QApplication,
+    QSystemTrayIcon, QMenu, QCheckBox,
 )
 from PyQt6.QtCore import Qt, QTimer
 from PyQt6.QtGui import QIcon, QKeySequence, QShortcut
@@ -23,6 +24,7 @@ from core.constants import APP_VERSION, APP_RELEASES_URL, VIDEO_EXTS, IMAGE_EXTS
 from core import ffmpeg_setup
 from core import platform_compat as pc
 from core import updater
+from core.app_settings import AppSettings
 from gui import anim
 from gui import design as D
 from gui.theme import find_app_icon
@@ -76,7 +78,7 @@ def _fmt_to_media_type(fmt: str) -> str:
 
 
 class MainWindow(QMainWindow):
-    def __init__(self, theme_mgr=None, update_settings=None):
+    def __init__(self, theme_mgr=None, update_settings=None, app_settings=None):
         super().__init__()
         self._theme_mgr = theme_mgr
         self.setWindowTitle(f"MediaConverter v{APP_VERSION} — 媒体格式转换工具")
@@ -94,6 +96,15 @@ class MainWindow(QMainWindow):
         self._gpu_warning_logged = False   # 「硬件存在但不可用」警告只写一次
         self._gpu_advice_shown = False     # 建议逐行写入日志面板只写一次
         self._user_collapsed = False       # 用户手动折叠过导航就不自动展开
+        # ── 界面偏好 / 系统托盘 ──
+        self._app_settings = app_settings or AppSettings.load()
+        self._tray = None
+        self._tray_hint_shown = False      # 托盘气泡提示只弹一次
+        self._force_quit = False           # True = 绕过「关闭到托盘」直接退出
+        self._tray_show_action = None      # 托盘菜单动作（图标 / 可用性刷新用）
+        self._tray_output_action = None
+        self._tray_about_action = None
+        self._tray_quit_action = None
         # ── 关于 / 更新 ──
         self._update_settings = update_settings or updater.UpdateSettings.load()
         self._build_info = updater.detect_build_info('gui')
@@ -104,9 +115,11 @@ class MainWindow(QMainWindow):
         self._init_ui()
         self._connect_signals()
         self._install_shortcuts()
+        self._setup_tray()
         self._start_gpu_detect()
-        # 启动后稍等主界面稳定再静默检查更新（默认开启，每次启动检查一次）。
-        # 用带父对象的 QTimer：窗口关闭后定时器随窗口销毁，不会回调已析构的窗口。
+        # 启动后稍等主界面稳定再静默检查更新（默认开启：每天第一次启动检查一次，
+        # 之后 6 小时内不再重复请求）。用带父对象的 QTimer：窗口关闭后定时器随
+        # 窗口销毁，不会回调已析构的窗口。
         self._update_check_timer = QTimer(self)
         self._update_check_timer.setSingleShot(True)
         self._update_check_timer.timeout.connect(self._auto_check_updates)
@@ -163,6 +176,7 @@ class MainWindow(QMainWindow):
         for mt, page in self.pages.items():
             page.status_message.connect(self._set_status)
             page.conversion_done.connect(self.history_table.refresh)
+            page.conversion_done.connect(self._refresh_tray_menu)
         self.history_table.replay_requested.connect(self._on_replay)
 
     def _install_shortcuts(self):
@@ -206,6 +220,7 @@ class MainWindow(QMainWindow):
         for page in self.pages.values():
             page.refresh_theme()
         self.history_table.refresh_theme()
+        self._apply_tray_icons()      # 托盘菜单图标按新主题重新渲染
 
     # ── 响应式 ──
     def _on_collapse_toggled(self, collapsed: bool):
@@ -377,21 +392,313 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "提示", "FFmpeg 已安装但初始化失败，请重启程序。")
 
     # ══════════════════════════════════════════════════════
+    #  系统托盘（关闭到托盘，默认开启；最小化行为保持不变）
+    # ══════════════════════════════════════════════════════
+    @staticmethod
+    def _tray_available() -> bool:
+        """当前桌面是否提供系统托盘（GNOME 需要 AppIndicator 扩展才有）。"""
+        try:
+            return bool(QSystemTrayIcon.isSystemTrayAvailable())
+        except (RuntimeError, AttributeError):
+            return False
+
+    def _setup_tray(self):
+        """按设置创建托盘图标；「关闭到托盘」关闭或当前桌面没有托盘时不创建。"""
+        if not getattr(self._app_settings, 'close_to_tray', False):
+            return
+        if getattr(self, '_tray', None) is not None or not self._tray_available():
+            return
+        icon_path = find_app_icon(Path(__file__).parent.parent)
+        icon = QIcon(str(icon_path)) if icon_path is not None else self.windowIcon()
+        if icon.isNull():
+            logger.debug("没有可用图标，跳过系统托盘")
+            return
+        try:
+            tray = QSystemTrayIcon(icon, self)
+            tray.setToolTip(f"MediaConverter v{APP_VERSION}")
+            menu = QMenu(self)
+            # 圆角 8（OverlayCornerRadius）必须让弹出层半透明，否则方形窗口
+            # 会把 QSS 的 border-radius 裁掉；菜单底板颜色由 QSS 的 QMenu 规则给。
+            menu.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+            self._tray_show_action = menu.addAction("显示主窗口")
+            self._tray_show_action.triggered.connect(self._restore_from_tray)
+            self._tray_output_action = menu.addAction("打开输出目录")
+            self._tray_output_action.triggered.connect(self._open_tray_output_dir)
+            self._tray_about_action = menu.addAction("关于")
+            self._tray_about_action.triggered.connect(self._open_about)
+            menu.addSeparator()
+            self._tray_quit_action = menu.addAction("退出")
+            self._tray_quit_action.triggered.connect(self._quit_from_tray)
+            menu.aboutToShow.connect(self._refresh_tray_menu)
+            self._apply_tray_icons()
+            self._refresh_tray_menu()
+            tray.setContextMenu(menu)
+            tray.activated.connect(self._on_tray_activated)
+            tray.show()
+        except (RuntimeError, AttributeError) as exc:
+            logger.debug(f"创建系统托盘失败: {exc}")
+            return
+        self._tray = tray
+        logger.info("系统托盘已启用：关闭窗口时缩小到托盘")
+
+    def _teardown_tray(self):
+        """移除托盘图标（真正退出程序 / 用户在「关于」里关掉开关时）。"""
+        tray = getattr(self, '_tray', None)
+        self._tray = None
+        self._tray_show_action = None
+        self._tray_output_action = None
+        self._tray_about_action = None
+        self._tray_quit_action = None
+        if tray is None:
+            return
+        try:
+            tray.hide()
+            tray.setContextMenu(None)
+            tray.deleteLater()
+        except RuntimeError:
+            pass
+
+    def _set_close_to_tray(self, enabled: bool):
+        """「关于」里切换「关闭到托盘」后立即生效（不需要重启程序）。"""
+        self._app_settings.close_to_tray = bool(enabled)
+        if enabled:
+            self._setup_tray()
+            if self._tray is None:
+                self._set_status("当前桌面没有系统托盘，关闭窗口即退出程序")
+            else:
+                self._set_status("关闭到托盘：已开启")
+            return
+        self._teardown_tray()
+        if not self.isVisible():
+            self.showNormal()       # 之前收在托盘里：关掉开关就把窗口还回来
+        self._set_status("关闭到托盘：已关闭")
+
+    def _ask_close_action(self):
+        """首次关闭窗口时询问：缩小到托盘还是直接关闭程序。
+
+        Returns:
+            Tuple[str, bool]: ``('tray' | 'quit' | 'cancel', 是否记住选择)``
+        """
+        box = QMessageBox(self)
+        box.setWindowTitle("关闭 MediaConverter")
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setText("要缩小到系统托盘，还是直接关闭程序？")
+        box.setInformativeText(
+            "缩小到托盘：程序继续在后台运行（正在进行的转换不会中断），"
+            "双击托盘图标可恢复窗口。\n"
+            "直接关闭：退出程序。")
+        tray_button = box.addButton("缩小到托盘", QMessageBox.ButtonRole.AcceptRole)
+        quit_button = box.addButton("直接关闭", QMessageBox.ButtonRole.DestructiveRole)
+        cancel_button = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        remember = QCheckBox("记住我的选择（以后不再询问）")
+        remember.setChecked(True)
+        box.setCheckBox(remember)
+        box.setDefaultButton(tray_button)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is None or clicked is cancel_button:
+            return 'cancel', False
+        action = 'quit' if clicked is quit_button else 'tray'
+        return action, bool(remember.isChecked())
+
+    def _resolve_close_action(self) -> str:
+        """决定这次关闭窗口的行为：``'tray'`` / ``'quit'`` / ``'cancel'``。"""
+        if getattr(self, '_force_quit', False):
+            return 'quit'
+        if getattr(self, '_tray', None) is None:
+            return 'quit'
+        if not getattr(self._app_settings, 'close_to_tray', False):
+            return 'quit'
+        if not getattr(self._app_settings, 'close_tray_asked', False):
+            action, remember = self._ask_close_action()
+            if action == 'cancel':
+                return 'cancel'
+            if remember:
+                # 记住选择：'tray' 之后关闭直接收进托盘，'quit' 则之后关闭直接退出
+                self._app_settings.set_close_to_tray(action == 'tray')
+            return action
+        return 'tray'
+
+    def _hide_to_tray(self) -> bool:
+        """把窗口收进托盘并（首次）弹一次气泡提示；返回是否成功。"""
+        if getattr(self, '_tray', None) is None:
+            return False
+        try:
+            self.hide()
+        except RuntimeError:
+            return False
+        if not self._tray_hint_shown:
+            self._tray_hint_shown = True
+            try:
+                self._tray.showMessage(
+                    "MediaConverter",
+                    "已缩小到系统托盘，程序继续在后台运行；双击托盘图标可恢复窗口",
+                    QSystemTrayIcon.MessageIcon.Information, 3000)
+            except (RuntimeError, AttributeError):
+                pass
+        return True
+
+    def _restore_from_tray(self):
+        """从托盘恢复窗口（双击托盘图标 / 右键菜单「显示主窗口」）。"""
+        try:
+            self.showNormal()
+            self.raise_()
+            self.activateWindow()
+        except RuntimeError:
+            pass
+
+    def _on_tray_activated(self, reason):
+        reasons = QSystemTrayIcon.ActivationReason
+        if reason in (reasons.Trigger, reasons.DoubleClick):
+            self._restore_from_tray()
+
+    # ── 托盘菜单：动作 / 图标 / 可用性 ──
+    def _tray_icon(self, name: str) -> QIcon:
+        """按当前主题取 Fluent 线性图标；主题管理器或图标缺失时返回空图标。"""
+        manager = self._theme_mgr
+        path = ''
+        try:
+            if manager is not None:
+                path = manager.icon_path(name, 'fg')
+        except (AttributeError, RuntimeError):
+            return QIcon()
+        if not isinstance(path, str) or not path or not os.path.isfile(path):
+            return QIcon()
+        return QIcon(path)
+
+    def _apply_tray_icons(self):
+        """给托盘菜单动作套上图标（主题切换后需重新调用）。"""
+        for action, name in (
+                (self._tray_show_action, 'window'),
+                (self._tray_output_action, 'folder'),
+                (self._tray_about_action, 'info'),
+                (self._tray_quit_action, 'power')):
+            if action is None:
+                continue
+            try:
+                action.setIcon(self._tray_icon(name))
+            except RuntimeError:
+                pass
+
+    def _tray_output_dir(self) -> str:
+        """「打开输出目录」的目标：优先当前页，其次任一页最近一次输出。"""
+        current = self.stack.currentWidget()
+        candidates = [current] if current is not None else []
+        candidates.extend(page for page in self.pages.values() if page is not current)
+        for page in candidates:
+            getter = getattr(page, 'last_output_dir', None)
+            if not callable(getter):
+                continue
+            try:
+                folder = getter()
+            except RuntimeError:
+                continue
+            if isinstance(folder, str) and folder and os.path.isdir(folder):
+                return folder
+        return ''
+
+    def _refresh_tray_menu(self):
+        """菜单弹出前刷新可用性：还没有输出目录时「打开输出目录」置灰。"""
+        action = self._tray_output_action
+        if action is None:
+            return
+        try:
+            action.setEnabled(bool(self._tray_output_dir()))
+        except RuntimeError:
+            pass
+
+    def _open_tray_output_dir(self):
+        folder = self._tray_output_dir()
+        if not folder:
+            self._set_status("还没有输出目录")
+            return
+        if not pc.open_path(folder):
+            self._set_status("无法打开输出目录")
+
+    def _any_conversion_running(self) -> bool:
+        """是否有页面正在转换（托盘「退出」前要确认，避免打断任务）。"""
+        for page in self.pages.values():
+            checker = getattr(page, 'is_converting', None)
+            if not callable(checker):
+                continue
+            try:
+                if checker():
+                    return True
+            except RuntimeError:
+                continue
+        return False
+
+    def _confirm_quit_while_converting(self) -> bool:
+        """转换进行中点「退出」时确认一次；返回 True 表示可以退出。"""
+        answer = QMessageBox.question(
+            self, "正在转换",
+            "还有转换任务正在进行，退出会中断它。\n确定要退出程序吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _quit_from_tray(self):
+        """托盘菜单「退出」：绕过「关闭到托盘」，走正常清理后退出程序。"""
+        if self._any_conversion_running() and not self._confirm_quit_while_converting():
+            self._restore_from_tray()      # 取消退出：把窗口还给用户，别留在托盘里
+            return
+        self._force_quit = True
+        self.close()
+        app = QApplication.instance()
+        if app is not None:
+            app.quit()
+
+    # ══════════════════════════════════════════════════════
     #  关于 / 更新
     # ══════════════════════════════════════════════════════
+    @staticmethod
+    def _reopen_dialog(dialog) -> bool:
+        """尝试把缓存里的对话框重新带到前台，返回是否已处理。
+
+        只有**仍然可见**的对话框才能用 ``raise_()`` / ``activateWindow()``
+        复用；已隐藏（关闭流程留下的僵尸实例）或已销毁（C++ 对象被删）时
+        返回 False，由调用方丢弃缓存并重建——否则会出现「窗口打开一次、
+        关掉后再也打不开」：``raise_()`` 对不可见窗口是空操作。
+        """
+        try:
+            if not dialog.isVisible():
+                return False
+            if dialog.isMinimized():
+                dialog.showNormal()
+            dialog.raise_()
+            dialog.activateWindow()
+            return True
+        except RuntimeError:
+            return False
+
+    @staticmethod
+    def _discard_dialog(dialog) -> None:
+        """丢弃一个不打算复用的对话框：先停后台线程，再 deleteLater。"""
+        try:
+            cleanup = getattr(dialog, 'cleanup', None)
+            if callable(cleanup):
+                cleanup()
+        except (RuntimeError, AttributeError):
+            pass
+        try:
+            dialog.deleteLater()
+        except RuntimeError:
+            pass
+
     def _open_about(self):
         dialog = self._about_dialog
         if dialog is not None:
-            try:
-                dialog.raise_()
-                dialog.activateWindow()
+            if self._reopen_dialog(dialog):
                 return
-            except RuntimeError:
-                self._about_dialog = None
+            self._discard_dialog(dialog)
+            self._about_dialog = None
         dialog = AboutDialog(
             self, current_version=APP_VERSION,
-            build_info=self._build_info, settings=self._update_settings)
+            build_info=self._build_info, settings=self._update_settings,
+            app_settings=self._app_settings)
         dialog.update_details_requested.connect(self._show_update_dialog)
+        dialog.tray_setting_changed.connect(self._set_close_to_tray)
         dialog.finished.connect(lambda _=0, d=dialog: self._clear_about_dialog(d))
         self._about_dialog = dialog
         dialog.show()
@@ -423,7 +730,15 @@ class MainWindow(QMainWindow):
         if not isinstance(result, updater.UpdateCheckResult):
             return
         if not result.ok:
-            # 失败不写检查时间：下次启动会重新尝试，且不打扰用户
+            # 失败也记一次「尝试」：6 小时节流据此生效，不会每次启动都重试；
+            # last_check 只在成功时写，「关于」里的上次检查时间不被污染。
+            self._update_settings.mark_attempted()
+            if getattr(result, 'rate_limited', False):
+                # GitHub API 限流：暂停一段时间的自动检查，避免每次启动都撞限流
+                self._update_settings.defer_auto_check(updater.RATE_LIMIT_BACKOFF)
+                logger.info(
+                    f"自动检查更新被 GitHub 限流，已暂停自动检查 "
+                    f"{updater.RATE_LIMIT_BACKOFF // 60} 分钟")
             logger.debug(f"自动检查更新失败: {result.error}")
             return
         self._update_settings.mark_checked()
@@ -451,12 +766,10 @@ class MainWindow(QMainWindow):
             return
         dialog = self._update_dialog
         if dialog is not None:
-            try:
-                dialog.raise_()
-                dialog.activateWindow()
+            if self._reopen_dialog(dialog):
                 return
-            except RuntimeError:
-                self._update_dialog = None
+            self._discard_dialog(dialog)
+            self._update_dialog = None
         dialog = UpdateDialog(
             result, build_info=self._build_info,
             settings=self._update_settings, parent=self)
@@ -516,6 +829,7 @@ class MainWindow(QMainWindow):
         QTimer.singleShot(400, self._quit_for_update)
 
     def _quit_for_update(self):
+        self._force_quit = True
         self.close()
         app = QApplication.instance()
         if app is not None:
@@ -559,7 +873,8 @@ class MainWindow(QMainWindow):
         self.stack.setCurrentIndex(idx)
         page = self.stack.currentWidget()
         if page is not None and self.isVisible():
-            anim.fade_in(page, duration=anim.DURATION_SLOW)   # 切页淡入
+            # WinUI 页面刷新过渡（上滑 24epx + 淡入），见 gui/anim.py
+            anim.page_enter(page)
         if idx < 3:
             names = ['视频转换', '图片转换', '音频转换']
             self._set_status(f"当前：{names[idx]}")
@@ -591,6 +906,19 @@ class MainWindow(QMainWindow):
         self._set_status(f"已加载历史文件: {Path(filepath).name}")
 
     def closeEvent(self, event):
+        """关闭窗口：默认收进托盘（首次询问），否则真正退出并清理。
+
+        「关闭到托盘」只拦截用户点 × / Alt+F4 的关闭；托盘菜单「退出」、自动
+        更新重启等路径会先置 ``_force_quit``，保证程序真的能退出。
+        """
+        action = self._resolve_close_action()
+        if action == 'cancel':
+            event.ignore()
+            return
+        if action == 'tray' and self._hide_to_tray():
+            event.ignore()
+            return
+        self._teardown_tray()
         self._cleanup_update_ui()
         for conv in self._converters.values():
             conv.cleanup()

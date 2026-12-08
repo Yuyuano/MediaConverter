@@ -4,6 +4,42 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.6.6（2026-12-08）
+
+### 新增
+
+- **关闭到系统托盘（默认开启，首次关闭时询问一次）**：点窗口 × 不再直接退出，而是弹窗询问「缩小到托盘 / 直接关闭 / 取消」，可勾选「记住我的选择」；选托盘后窗口收进托盘、程序继续在后台运行（正在进行的转换不中断），双击托盘图标或右键「显示主窗口」恢复，右键菜单另有「退出」。**最小化行为保持原样**（就是普通最小化，不再被托盘拦截）。「关于」新增「窗口」卡片可关闭该行为，偏好写入 `history/settings.json`（`core/app_settings.py` 的 `AppSettings`：`close_to_tray` / `close_tray_asked`，与 `update.json` 分开存放），切换后立即生效、无需重启。当前桌面没有托盘时（未装 AppIndicator 扩展的 GNOME、无托盘管理器的纯 X11 等）自动不启用，关闭窗口直接退出，**绝不会把窗口藏进不存在的地方**；托盘菜单「退出」与自动更新重启走 `_force_quit` 绕过托盘拦截，保证程序真能退出。
+- **托盘右键菜单改为 4 项并带 Fluent 图标**：「显示主窗口 / 打开输出目录 / 关于 / 分隔 / 退出」。图标取自主题图标集（新增 `window` / `power` 两个线性图标，与 `folder` / `info` 同规格），主题切换后 `_apply_tray_icons()` 重新取色渲染；「打开输出目录」按「当前页 → 任意页最近一次输出」定位目录，还没有输出时自动置灰（`ConvertPage.last_output_dir()`）；转换进行中点「退出」先弹确认，取消时把窗口还给用户，避免误点打断任务。
+- **GUI 动效体系按 WinUI 3 / Fluent 规范重做**：`gui/anim.py` 现在是全应用动效的唯一来源——时长改用 WinUI 3 的三档标准值（`ControlFasterAnimationDuration` 83ms / `ControlFastAnimationDuration` 167ms / `ControlNormalAnimationDuration` 250ms，大面板 333ms），缓动换成 Fluent 的 cubic-bezier 曲线（进场 `cubic-bezier(0,0,0,1)`、退场 `cubic-bezier(1,0,1,1)`、既有元素点到点 `cubic-bezier(0.55,0.55,0,1)`、纯透明度线性 83ms），并新增页面切换过渡：`page_enter()` 上滑 24epx / 400ms + 淡入 200ms（对应 `NavigationThemeTransition` / 页面刷新）。原先散在控件里的 160ms / 300ms / `OutCubic` 等自写参数全部收敛进令牌。
+- **尊重系统「动画效果」开关**：新增 `platform_compat.animations_enabled()`（Windows 读 `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)`，与 WinUI 的 `UISettings.AnimationsEnabled` 同源；POSIX 暂按允许处理），`anim.motion_enabled()` 据此决定是否播放；关闭时所有过渡直接落终态并同步回调，不会把控件留在半透明/半高状态。也可用 `MEDIACONVERTER_REDUCE_MOTION=1` 手动关闭。
+- **WinUI 规范锁测试**：新增 `tests/test_winui_spec.py`，把间距刻度（4/8/12/16/24）、圆角（4/8）、控件高度（32/36）、字阶（12/14/20/28）、QSS「无硬编码颜色 / 字阶外字号」以及「动效参数只能来自 anim.py」钉成断言（AST 扫描 `setDuration(字面量)`）。
+
+### 变更
+
+- **启动更新检查改为「每天第一次启动检查一次」+ 6 小时节流**：`UpdateSettings.should_auto_check()` 现在要求距上次**尝试**满 6 小时（`AUTO_CHECK_INTERVAL`）才发请求，同一天内反复启动不再重复打 GitHub API。失败也记 `last_attempt`（计入节流，避免网络不通时每次启动都重试）；`last_check` 仍只在检查成功时写，仅用于「关于」展示上次检查时间。配合下面的限流降级，未登录的 60 次/小时配额不会再被自己打满。
+- **应用名字号 24px → 28px**：24 不在 Fluent 2 字阶上，改为 WinUI `Title`（28px Semibold，`design.FONT_TITLE`）；「关于」窗口初始尺寸同步放大到 620×660，容纳新增的「窗口」卡片。
+
+### 修复
+
+- **托盘右键菜单全黑**：样式表顶部的 `QWidget { background-color: transparent }` 同样命中了 `QMenu`，而模板里**一条 QMenu 规则都没有**，弹出层底板透明 → 实机上菜单整块黑色。现在补全 WinUI `MenuFlyout` 规格的菜单样式：`popup` 底板、`flyout_stroke` 1px 描边、8px 圆角（`OverlayCornerRadius`）、32epx 菜单项 + 4px 圆角、`control_secondary` 悬停 / `control_tertiary` 按下、`text_disabled` 禁用、`divider` 分隔线；托盘菜单额外设置 `WA_TranslucentBackground`，让 8px 圆角真正显示。新增 `ThemeManager.qss_text()`（只渲染不应用）以便测试局部套样式。
+- **「关于」/「更新提醒」窗口只能打开一次**：两个对话框都重写了 `closeEvent` 却只 `event.accept()`，跳过了 `QDialog` 默认实现里的 `reject()`，因此点标题栏 × 关闭时 `finished` **不发出**。主窗口的 `_about_dialog` / `_update_dialog` 缓存永远不清，再点「关于」或再次发现新版本时只对那个**已隐藏**的实例调 `raise_()` / `activateWindow()`（对不可见窗口是空操作），表现为窗口再也打不开。现在 `closeEvent` 一律 `super().closeEvent(event)`（补发 `finished`），主窗口复用缓存前用 `_reopen_dialog()` 判可见性，隐藏未销毁的旧实例直接丢弃重建。
+- **自动检查更新提示「GitHub API 请求受限或过于频繁」**：未登录的 `api.github.com` 每个 IP 每小时仅 60 次请求，共享网络极易触发 403 / 429。现在 `check_for_update()` 遇到 403 / 429 或 API 连不上时，自动改用**不消耗 API 配额**的 `releases.atom` 源完成检查（版本号、发布时间、更新说明、Release 页面；没有附件列表，所以 Windows 端会提示「打开下载页」手动下载）；两条路都失败才报限流，并把自动检查暂停 30 分钟（手动「检查更新」不受影响，成功后自动解除）。
+
+### 测试
+
+- **全量用例 1197 个（本轮净增 88 个）**：Windows 全绿；WSL Ubuntu 26.04 + Python 3.14 全绿（14 个 Windows-only 用例按 `skipUnless` 跳过）。
+- 新增覆盖：托盘创建 / 无托盘降级 / **最小化不再收进托盘** / 首次关闭询问（托盘、直接关闭、取消、记住与不记住）/ 托盘恢复与「退出」绕过 / 「关于」开关即时生效；`AppSettings` 默认值、落盘、损坏回退、不可写不抛异常、`minimize_to_tray` 旧键迁移；6 小时节流（成功与失败两条时间线、`last_attempt` 与 `last_check` 分离）；对话框 × 关闭必须发 `finished`、主窗口对隐藏缓存对话框的丢弃重建；限流 `rate_limited` 标记与退避、`releases.atom` 解析（预发布标签跳过、HTML 转纯文本）、限流 / 网络失败两条降级路径。
+- 新增动效用例（`tests/test_anim.py`，16 个）：时长 / 缓动 / 页面过渡数值契约、cubic-bezier 端点与单调性（二分法反解，避免牛顿法发散导致「进度回退」）、系统关闭动画时的降级、`page_enter` 的起始位移与结束边距恢复；新增规范锁用例（`tests/test_winui_spec.py`，12 个）。
+- 新增菜单用例（`tests/test_gui_menu_style.py`，7 个 + `TestTray` 8 个）：离屏渲染断言菜单底板等于 `popup` token 且不为黑、菜单项确实绘制、父窗口无样式时同样着色、`qss_text()` 不污染全局样式表；托盘菜单 4 项文案与分隔线、显示/关于/打开输出目录动作接线、无输出时置灰、主题图标套用与缺失降级、转换中「退出」需确认。
+
+### 实测
+
+- **真机 Windows（真实平台插件）冒烟**：`system tray available: True` → 托盘创建成功；**最小化后窗口仍可见**（行为已还原）；首次点 × 弹出「缩小到托盘 / 取消 / 直接关闭」询问框，选择托盘后 `visible = False` 且 `close_to_tray=True`、`close_tray_asked=True` 落盘；再次关闭不再询问直接收进托盘；托盘双击恢复 `visible = True`；托盘「退出」后窗口关闭、托盘图标清理。
+- **WSL Ubuntu 26.04 / Python 3.14**：`system tray available: False` → 不创建托盘；关闭窗口走「直接退出」而不是收进托盘，不会出现「窗口被藏丢」；最小化保持普通行为。
+- **系统动画开关**：Windows 上 `SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION)` 返回 1 → `anim.motion_enabled() == True`；`MEDIACONVERTER_REDUCE_MOTION=1` 或 `set_motion_enabled(False)` 时全部动效降级为瞬时落位（有单测覆盖）。
+- **托盘右键菜单（实机渲染）**：修复前菜单整块黑色；修复后底色 `(255,255,255)` = `popup` token，8px 圆角、分隔线、4 个带 Fluent 图标的菜单项正常绘制，`aboutToShow` 时「打开输出目录」在无输出任务时正确置灰。
+- **离屏渲染核对**：`MainWindow`（1280×820）与「关于」窗口（620×674）截图中布局、卡片描边、强调色按钮、新增的「窗口 / 系统托盘」卡片均正常，标题字号已按 28px 渲染，无裁切或溢出。
+
 ## v5.6.5（2026-12-08）
 
 ### 修复

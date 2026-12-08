@@ -15,9 +15,9 @@
     在**可见进度窗口**中等待主进程退出后逐文件解压覆盖（保留 ``history/``
     与 ``tmp/``），再重启程序；
   - **源码运行**（未冻结）：不替换文件，只提供 Release 页面。
-* 自动检查默认开启，**每次启动程序检查一次**（不做 24 小时节流；``last_check``
-  只用于「关于」界面展示上次检查时间）。用户偏好持久化在 ``history/update.json``，
-  GUI 与 TUI 共用同一份设置。
+* 自动检查默认开启，**每天第一次启动检查一次**（距上次尝试满 6 小时才再检查，
+  不做 24 小时节流；``last_check`` 只用于「关于」界面展示上次成功检查时间）。
+  用户偏好持久化在 ``history/update.json``，GUI 与 TUI 共用同一份设置。
 * **平台降级**：更新器脚本是 PowerShell，应用内自动更新仅在 Windows 可用。
   Linux / macOS 上 ``should_auto_check()`` 恒为 False（不发网络请求）、更新包
   选择返回 None、``build_update_script()`` / ``apply_update()`` 抛
@@ -26,6 +26,7 @@
 """
 
 import hashlib
+import html
 import json
 import logging
 import os
@@ -41,6 +42,7 @@ import webbrowser
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, Optional, Tuple
+from xml.etree import ElementTree
 
 from core import paths, platform_compat as pc
 from core.constants import (
@@ -64,8 +66,21 @@ logger = logging.getLogger('MediaConverter')
 
 REPO = f'{APP_REPO_OWNER}/{APP_REPO_NAME}'
 LATEST_RELEASE_API = f'https://api.github.com/repos/{REPO}/releases/latest'
+#: Release Atom 源：不消耗 GitHub API 配额（未登录时每小时仅 60 次），
+#: 在 API 被限流 / 网络屏蔽时作为降级来源，只能拿到版本号、发布时间与说明。
+RELEASES_FEED_URL = f'https://github.com/{REPO}/releases.atom'
 DOWNLOAD_CHUNK_SIZE = 64 * 1024
 USER_AGENT = f'MediaConverter/{APP_VERSION}'
+#: 被 GitHub 限流后暂停自动检查的时长（秒）；未登录配额按小时重置
+RATE_LIMIT_BACKOFF = 30 * 60
+#: 自动检查更新的最小间隔（6 小时）：每天第一次启动会检查，之后 6 小时内
+#: 再启动不重复请求（缓解未登录 GitHub API 的 60 次/小时配额）
+AUTO_CHECK_INTERVAL = 6 * 3600
+
+_RATE_LIMIT_MESSAGE = (
+    'GitHub API 请求受限或过于频繁'
+    '（未登录时每小时约 60 次，多人共用网络更容易触发），请稍后再试'
+)
 
 _VERSION_RE = re.compile(r'[vV]?(\d+(?:\.\d+)*)')
 
@@ -190,11 +205,17 @@ class ReleaseInfo:
 
 @dataclass(frozen=True)
 class UpdateCheckResult:
-    """一次更新检查的结果（失败也通过该结构返回，不抛异常给 UI）。"""
+    """一次更新检查的结果（失败也通过该结构返回，不抛异常给 UI）。
+
+    ``rate_limited`` 表示失败原因是 GitHub API 限流（HTTP 403 / 429）：
+    UI 据此调用 :meth:`UpdateSettings.defer_auto_check` 暂停一段时间的自动检查，
+    避免每次启动都撞在同一堵墙上。
+    """
     ok: bool
     current_version: str = APP_VERSION
     latest: Optional[ReleaseInfo] = None
     error: str = ''
+    rate_limited: bool = False
 
     @property
     def update_available(self) -> bool:
@@ -328,9 +349,9 @@ def settings_path() -> Path:
 def should_auto_check(settings: 'UpdateSettings') -> bool:
     """是否允许本次启动自动检查更新：平台支持 + 设置开关 + 测试环境变量闸门。
 
-    **每次启动程序都会检查一次**（不再按 24 小时节流）；``last_check`` 只用于
-    「关于」界面展示上次检查时间。非 Windows 平台恒为 False（不发任何网络
-    请求）；手动检查不受影响。环境变量
+    **每天第一次启动检查一次**：距上次尝试满 6 小时（:data:`AUTO_CHECK_INTERVAL`）
+    才再检查；``last_check`` 只用于「关于」界面展示上次成功检查时间。非 Windows
+    平台恒为 False（不发任何网络请求）；手动检查不受影响。环境变量
     ``MEDIACONVERTER_NO_UPDATE_CHECK=1`` 会关闭自动检查（测试 / CI 用）。
     """
     if os.environ.get('MEDIACONVERTER_NO_UPDATE_CHECK', '').strip().lower() in (
@@ -361,7 +382,10 @@ class UpdateSettings:
     ``auto_check`` 默认开启；``auto_download`` 默认开启（发现新版本即后台下载）；
     ``browser_on_update`` 开启时「立即更新」改为用浏览器打开下载页；
     ``ignored_version`` 记录「不再提醒」选择的版本号；
-    ``downloaded_sha256`` 记录已下载更新包的 SHA256，复用缓存前必须复核。
+    ``downloaded_sha256`` 记录已下载更新包的 SHA256，复用缓存前必须复核；
+    ``last_attempt`` 记录上一次**尝试**检查的时间（成功失败都写，用于 6 小时
+    节流）；``last_check`` 只记录成功的那次（「关于」界面展示用）；
+    ``check_backoff_until`` 是 GitHub 限流后的自动检查暂停截止时间戳。
     """
     auto_check: bool = True
     auto_download: bool = True
@@ -371,6 +395,8 @@ class UpdateSettings:
     downloaded_version: str = ''
     downloaded_path: str = ''
     downloaded_sha256: str = ''
+    last_attempt: float = 0.0
+    check_backoff_until: float = 0.0
     _path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     # ── 序列化 ──
@@ -395,6 +421,8 @@ class UpdateSettings:
             downloaded_version=_as_str(data.get('downloaded_version')),
             downloaded_path=_as_str(data.get('downloaded_path')),
             downloaded_sha256=_as_str(data.get('downloaded_sha256')),
+            last_attempt=_as_float(data.get('last_attempt')),
+            check_backoff_until=_as_float(data.get('check_backoff_until')),
             _path=target,
         )
 
@@ -408,6 +436,8 @@ class UpdateSettings:
             'downloaded_version': self.downloaded_version,
             'downloaded_path': self.downloaded_path,
             'downloaded_sha256': self.downloaded_sha256,
+            'last_attempt': self.last_attempt,
+            'check_backoff_until': self.check_backoff_until,
         }
 
     def save(self) -> None:
@@ -432,18 +462,53 @@ class UpdateSettings:
 
     # ── 行为 ──
     def should_auto_check(self) -> bool:
-        """本次启动是否自动检查更新：平台支持 + 设置开关。
+        """本次启动是否自动检查更新：平台支持 + 开关 + 6 小时节流 + 限流退避。
 
-        每次启动都检查一次，**不再按 24 小时节流**；``last_check`` 只用于
-        「关于」界面展示。非 Windows 平台（Linux / macOS）直接返回 False：
-        不会触发任何网络请求；用户仍可手动点「检查更新」。
+        **每天第一次启动检查一次**：距上次尝试满 :data:`AUTO_CHECK_INTERVAL`
+        （6 小时）才再检查，同一天内反复启动不会重复请求——既符合「一天一次」
+        的预期，也避开未登录 GitHub API 每小时 60 次的配额。
+        节流看的是 :attr:`last_attempt`（成功失败都记），``last_check`` 只用于
+        「关于」界面展示上次成功检查时间。非 Windows 平台（Linux / macOS）恒为
+        False，不发任何网络请求；用户仍可手动点「检查更新」。
+        上一次被限流时（:meth:`defer_auto_check`）会在退避窗口内跳过。
         """
         if not auto_update_supported():
             return False
-        return bool(self.auto_check)
+        if not self.auto_check or self.auto_check_deferred():
+            return False
+        last = max(float(self.last_attempt or 0.0), float(self.last_check or 0.0))
+        if last > 0.0 and (time.time() - last) < AUTO_CHECK_INTERVAL:
+            return False
+        return True
+
+    def auto_check_deferred(self) -> bool:
+        """当前是否处于「限流退避」窗口内（窗口内不做自动检查）。"""
+        return time.time() < float(self.check_backoff_until or 0.0)
+
+    def defer_auto_check(self, seconds: float = RATE_LIMIT_BACKOFF) -> None:
+        """被限流后暂停自动检查一段时间（手动检查不受影响）。"""
+        self.check_backoff_until = time.time() + max(0.0, float(seconds))
+        self.save()
+
+    def clear_auto_check_backoff(self) -> None:
+        """清除限流退避（检查成功或用户手动检查成功时调用）。"""
+        if not self.check_backoff_until:
+            return
+        self.check_backoff_until = 0.0
+        self.save()
+
+    def mark_attempted(self, when: Optional[float] = None) -> None:
+        """记录一次**尝试**检查（失败也记），用于 6 小时节流。"""
+        self.last_attempt = time.time() if when is None else float(when)
+        self.save()
 
     def mark_checked(self, when: Optional[float] = None) -> None:
-        self.last_check = time.time() if when is None else float(when)
+        """记录一次**成功**检查（同时刷新节流时间并解除限流退避）。"""
+        now = time.time() if when is None else float(when)
+        self.last_check = now
+        self.last_attempt = now
+        # 检查成功说明 API 已恢复，顺手解除限流退避
+        self.check_backoff_until = 0.0
         self.save()
 
     def ignore_version(self, version: object) -> None:
@@ -530,6 +595,17 @@ def _http_get_json(url: str, timeout: float) -> object:
     with urllib.request.urlopen(request, timeout=timeout) as response:
         raw = response.read()
     return json.loads(raw.decode('utf-8', errors='replace'))
+
+
+def _http_get_text(url: str, timeout: float) -> str:
+    """请求一个文本资源（Release Atom 源）；测试可整体 mock 本函数。"""
+    request = urllib.request.Request(url, headers={
+        'User-Agent': USER_AGENT,
+        'Accept': 'application/atom+xml, application/xml;q=0.9, */*;q=0.8',
+    })
+    with urllib.request.urlopen(request, timeout=timeout) as response:
+        raw = response.read()
+    return raw.decode('utf-8', errors='replace')
 
 
 def _open_stream(url: str, timeout: float):
@@ -677,14 +753,110 @@ def parse_release(payload: object) -> ReleaseInfo:
     )
 
 
+_ATOM_NS = '{http://www.w3.org/2005/Atom}'
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_HTML_BLOCK_RE = re.compile(r'<br\s*/?>|</p\s*>|</li\s*>|</h[1-6]\s*>', re.IGNORECASE)
+_HTML_SPACE_RE = re.compile(r'[ \t\r\f\v]+')
+
+
+def _html_to_text(raw: str) -> str:
+    """把 Release 说明里的 HTML 粗转成纯文本（保留换行，去掉标签）。"""
+    text = html.unescape(str(raw or ''))
+    text = _HTML_BLOCK_RE.sub('\n', text)
+    text = _HTML_TAG_RE.sub('', text)
+    lines = [_HTML_SPACE_RE.sub(' ', line).strip() for line in text.splitlines()]
+    return '\n'.join(line for line in lines if line)
+
+
+def _feed_entry_segment(entry) -> str:
+    """从 Atom entry 的 id 里取 tag 片段（``.../Repository/123/v5.6.5`` → ``v5.6.5``）"""
+    raw_id = (entry.findtext(f'{_ATOM_NS}id') or '').strip()
+    return raw_id.rstrip('/').rsplit('/', 1)[-1]
+
+
+def _is_prerelease_tag(segment: str) -> bool:
+    """``v5.6.5-beta.1`` 这类预发布标签：``releases/latest`` 不返回，Atom 里会有。"""
+    cleaned = normalize_version(segment)
+    if not cleaned:
+        return True
+    return str(segment or '').strip().lstrip('vV') != cleaned
+
+
+def parse_release_feed(text: str) -> ReleaseInfo:
+    """解析 GitHub ``releases.atom``，返回最新（版本号最高）的 Release。
+
+    降级解析器：API 被限流时用，能拿到版本号 / 发布时间 / 说明 / Release 页面，
+    但**拿不到附件列表**，因此 Windows 端会退化为「打开下载页」手动下载。
+
+    Raises:
+        ValueError: XML 非法或没有可用版本号。
+    """
+    try:
+        root = ElementTree.fromstring(str(text or ''))
+    except ElementTree.ParseError as exc:
+        raise ValueError(f'Release 源格式异常：{exc}') from exc
+
+    best: Optional[ReleaseInfo] = None
+    for entry in root.findall(f'{_ATOM_NS}entry'):
+        segment = _feed_entry_segment(entry)
+        if _is_prerelease_tag(segment):
+            continue
+        version = normalize_version(segment) or normalize_version(
+            entry.findtext(f'{_ATOM_NS}title') or '')
+        if not version:
+            continue
+        page_url = APP_RELEASES_URL
+        for link in entry.findall(f'{_ATOM_NS}link'):
+            href = str(link.get('href') or '')
+            if href and str(link.get('rel') or 'alternate') == 'alternate':
+                page_url = href
+                break
+        candidate = ReleaseInfo(
+            version=version,
+            tag=segment or f'v{version}',
+            title=(entry.findtext(f'{_ATOM_NS}title') or f'v{version}').strip(),
+            notes=_html_to_text(entry.findtext(f'{_ATOM_NS}content') or ''),
+            page_url=page_url,
+            published_at=(entry.findtext(f'{_ATOM_NS}updated') or '').strip(),
+            assets=(),
+        )
+        if best is None:
+            best = candidate
+            continue
+        try:
+            if compare_versions(candidate.version, best.version) > 0:
+                best = candidate
+        except ValueError:
+            continue
+    if best is None:
+        raise ValueError('Release 源里没有可用的版本号')
+    return best
+
+
+def _check_via_release_feed(
+    current: str, timeout: float,
+) -> Optional['UpdateCheckResult']:
+    """用非 API 的 Release Atom 源做降级检查；失败返回 None。"""
+    try:
+        return UpdateCheckResult(
+            True, current, latest=parse_release_feed(_http_get_text(RELEASES_FEED_URL, timeout)))
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        logger.debug(f"Release Atom 源降级检查也失败: {exc}")
+        return None
+
+
 def check_for_update(
     current_version: Optional[str] = None,
     timeout: float = 15.0,
     api_url: Optional[str] = None,
+    allow_feed_fallback: bool = True,
 ) -> UpdateCheckResult:
     """检查 GitHub 上的最新 Release。
 
     网络 / API / 解析错误都转换成 ``ok=False`` 的结果，不向 UI 抛异常。
+    GitHub API 未登录时每小时只有约 60 次配额，被限流（403 / 429）或
+    根本连不上 api.github.com 时，会改用不消耗配额的 Release Atom 源
+    （``allow_feed_fallback=False`` 可关闭，测试用）。
     """
     current = str(current_version or APP_VERSION)
     try:
@@ -695,11 +867,20 @@ def check_for_update(
         if exc.code == 404:
             message = '仓库尚未发布任何 Release'
         elif exc.code in (403, 429):
-            message = 'GitHub API 请求受限或过于频繁，请稍后再试'
+            fallback = _check_via_release_feed(current, timeout) if allow_feed_fallback else None
+            if fallback is not None:
+                logger.info("GitHub API 请求受限，已改用 Release Atom 源完成检查")
+                return fallback
+            return UpdateCheckResult(False, current, error=_RATE_LIMIT_MESSAGE,
+                                     rate_limited=True)
         else:
             message = f'GitHub 返回错误（HTTP {exc.code}）'
         return UpdateCheckResult(False, current, error=message)
     except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        fallback = _check_via_release_feed(current, timeout) if allow_feed_fallback else None
+        if fallback is not None:
+            logger.info("GitHub API 连接失败，已改用 Release Atom 源完成检查")
+            return fallback
         reason = getattr(exc, 'reason', exc)
         return UpdateCheckResult(False, current, error=f'无法连接 GitHub：{reason}')
     except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:

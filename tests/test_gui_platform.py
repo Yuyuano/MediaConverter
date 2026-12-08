@@ -16,6 +16,7 @@
 
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -176,7 +177,7 @@ class TestManualUpdateGuard(unittest.TestCase):
 
 
 class TestStartupUpdateCheck(unittest.TestCase):
-    """启动自动检查：每次启动都查一次（不再 24 小时节流）"""
+    """启动自动检查：每天第一次启动查一次，之后 6 小时内不重复"""
 
     @staticmethod
     def _stub(settings):
@@ -190,9 +191,27 @@ class TestStartupUpdateCheck(unittest.TestCase):
             setattr(settings, key, value)
         return settings
 
-    def test_starts_check_even_if_checked_recently(self):
-        """last_check 很近（<24h）也必须发起检查。"""
-        settings = self._settings(auto_check=True, last_check=1_800_000_000.0)
+    def test_skips_check_within_six_hours(self):
+        """距上次尝试不足 6 小时：不再发请求。"""
+        settings = self._settings(auto_check=True,
+                                  last_attempt=time.time() - 600,
+                                  last_check=time.time() - 600)
+        stub = self._stub(settings)
+        worker = MagicMock()
+        worker.isRunning.return_value = False
+        with platform(windows=True), \
+                patch.object(pc, 'AUTO_UPDATE_SUPPORTED', True), \
+                patch.dict(os.environ, {'MEDIACONVERTER_NO_UPDATE_CHECK': ''}), \
+                patch('gui.main_window.UpdateCheckWorker', return_value=worker) as worker_cls:
+            MainWindow._auto_check_updates(stub)
+        worker_cls.assert_not_called()
+        self.assertIsNone(stub._update_check_worker)
+
+    def test_starts_check_after_six_hours(self):
+        """超过 6 小时（例如第二天第一次启动）：正常发起检查。"""
+        settings = self._settings(auto_check=True,
+                                  last_attempt=time.time() - 7 * 3600,
+                                  last_check=time.time() - 7 * 3600)
         stub = self._stub(settings)
         worker = MagicMock()
         worker.isRunning.return_value = False
