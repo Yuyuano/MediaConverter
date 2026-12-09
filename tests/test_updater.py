@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 from core import updater  # noqa: E402
 from core import updater_script  # noqa: E402
 from core.constants import APP_VERSION  # noqa: E402
-from platform_fixtures import WindowsBehaviorMixin  # noqa: E402
+from platform_fixtures import WindowsBehaviorMixin, windows_platform  # noqa: E402
 
 
 class _FakeResponse:
@@ -1124,9 +1124,10 @@ class TestUpdateHardening(unittest.TestCase):
 
     def test_portable_script_verifies_hash_before_use(self):
         """安装/解压前脚本必须自己复核 SHA256（Python 校验与使用之间有等待窗口）。"""
-        script = updater.build_update_script(
-            Path('C:/updates/pkg.zip'), _build(), wait_pid=1,
-            expected_sha256='a' * 64)
+        with windows_platform():
+            script = updater.build_update_script(
+                Path('C:/updates/pkg.zip'), _build(), wait_pid=1,
+                expected_sha256='a' * 64)
         self.assertIn('$ExpectedSha', script)
         self.assertIn('Get-FileHash', script)
         self.assertIn('Assert-PackageHash', script)

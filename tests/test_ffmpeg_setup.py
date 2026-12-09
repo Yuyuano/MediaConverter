@@ -271,7 +271,9 @@ class TestDescribe(unittest.TestCase):
         with patch.object(pc, 'IS_WINDOWS', True), \
                 patch.object(ffmpeg_setup, 'winget_available', return_value=False):
             text = ffmpeg_setup.describe_unavailable()
-        self.assertIn('ffmpeg.exe', text)
+        # 文案里的可执行名必须来自 platform_compat（Windows 为 ffmpeg.exe），
+        # 不能再硬编码字符串——否则 POSIX CI 上（IS_WINDOWS 被 patch）会失败。
+        self.assertIn(pc.FFMPEG_EXE, text)
 
     def test_describe_macos_brew(self):
         with patch.object(pc, 'IS_WINDOWS', False), \
