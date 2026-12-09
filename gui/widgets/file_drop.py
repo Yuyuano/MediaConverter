@@ -12,7 +12,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QFileDialog,
 )
-from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtCore import QSize, Qt, pyqtSignal
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap
 
 from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
@@ -126,7 +126,13 @@ class FileDropWidget(QWidget):
         if tm is None:
             return QPixmap()
         path = tm.icon_path(name, variant)
-        return QIcon(path).pixmap(size, size) if path else QPixmap()
+        if not path:
+            return QPixmap()
+        # 按设备像素比渲染，避免 150% / 200% 缩放下 SVG 图标被放大发虚
+        ratio = max(1.0, float(self.devicePixelRatioF()))
+        pixmap = QIcon(path).pixmap(QSize(int(size * ratio), int(size * ratio)))
+        pixmap.setDevicePixelRatio(ratio)
+        return pixmap
 
     def _apply_icons(self, state: str = ""):
         name = {'drag': 'upload', 'selected': 'video'}.get(state, 'upload')
@@ -220,6 +226,9 @@ class FileDropWidget(QWidget):
             return
         ext = Path(path).suffix.lower()
         if ext not in ALL_MEDIA_EXTS:
+            # 先清空旧选择：否则界面显示"不支持的格式"，但页面的 _current_file
+            # 仍指向上一个文件，点开始转换会静默转换旧文件。
+            self.clear()
             self._name_label.setText(f"不支持的格式：{ext}")
             self._type_icon.setText("!")
             self._show_info_row()

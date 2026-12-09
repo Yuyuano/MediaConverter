@@ -20,6 +20,7 @@ f 过滤、r 刷新历史、q 退出。
 
 import logging
 import threading
+import time
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -87,6 +88,7 @@ from .worker import (
     is_core_gpu_noise,
     is_output_dir_valid,
     localize_core_gpu_log,
+    localize_core_log,
     manual_install_hint,
     mark_install_prompted,
     media_type_of,
@@ -525,6 +527,14 @@ class MediaConverterTUI(App):
             kind: 事件类型（log / progress / pct / eta / phase / task_done / all_done / log_line）
             *args: 事件参数
         """
+        if kind in ('progress', 'pct', 'eta'):
+            # 进度行可能每秒几十条；不节流会让 UI 线程忙于 call_from_thread。
+            # 100% 必须放行，否则进度条可能停在 99%。
+            done = kind == 'pct' and args and int(args[0]) >= 100
+            now = time.monotonic()
+            if not done and now - getattr(self, '_last_progress_post', 0.0) < 0.1:
+                return
+            self._last_progress_post = now
         if threading.get_ident() == self._ui_thread_id:
             self._apply_event(kind, *args)
             return
@@ -582,6 +592,10 @@ class MediaConverterTUI(App):
         # history/converter.log 排障用的；面板已有简洁的「转换失败: 原因」
         # 与错误行，不必把整块重复刷进界面。
         if text.startswith('转换失败\n') or text.startswith('FFmpeg 执行超时，强制终止'):
+            return False
+        # 英文界面下丢掉无法翻译的 core 中文日志，避免面板里中英混杂；
+        # 原文仍然写进 history/converter.log。
+        if localize_core_log(text) is None:
             return False
         return True
 
@@ -996,6 +1010,8 @@ class MediaConverterTUI(App):
 
     def action_probe(self) -> None:
         """读取输入文件信息（i / 回车）"""
+        if self._reject_when_modal():
+            return
         if not self._runtime_ready:
             if self._installing_ffmpeg:
                 self._warn(t('FFmpeg 正在安装，请稍候再读取文件信息',
@@ -1017,6 +1033,8 @@ class MediaConverterTUI(App):
 
     def action_convert(self) -> None:
         """开始单文件转换（c）"""
+        if self._reject_when_modal():
+            return
         if not self._ensure_idle():
             return
         request = self._build_request()
@@ -1032,6 +1050,8 @@ class MediaConverterTUI(App):
 
     def _on_overwrite_decided(self, choice: Optional[str]) -> None:
         """覆盖确认结果（UI 线程）"""
+        if not self._ensure_idle():
+            return
         request = self._pending_request
         self._pending_request = None
         if request is None or not choice or choice == 'cancel':
@@ -1074,6 +1094,8 @@ class MediaConverterTUI(App):
 
     def action_batch(self) -> None:
         """批量转换（b）"""
+        if self._reject_when_modal():
+            return
         if not self._ensure_idle():
             return
         form = self._collect_form()
@@ -1085,6 +1107,8 @@ class MediaConverterTUI(App):
     def _on_batch_text(self, text: Optional[str]) -> None:
         """批量文本 → 请求列表（UI 线程）"""
         if not text or not text.strip():
+            return
+        if not self._ensure_idle():
             return
         form = self._collect_form()
         requests, invalid = batch_requests_from_text(
@@ -1112,6 +1136,8 @@ class MediaConverterTUI(App):
 
     def action_preview(self) -> None:
         """预览 FFmpeg 命令（p）"""
+        if self._reject_when_modal():
+            return
         request = self._build_request()
         if request is None:
             return
@@ -1125,6 +1151,8 @@ class MediaConverterTUI(App):
 
     def action_detect_crop(self) -> None:
         """检测黑边并填充裁剪参数（d）"""
+        if self._reject_when_modal():
+            return
         path = self._input_path()
         if not path or not Path(path).is_file():
             self._warn(t('请先选择一个视频文件', 'Please choose a video file first'))
@@ -1170,6 +1198,8 @@ class MediaConverterTUI(App):
 
     def action_concat(self) -> None:
         """视频拼接（j）"""
+        if self._reject_when_modal():
+            return
         if not self._ensure_idle():
             return
         initial = self._input_path()
@@ -1508,6 +1538,21 @@ class MediaConverterTUI(App):
             set_select('#a-audio-codec', options.get('audio_codec'))
             set_select('#a-audio-bitrate', options.get('audio_bitrate'))
 
+    def check_action(self, action: str, parameters: tuple) -> bool:
+        """保留默认行为（真正需要互斥的动作在各自 action_* 里检查模态窗）。"""
+        return True
+
+    def _modal_open(self) -> bool:
+        return len(self.screen_stack) > 1
+
+    def _reject_when_modal(self) -> bool:
+        """有模态窗时拒绝启动新任务（避免叠窗 / 双任务共用 converter）。"""
+        if self._modal_open():
+            self._warn(t('请先关闭当前对话框再操作',
+                         'Close the current dialog before doing that'))
+            return True
+        return False
+
     def action_about(self) -> None:
         """打开关于窗（F1）；已有模态窗时不叠加"""
         if len(self.screen_stack) > 1:
@@ -1521,8 +1566,19 @@ class MediaConverterTUI(App):
                          'Conversion in progress; press x to cancel before quitting'))
             return
         if self._installing_ffmpeg:
-            self._warn(t('FFmpeg 正在安装，请等待安装结束后再退出',
-                         'FFmpeg is being installed; please wait before quitting'))
+            # winget 卡死时不能让用户被永久困住：3 秒内再次按 q 强制退出。
+            now = time.monotonic()
+            if now - getattr(self, '_force_quit_at', 0.0) <= 3.0:
+                self._force_quit_at = 0.0
+                try:
+                    self.converter.cleanup()
+                except (OSError, RuntimeError):
+                    pass
+                self.exit()
+                return
+            self._force_quit_at = now
+            self._warn(t('FFmpeg 正在安装，再按一次 q 可在 3 秒内强制退出',
+                         'FFmpeg is being installed; press q again within 3s to force quit'))
             return
         self.exit()
 
@@ -1574,19 +1630,28 @@ class MediaConverterTUI(App):
 
     def _on_batch_all_done(self, success_count: int, total: int) -> None:
         """批量任务全部结束"""
+        cancelled = self._cancel_requested
         self._busy = False
         self._mode = None
         self._batch_queue = None
         self._batch_paused = False
         self._set_running(False)
-        self._set_text('#phase', phase_label('done') if success_count == total
-                       else phase_label('failed'))
+        if cancelled:
+            phase = 'cancelled'
+        else:
+            phase = 'done' if success_count == total else 'failed'
+        self._set_text('#phase', phase_label(phase))
         self._write_log(t(f'批量转换结束: {success_count}/{total} 成功',
                           f'Batch finished: {success_count}/{total} succeeded'))
-        self.notify(t('批量转换完成: {done}/{total}', 'Batch complete: {done}/{total}',
-                      done=success_count, total=total),
-                    title=t('完成', 'Done'),
-                    severity='information' if success_count == total else 'warning')
+        if cancelled:
+            self.notify(t('批量转换已取消', 'Batch conversion cancelled'),
+                        title=t('已取消', 'Cancelled'), severity='warning')
+        else:
+            self.notify(t('批量转换完成: {done}/{total}', 'Batch complete: {done}/{total}',
+                          done=success_count, total=total),
+                        title=t('完成', 'Done'),
+                        severity='information' if success_count == total else 'warning')
+        self._cancel_requested = False
 
     def _on_batch_done(self, success_count: int, total: int) -> None:
         """批量后台线程返回（兜底：未收到 all_done 事件时也复位界面）"""
@@ -1854,13 +1919,26 @@ class MediaConverterTUI(App):
         self._render_results()
 
     def _append_result(self, *cells: str) -> None:
-        """插入一条实时结果（置顶），并重绘结果表"""
+        """插入一条实时结果（置顶）；无过滤词时增量插入，避免每行全表重绘。"""
         row = tuple(str(cell) for cell in cells)
         if len(row) != _RESULT_COLUMNS:
             return
         self._rows.insert(0, row)  # type: ignore[arg-type]
         self._row_records.insert(0, None)
-        self._render_results()
+        try:
+            filter_text = self.query_one('#filter', Input).value.strip()
+            table = self.query_one('#results', DataTable)
+        except NoMatches:
+            return
+        if filter_text:
+            self._render_results()
+            return
+        try:
+            table.add_row(*row, index=0)
+        except (TypeError, AttributeError):
+            self._render_results()
+            return
+        self._visible_records.insert(0, None)
 
     def _render_results(self) -> None:
         """按过滤词重绘结果表，并记录每一行对应的历史记录。"""
@@ -2031,7 +2109,10 @@ class MediaConverterTUI(App):
             return
         if is_core_gpu_noise(message):
             return
-        self._write_log_level(level, message)
+        localized = localize_core_log(message)
+        if localized is None:
+            return
+        self._write_log_level(level, localized)
 
     def _warn(self, message: str) -> None:
         """

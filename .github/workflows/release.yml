@@ -18,9 +18,9 @@ on:
         type: boolean
         default: false
 
-# 创建 Release 需要写权限（GITHUB_TOKEN 默认只读）
+# 创建 Release 需要写权限（GITHUB_TOKEN 默认只读）；其余 job 只读。
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -47,9 +47,9 @@ jobs:
     outputs:
       version: ${{ steps.ver.outputs.version }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.12'
 
@@ -90,9 +90,9 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.12'
           cache: pip
@@ -153,9 +153,9 @@ jobs:
             artifact: release-macos
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.12'
           cache: pip
@@ -200,12 +200,14 @@ jobs:
         if: runner.os == 'Windows'
         run: python pack_release.py
 
-      - name: 编译安装包（Inno Setup，未安装则跳过）
-        # runner 上默认没有 Inno Setup：能找到 ISCC.exe 就编译 setup.exe，
-        # 找不到只告警并跳过，便携版 zip 仍照常产出，不影响发版。
+      - name: 编译安装包（Inno Setup，缺失即失败）
+        # runner 上默认没有 Inno Setup：找不到就安装；仍失败必须让 job 失败。
+        # 安装版自动更新依赖 setup.exe，静默跳过的结果就是「该版本安装版用户
+        # 永远收不到更新，但 CI 全绿」。
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $candidates = @(
             'C:\Program Files (x86)\Inno Setup 6\ISCC.exe',
             'C:\Program Files\Inno Setup 6\ISCC.exe',
@@ -214,15 +216,15 @@ jobs:
           )
           $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) {
-            # windows-latest 默认没有 Inno Setup：用 Chocolatey 装一份，保证 Release 里有 setup.exe
-            # （安装版自动更新依赖它）。choco 失败时不阻塞发版，仍继续产出便携版 zip。
             Write-Host '未找到 ISCC.exe，尝试通过 Chocolatey 安装 Inno Setup...'
             choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) {
+              throw "Chocolatey 安装 Inno Setup 失败（退出码 $LASTEXITCODE）"
+            }
             $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           }
           if (-not $iscc) {
-            Write-Warning '未找到 ISCC.exe（Inno Setup 不可用），跳过安装包编译；本次只产出便携版 zip'
-            exit 0
+            throw '未找到 ISCC.exe（Inno Setup 不可用）；拒绝发布缺少 setup.exe 的 Release'
           }
           Write-Host "使用 ISCC: $iscc"
           python build_installer.py --iscc "$iscc"
@@ -313,7 +315,7 @@ jobs:
 
       # ---------------- 各平台统一上传 Actions 产物（保留 14 天） ----------------
       - name: 上传平台产物（保留 14 天）
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ${{ matrix.artifact }}
           # Windows 含 4 个 zip + installer/*.exe；Linux 含 tar.gz + AppImage；macOS 含 tar.gz + dmg
@@ -331,11 +333,13 @@ jobs:
     if: startsWith(github.ref, 'refs/tags/v') || inputs.make_release
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
       - name: 下载全部平台的 Actions 产物
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131  # v7
         with:
           path: dist-release
           pattern: release-*
@@ -354,7 +358,7 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
-          python3 scripts/release_notes.py --version "$VERSION" --output release-notes.md
+          python3 scripts/release_notes.py --version "$VERSION" --output release-notes.md --strict
           echo "---- release-notes.md ----"
           cat release-notes.md
 
@@ -374,27 +378,26 @@ jobs:
           # tag 与 APP_VERSION 的一致性已在 `version` job 里硬校验（构建开始前就失败），
           # 这里直接信任 tag，不再重复告警。
 
-          # 收集跨平台资产。Linux 与 macOS 的 tar.gz 包名相同（都按产物目录命名），
-          # 下载到不同 release-* 子目录后按平台加后缀重命名，避免 gh 互相覆盖。
-          declare -A seen=()
+          # 收集跨平台资产。Linux 与 macOS 的 tar.gz 基础名相同（都按产物目录
+          # 命名），这里**无条件**按来源目录加平台后缀，不依赖 find 顺序，
+          # 保证同一 tag 重跑时资产名稳定。
           files=()
           while IFS= read -r -d '' f; do
             base="$(basename "$f")"
             dir="$(dirname "$f")"
-            if [[ -n "${seen[$base]:-}" ]]; then
-              plat="$(basename "$dir")"
-              plat="${plat#release-}"
-              case "$base" in
-                *.tar.gz) newbase="${base%.tar.gz}-${plat}.tar.gz" ;;
-                *.*)      newbase="${base%.*}-${plat}.${base##*.}" ;;
-                *)        newbase="${base}-${plat}" ;;
-              esac
-              echo "::warning::跨平台资产同名 $base，重命名为 $newbase"
-              mv -- "$f" "$dir/$newbase"
-              f="$dir/$newbase"
-              base="$newbase"
-            fi
-            seen["$base"]=1
+            plat="$(basename "$dir")"
+            plat="${plat#release-}"
+            case "$base" in
+              *.tar.gz)
+                if [[ "$base" != *-"$plat".tar.gz ]]; then
+                  newbase="${base%.tar.gz}-${plat}.tar.gz"
+                  echo "[*] 平台后缀: $base -> $newbase"
+                  mv -- "$f" "$dir/$newbase"
+                  f="$dir/$newbase"
+                  base="$newbase"
+                fi
+                ;;
+            esac
             files+=("$f")
           done < <(find dist-release -type f \
             \( -name '*.zip' -o -name '*.tar.gz' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*-setup.exe' \) \
@@ -406,36 +409,26 @@ jobs:
             exit 1
           fi
 
-          # 三平台资产必须齐全：缺任何一类都说明打包 job 出了问题，直接失败而不是静默发残缺 Release
-          require() {
-            local pattern="$1" label="$2" p hit=0
+          # 资产数量必须与矩阵一致：缺任何一个变体都说明打包 job 出了问题，
+          # 直接失败而不是静默发残缺 Release（尤其 setup.exe 缺失会让安装版
+          # 自动更新链永久断裂）。
+          require_count() {
+            local pattern="$1" label="$2" want="$3" p hit=0
             for p in "${files[@]}"; do
               if [[ "$(basename "$p")" =~ $pattern ]]; then
-                hit=1
-                break
+                hit=$((hit + 1))
               fi
             done
-            if [ "$hit" -eq 0 ]; then
-              echo "::error::缺少${label}，拒绝创建残缺的 Release"
+            if [ "$hit" -ne "$want" ]; then
+              echo "::error::${label}数量不符（期望 $want，实际 $hit），拒绝创建残缺的 Release"
               exit 1
             fi
           }
-          require '\.zip$'        'Windows 便携版 zip'
-          require '\.tar\.gz$'    'Linux / macOS 便携版 tar.gz'
-          require '\.AppImage$'   'Linux AppImage'
-          require '\.dmg$'        'macOS dmg'
-
-          # setup.exe 允许缺失（runner 上 Inno Setup 安装失败时按现有策略只告警）
-          has_setup=0
-          for p in "${files[@]}"; do
-            if [[ "$(basename "$p")" == *-setup.exe ]]; then
-              has_setup=1
-              break
-            fi
-          done
-          if [ "$has_setup" -eq 0 ]; then
-            echo "::warning::未找到 Inno Setup 安装包（setup.exe），Release 将只含便携版（Windows 自动更新依赖 setup.exe）"
-          fi
+          require_count '\.zip$'        'Windows 便携版 zip' 4
+          require_count '\-setup\.exe$' 'Windows 安装包 setup.exe' 4
+          require_count '\.tar\.gz$'    'Linux / macOS 便携版 tar.gz' 3
+          require_count '\.AppImage$'   'Linux AppImage' 1
+          require_count '\.dmg$'        'macOS dmg' 1
 
           # 生成 SHA256SUMS.txt：客户端用它校验更新包完整性（fail-closed，见 core/updater.py）。
           # 必须在资产重命名之后计算，且每行只写文件名（不带目录），客户端按文件名查表。
@@ -478,8 +471,16 @@ jobs:
             gh release upload "$tag" "${files[@]}" --clobber
             gh release edit "$tag" --notes-file release-notes.md
           else
-            echo "创建 Release $tag ..."
+            echo "创建 Release $tag（draft：资产全部上传成功后再公开）..."
+            target_args=()
+            if [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+              # 手动触发时 tag 可能不存在：显式钉到当前提交，避免 gh 用默认分支 HEAD
+              target_args=(--target "$GITHUB_SHA")
+            fi
             gh release create "$tag" "${files[@]}" \
+              --draft \
+              "${target_args[@]}" \
               --title "MediaConverter v${VERSION}" \
               --notes-file release-notes.md
+            gh release edit "$tag" --draft=false
           fi

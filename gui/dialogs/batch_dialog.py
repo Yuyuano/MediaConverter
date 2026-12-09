@@ -89,6 +89,8 @@ class BatchDialog(QDialog):
         self._pending_worker = None
         self._is_running = False
         self._paused = False
+        self._cancelled = False
+        self._task_rows = []
         self._format_combos = []
         self.setWindowTitle("批量转换")
         self.setMinimumSize(780, 600)
@@ -301,12 +303,18 @@ class BatchDialog(QDialog):
 
     def _add_folder(self):
         folder = QFileDialog.getExistingDirectory(self, "选择文件夹")
-        if folder:
-            paths = []
-            for f in Path(folder).iterdir():
-                if f.is_file() and f.suffix.lower() in ALL_MEDIA_EXTS:
-                    paths.append(str(f))
-            self._add_paths(paths)
+        if not folder:
+            return
+        try:
+            entries = list(Path(folder).iterdir())
+        except OSError as exc:
+            # 选中无权限目录（System Volume Information、OneDrive 占位目录等）
+            # 不能让异常从 Qt 槽里逃出去：PyQt6 会直接 abort 整个进程。
+            QMessageBox.warning(self, "无法读取文件夹", f"{folder}\n\n{exc}")
+            return
+        paths = [str(f) for f in entries
+                 if f.is_file() and f.suffix.lower() in ALL_MEDIA_EXTS]
+        self._add_paths(paths)
 
     def _guess_default_format(self, ext: str) -> str:
         if ext in IMAGE_EXTS:
@@ -412,6 +420,8 @@ class BatchDialog(QDialog):
         output_dir_override = getattr(self, '_batch_output_dir', '')
 
         tasks = []
+        self._task_rows = []
+        self._cancelled = False
         seen_outputs = set()
         for i, f in enumerate(self._files):
             p = Path(f)
@@ -425,6 +435,7 @@ class BatchDialog(QDialog):
                 media_type = 'audio'
             if media_type != _input_media_type(p.suffix.lower()):
                 self._append_log('warning', f"跳过 {p.name}: 输出格式 {fmt} 与输入类型不匹配")
+                self.table.setItem(i, 3, QTableWidgetItem("已跳过"))
                 continue
             base_opts = self._converter.get_default_opts(fmt, media_type)
             base_opts.use_gpu = self.check_gpu.isChecked() and bool(self._converter_gpu_type)
@@ -449,6 +460,7 @@ class BatchDialog(QDialog):
             output = _unique_path(output)
             seen_outputs.add(output)
             tasks.append((f, output, copy.deepcopy(base_opts)))
+            self._task_rows.append(i)
 
         self.btn_start.setEnabled(False)
         self.btn_cancel.setEnabled(True)
@@ -474,7 +486,8 @@ class BatchDialog(QDialog):
         self._worker.all_done.connect(self._on_all_done)
         self._worker.progress_pct.connect(self._on_progress_pct)
         self._worker.log.connect(self._append_log)
-        self._worker.finished.connect(self._worker.deleteLater)
+        self._worker.done.connect(self._on_worker_done)
+        self._worker.finished.connect(self._on_worker_finished)
         self._worker.start()
 
     def _select_batch_output(self):
@@ -499,12 +512,16 @@ class BatchDialog(QDialog):
         return result
 
     def _on_task_done(self, task_id, input_file, success):
-        row = task_id - 1
+        if 0 < task_id <= len(self._task_rows):
+            row = self._task_rows[task_id - 1]
+        else:
+            row = task_id - 1
         if 0 <= row < self.table.rowCount():
-            status = "成功" if success else "失败"
+            status = "成功" if success else ("已取消" if success is None else "失败")
             self.table.setItem(row, 3, QTableWidgetItem(status))
         done = sum(1 for i in range(self.table.rowCount())
-                   if self.table.item(i, 3) and self.table.item(i, 3).text() in ("成功", "失败"))
+                   if self.table.item(i, 3)
+                   and self.table.item(i, 3).text() in ("成功", "失败", "已取消", "已跳过"))
         total = self.table.rowCount()
         if total > 0:
             overall_pct = int(done * 100 / total)
@@ -523,18 +540,41 @@ class BatchDialog(QDialog):
         sb = self.log_view.verticalScrollBar()
         sb.setValue(sb.maximum())
 
+    def _on_worker_done(self, success, message):
+        """批量线程的业务完成信号：保底恢复按钮（all_done 丢失时也能收尾）。"""
+        if not self._is_running:
+            return
+        self._set_idle()
+        if self._cancelled:
+            self.label_status.setText("已取消")
+        elif not self.label_status.text().startswith("完成"):
+            self.label_status.setText("批量转换结束")
+
+    def _on_worker_finished(self):
+        """原生 QThread.finished：线程真正结束后再释放对象。"""
+        worker = self.sender() or self._worker
+        if worker is self._worker:
+            self._worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+
     def _on_all_done(self, success_count, total):
         if not self._is_running:
             return
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(100)
         self._set_idle()
-        self.label_status.setText(f"完成: {success_count}/{total} 成功")
+        if self._cancelled:
+            self.label_status.setText("已取消")
+        else:
+            self.label_status.setText(f"完成: {success_count}/{total} 成功")
 
     def _set_idle(self):
         self._is_running = False
         self._paused = False
-        self._worker = None
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.btn_pause.setEnabled(False)
@@ -563,14 +603,14 @@ class BatchDialog(QDialog):
 
     def _cancel_batch(self):
         if self._worker and self._worker.isRunning():
-            self._is_running = False
+            self._cancelled = True
             self._worker.requestInterruption()
             self._worker.cancel()
             if not self._worker.wait(10000):
+                # 不把 _is_running 置 False：否则随后到达的 all_done 会被丢弃，
+                # 按钮会永久停在禁用态。这里只提示"正在停止"，等线程自己收尾。
                 self.label_status.setText("正在停止后台任务，请稍候...")
                 return
-            self._worker = None
-            self._set_idle()
             self.label_status.setText("已取消")
 
     def closeEvent(self, event):
@@ -583,6 +623,7 @@ class BatchDialog(QDialog):
                 self._worker.eta.disconnect()
                 self._worker.task_done.disconnect()
                 self._worker.all_done.disconnect()
+                self._worker.done.disconnect()
             except (TypeError, RuntimeError):
                 pass
             self._worker.requestInterruption()
@@ -590,5 +631,5 @@ class BatchDialog(QDialog):
             if not self._worker.wait(10000):
                 self._pending_worker = self._worker
                 self._worker.finished.connect(self._pending_worker.deleteLater)
-        self._worker = None
-        event.accept()
+            self._worker = None
+        super().closeEvent(event)

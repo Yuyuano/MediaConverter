@@ -309,6 +309,15 @@ class TestResponsiveAndSidebar(_GuiTestBase):
         self._resize(window, D.DEFAULT_WIDTH)        # 再变宽也不自动展开
         self.assertTrue(window.sidebar.collapsed)
 
+    def test_auto_collapse_does_not_lock_sidebar(self):
+        """窗口变窄自动折叠后，再变宽必须能自动展开（不能写进 _user_collapsed）。"""
+        window = self._window()
+        self._resize(window, D.BP_STACK - 20)
+        self.assertTrue(window.sidebar.collapsed)
+        self.assertFalse(window._user_collapsed)
+        self._resize(window, D.DEFAULT_WIDTH)
+        self.assertFalse(window.sidebar.collapsed)
+
     def test_manual_expand_signal_updates_flag(self):
         window = self._window()
         window.sidebar.collapse_toggled.emit(True)

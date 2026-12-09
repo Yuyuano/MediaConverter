@@ -23,7 +23,7 @@
 - ``--add-data`` / ``--add-binary`` 的源:目标分隔符用 ``path_sep()``
   （Windows ``;``，Linux / macOS ``:`` —— 硬编码 ``;`` 会让 POSIX 构建直接报错）；
 - 产物主程序名用 ``app_executable()``（Windows 带 ``.exe``）；
-- 图标：Windows 用 ``icon.ico``，macOS 用 ``build/icons/MediaConverter.icns``
+- 图标：Windows 用 ``ico/Miku.ico``，macOS 用 ``build/icons/MediaConverter.icns``
   （由 ``packaging/gen_icon.py`` 生成，存在才传），Linux 不传 ``--icon``；
 - Full 变体：Windows 保持 gyan.dev 自动下载 + 收集 ``.dll``；**Linux / macOS 只接受
   本地已有的 ffmpeg / ffprobe（连同 ``.so*`` / ``.dylib`` 依赖），不会自动下载**。
@@ -50,7 +50,13 @@ from core.constants import APP_VERSION
 FFMPEG_SOURCE = os.environ.get('FFMPEG_PATH', '')
 AUTO_DOWNLOAD = os.environ.get('FFMPEG_AUTO_DOWNLOAD', 'false').lower() == 'true'
 SKIP_CONFIRM = os.environ.get('FFMPEG_SKIP_CONFIRM', 'false').lower() == 'true'
-FFMPEG_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+FFMPEG_URL = os.environ.get(
+    'FFMPEG_URL',
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
+#: 下载包的期望 SHA256；CI 应固定到某个具体构建并设置该值（配合 FFMPEG_REQUIRE_HASH）
+FFMPEG_SHA256 = os.environ.get('FFMPEG_SHA256', '').strip().lower()
+FFMPEG_REQUIRE_HASH = os.environ.get(
+    'FFMPEG_REQUIRE_HASH', 'false').lower() == 'true'
 
 # 所有路径基于脚本所在目录，不依赖 CWD
 ROOT = Path(__file__).resolve().parent
@@ -58,8 +64,8 @@ ROOT = Path(__file__).resolve().parent
 ICONS_DIR = ROOT / "build" / "icons"
 # macOS 的 PyInstaller 图标（.icns 必须由 gen_icon.py 生成后才会传入）
 ICNS_PATH = ICONS_DIR / "MediaConverter.icns"
-# Windows 的 PyInstaller 图标（项目根副本，避免中文路径问题）
-WINDOWS_ICON = ROOT / "icon.ico"
+# Windows 的 PyInstaller 图标（复用 ico/Miku.ico，避免仓库里存两份 269KB 副本）
+WINDOWS_ICON = ROOT / "ico" / "Miku.ico"
 
 # 支持的 UI 版本：入口脚本 / 产物名
 UI_ENTRY = {
@@ -189,7 +195,7 @@ def dependency_files(source_dir: Path) -> List[Path]:
 def icon_args() -> List[str]:
     """按平台生成 PyInstaller 图标参数
 
-    - Windows：``icon.ico``（项目根副本）
+    - Windows：``ico/Miku.ico``
     - macOS：``build/icons/MediaConverter.icns``（``packaging/gen_icon.py`` 生成，存在才传）
     - Linux：不传 ``--icon``（图标由 AppImage / .desktop 使用 256x256 PNG）
 
@@ -203,6 +209,58 @@ def icon_args() -> List[str]:
     else:
         return []
     return ['--icon', str(icon)] if icon.exists() else []
+
+
+def _version_tuple(version: str) -> Tuple[int, int, int, int]:
+    """把 ``5.6.6`` 转成 PyInstaller/VERSIONINFO 需要的 4 段元组"""
+    parts = []
+    for raw in str(version).split('.'):
+        digits = ''.join(ch for ch in raw if ch.isdigit())
+        parts.append(int(digits) if digits else 0)
+    parts = (parts + [0, 0, 0, 0])[:4]
+    return tuple(parts)  # type: ignore[return-value]
+
+
+def windows_version_file(name: str) -> Path:
+    """生成 Windows 主程序的版本资源文件（属性页 / 杀软识别用）
+
+    PyInstaller 默认不写版本资源；未签名的 onedir 若连版本/公司/产品名都没有，
+    SmartScreen 与杀软的误报面更大，用户属性页也看不到版本。
+    """
+    version = APP_VERSION
+    four = _version_tuple(version)
+    content = f"""VSVersionInfo(
+  ffi=FixedFileInfo(
+    filevers={four},
+    prodvers={four},
+    mask=0x3f,
+    flags=0x0,
+    OS=0x40004,
+    fileType=0x1,
+    subtype=0x0,
+    date=(0, 0)
+  ),
+  kids=[
+    StringFileInfo([
+      StringTable('040904B0', [
+        StringStruct('CompanyName', '\\u9047\\u7f18'),
+        StringStruct('FileDescription', '{name}'),
+        StringStruct('FileVersion', '{version}'),
+        StringStruct('InternalName', '{name}'),
+        StringStruct('OriginalFilename', '{pc.app_executable(name)}'),
+        StringStruct('ProductName', '{name}'),
+        StringStruct('ProductVersion', '{version}'),
+        StringStruct('LegalCopyright', 'Copyright \\u00a9 2026 \\u9047\\u7f18 \\u00b7 GPLv3')
+      ])
+    ]),
+    VarFileInfo([VarStruct('Translation', [2052, 1200])])
+  ]
+)
+"""
+    path = ROOT / 'build' / f'{name}-version.txt'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content, encoding='utf-8')
+    return path
 
 
 # ---------------------------------------------------------------- FFmpeg
@@ -248,6 +306,17 @@ def _copy_local_ffmpeg(source_dir: Path, target_dir: Path) -> bool:
     return ffmpeg_name in copied
 
 
+def _sha256_file(path: Path) -> str:
+    """文件 SHA256（小写 hex）"""
+    import hashlib
+
+    digest = hashlib.sha256()
+    with open(path, 'rb') as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b''):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def download_ffmpeg(target_dir: Path) -> bool:
     """下载并解压 FFmpeg 到 target_dir（仅 Windows）
 
@@ -285,6 +354,17 @@ def download_ffmpeg(target_dir: Path) -> bool:
                 sys.stdout.write(f"\r[*] 下载进度: {percent}% ({mb:.1f}/{total_mb:.1f} MB)")
                 sys.stdout.flush()
         print("\n[*] 下载完成，正在解压...")
+        if not FFMPEG_SHA256:
+            if FFMPEG_REQUIRE_HASH:
+                print("[!] FFMPEG_REQUIRE_HASH=true 但未设置 FFMPEG_SHA256，拒绝打包")
+                return False
+            print("[!] 警告：未设置 FFMPEG_SHA256，无法校验下载的 FFmpeg（建议 CI 固定）")
+        else:
+            actual = _sha256_file(zip_path)
+            if actual != FFMPEG_SHA256:
+                print(f"[!] FFmpeg 下载包 SHA256 不匹配：期望 {FFMPEG_SHA256}，实际 {actual}")
+                return False
+            print("[+] FFmpeg 下载包 SHA256 校验通过")
 
         extract_dir = target_dir / "temp"
         with zipfile.ZipFile(zip_path, 'r') as z:
@@ -436,6 +516,9 @@ def pyinstaller_args(
     ]
 
     args.extend(icon_args())
+    if pc.is_windows():
+        # 主程序版本资源（属性页 / SmartScreen / 杀软识别）
+        args.extend(['--version-file', str(windows_version_file(name))])
 
     if ui == 'gui':
         # GUI 是窗口程序：Windows/Linux 不弹控制台，macOS 需要 --windowed 才产出 .app

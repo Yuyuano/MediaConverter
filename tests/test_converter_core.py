@@ -439,17 +439,18 @@ class TestMediaConverterDetectCrop(unittest.TestCase):
         result = self.conv.detect_crop('input.mp4')
         self.assertIsNone(result)
 
-    @patch('subprocess.run')
-    def test_detect_crop_success(self, mock_run):
-        mock_run.return_value = MagicMock(
-            returncode=0,
-            stderr='some lines\n[cropdetect @ 0x55] crop=1280:720:0:30\nmore lines'
-        )
+    @patch('subprocess.Popen')
+    def test_detect_crop_success(self, mock_popen):
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.communicate.return_value = (
+            '', 'some lines\n[cropdetect @ 0x55] crop=1280:720:0:30\nmore lines')
+        mock_popen.return_value = proc
         result = self.conv.detect_crop('input.mp4')
         self.assertEqual(result, {'w': 1280, 'h': 720, 'x': 0, 'y': 30})
 
-    @patch('subprocess.run', side_effect=OSError("fail"))
-    def test_detect_crop_exception(self, mock_run):
+    @patch('subprocess.Popen', side_effect=OSError("fail"))
+    def test_detect_crop_exception(self, mock_popen):
         result = self.conv.detect_crop('input.mp4')
         self.assertIsNone(result)
 
@@ -465,18 +466,24 @@ class TestMediaConverterExtractThumbnail(unittest.TestCase):
         result = self.conv.extract_thumbnail('in.mp4', 'out.jpg')
         self.assertFalse(result)
 
-    @patch('subprocess.run')
-    def test_thumbnail_success(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=0)
+    @patch('subprocess.Popen')
+    def test_thumbnail_success(self, mock_popen):
+        proc = MagicMock()
+        proc.returncode = 0
+        proc.communicate.return_value = ('', '')
+        mock_popen.return_value = proc
         result = self.conv.extract_thumbnail('in.mp4', 'out.jpg', time_sec=5.0)
         self.assertTrue(result)
-        cmd = mock_run.call_args[0][0]
+        cmd = mock_popen.call_args[0][0]
         self.assertIn('-ss', cmd)
         self.assertIn('5.0', cmd)
 
-    @patch('subprocess.run')
-    def test_thumbnail_failure(self, mock_run):
-        mock_run.return_value = MagicMock(returncode=1)
+    @patch('subprocess.Popen')
+    def test_thumbnail_failure(self, mock_popen):
+        proc = MagicMock()
+        proc.returncode = 1
+        proc.communicate.return_value = ('', '')
+        mock_popen.return_value = proc
         result = self.conv.extract_thumbnail('in.mp4', 'out.jpg')
         self.assertFalse(result)
 
@@ -487,16 +494,29 @@ class TestMediaConverterConcatVideos(unittest.TestCase):
         self.conv = MediaConverter()
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
         self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-concat-')
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
+        self.a = self.workdir / 'a.mp4'
+        self.b = self.workdir / 'b.mp4'
+        self.a.write_bytes(b'a' * 128)
+        self.b.write_bytes(b'b' * 128)
+        self.out = self.workdir / 'out.mp4'
 
     def test_concat_too_few_files(self):
-        result = self.conv.concat_videos(['single.mp4'], 'out.mp4')
+        result = self.conv.concat_videos([str(self.a)], str(self.out))
+        self.assertFalse(result)
+
+    def test_concat_rejects_output_equal_to_input(self):
+        """输出 == 输入时必须拒绝：FFmpeg 看不到清单里的路径，-y 会截断源视频。"""
+        result = self.conv.concat_videos([str(self.a), str(self.b)], str(self.a))
         self.assertFalse(result)
 
     @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
     @patch('core.converter.MediaConverter.get_file_summary')
     def test_concat_success(self, mock_summary, mock_run):
         mock_summary.return_value = {'duration': 10.0, 'valid': True}
-        result = self.conv.concat_videos(['a.mp4', 'b.mp4'], 'out.mp4')
+        result = self.conv.concat_videos([str(self.a), str(self.b)], str(self.out))
         self.assertTrue(result)
         mock_run.assert_called_once()
 
@@ -504,7 +524,7 @@ class TestMediaConverterConcatVideos(unittest.TestCase):
     @patch('core.converter.MediaConverter.get_file_summary')
     def test_concat_computes_total_duration(self, mock_summary, mock_run):
         mock_summary.return_value = {'duration': 15.5, 'valid': True}
-        self.conv.concat_videos(['a.mp4', 'b.mp4'], 'out.mp4')
+        self.conv.concat_videos([str(self.a), str(self.b)], str(self.out))
         call_args = mock_run.call_args
         opts = call_args[0][4]
         self.assertEqual(opts.trim_duration, '31.0')

@@ -21,7 +21,7 @@ class TestConvertWorker(unittest.TestCase):
     def test_convert_worker_emits_finished(self):
         worker = ConvertWorker(self.converter, 'in.mp4', 'out.mp4', self.opts)
         results = []
-        worker.finished.connect(lambda ok, path: results.append((ok, path)))
+        worker.done.connect(lambda ok, path: results.append((ok, path)))
         worker.run()
         self.assertEqual(results, [(True, 'out.mp4')])
         self.converter.set_callbacks.assert_called_once()
@@ -30,7 +30,7 @@ class TestConvertWorker(unittest.TestCase):
         self.converter.convert.side_effect = RuntimeError("boom")
         worker = ConvertWorker(self.converter, 'in.mp4', 'out.mp4', self.opts)
         results = []
-        worker.finished.connect(lambda ok, path: results.append((ok, path)))
+        worker.done.connect(lambda ok, path: results.append((ok, path)))
         worker.run()
         self.assertEqual(results, [(False, '')])
 

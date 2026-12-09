@@ -3,6 +3,7 @@ import json
 import re
 import subprocess
 import logging
+import threading
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional, Dict
@@ -21,9 +22,16 @@ _INFO_CACHE_MAX = 200
 class MediaProbe:
     """ffprobe 信息探测、缩略图提取、裁剪检测（带 filepath LRU 缓存）"""
 
-    def __init__(self, ffmpeg_mgr):
+    def __init__(self, ffmpeg_mgr, process_start=None, process_end=None):
         self._mgr = ffmpeg_mgr
-        self._info_cache: OrderedDict[str, dict] = OrderedDict()
+        self._info_cache: OrderedDict[tuple, dict] = OrderedDict()
+        # ConversionQueue 会在线程池里共享同一个 MediaConverter / MediaProbe，
+        # OrderedDict 的 get + move_to_end + popitem 组合不是原子的（会抛 KeyError）。
+        self._cache_lock = threading.Lock()
+        # 让 crop / 缩略图这类子进程也能被 converter.cleanup() 终止，
+        # 否则退出应用后它们会变成孤儿进程继续占 CPU。
+        self._process_start = process_start
+        self._process_end = process_end
 
     @property
     def _ffmpeg_path(self) -> Optional[str]:
@@ -33,25 +41,38 @@ class MediaProbe:
     def _ffprobe_path(self) -> Optional[str]:
         return self._mgr.ffprobe_path
 
-    def _cache_get(self, filepath: str) -> Optional[dict]:
-        info = self._info_cache.get(filepath)
-        if info is not None:
-            self._info_cache.move_to_end(filepath)
-        return info
+    @staticmethod
+    def _cache_key(filepath: str) -> tuple:
+        """缓存键：绝对路径 + 文件指纹（同名文件被替换后必须重新探测）"""
+        absolute = os.path.abspath(filepath)
+        try:
+            stat = os.stat(absolute)
+            return (os.path.normcase(absolute), stat.st_mtime_ns, stat.st_size)
+        except OSError:
+            return (os.path.normcase(absolute), 0, 0)
 
-    def _cache_put(self, filepath: str, info: dict):
-        self._info_cache[filepath] = info
-        self._info_cache.move_to_end(filepath)
-        while len(self._info_cache) > _INFO_CACHE_MAX:
-            self._info_cache.popitem(last=False)
+    def _cache_get(self, key: tuple) -> Optional[dict]:
+        with self._cache_lock:
+            info = self._info_cache.get(key)
+            if info is not None:
+                self._info_cache.move_to_end(key)
+            return info
+
+    def _cache_put(self, key: tuple, info: dict):
+        with self._cache_lock:
+            self._info_cache[key] = info
+            self._info_cache.move_to_end(key)
+            while len(self._info_cache) > _INFO_CACHE_MAX:
+                self._info_cache.popitem(last=False)
 
     def get_info(self, filepath: str) -> dict:
-        cached = self._cache_get(filepath)
+        key = self._cache_key(filepath)
+        cached = self._cache_get(key)
         if cached is not None:
             return cached
         info = self._probe_raw(filepath)
         if info:
-            self._cache_put(filepath, info)
+            self._cache_put(key, info)
         return info
 
     def _probe_raw(self, filepath: str) -> dict:
@@ -196,24 +217,43 @@ class MediaProbe:
             logger.debug(f"无法估算输出大小: {e}")
         return None
 
+    def _run_capture(self, cmd: list, timeout: int):
+        """运行 ffmpeg 并收集输出；子进程登记到 converter 的活跃进程表。
+
+        Returns:
+            Tuple[int, str, str]: (returncode, stdout, stderr)
+        """
+        process = subprocess.Popen(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, encoding='utf-8', errors='replace',
+            **pc.no_window_kwargs())
+        if self._process_start is not None:
+            self._process_start(process)
+        try:
+            try:
+                stdout, stderr = process.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                stdout, stderr = process.communicate()
+            return process.returncode, stdout or '', stderr or ''
+        finally:
+            if self._process_end is not None:
+                self._process_end(process)
+
     def detect_crop(self, filepath: str) -> Optional[Dict]:
         if not self._ffmpeg_path:
             return None
         cmd = [self._ffmpeg_path, '-i', os.path.abspath(filepath), '-vf', 'cropdetect=24:2',
                '-f', 'null', '-']
         try:
-            r = subprocess.run(
-                cmd, capture_output=True, text=True,
-                encoding='utf-8', errors='replace',
-                timeout=FFMPEG_SUBPROCESS_TIMEOUT, **pc.no_window_kwargs()
-            )
-            for line in reversed(r.stderr.split('\n')):
-                m = _CROP_DETECT_RE.search(line)
-                if m:
-                    return {'w': int(m.group(1)), 'h': int(m.group(2)),
-                            'x': int(m.group(3)), 'y': int(m.group(4))}
+            _code, _out, stderr = self._run_capture(cmd, FFMPEG_SUBPROCESS_TIMEOUT)
         except (OSError, subprocess.SubprocessError, ValueError):
-            pass
+            return None
+        for line in reversed(stderr.split('\n')):
+            m = _CROP_DETECT_RE.search(line)
+            if m:
+                return {'w': int(m.group(1)), 'h': int(m.group(2)),
+                        'x': int(m.group(3)), 'y': int(m.group(4))}
         return None
 
     def extract_thumbnail(self, input_file: str, output_image: str, time_sec: float = 1.0) -> bool:
@@ -222,14 +262,10 @@ class MediaProbe:
         cmd = [self._ffmpeg_path, '-y', '-ss', str(time_sec),
                '-i', os.path.abspath(input_file), '-vframes', '1', '-q:v', '2', output_image]
         try:
-            r = subprocess.run(
-                cmd, capture_output=True, text=True,
-                encoding='utf-8', errors='replace',
-                timeout=FFMPEG_SUBPROCESS_TIMEOUT, **pc.no_window_kwargs()
-            )
-            return r.returncode == 0
+            code, _out, _err = self._run_capture(cmd, FFMPEG_SUBPROCESS_TIMEOUT)
         except (OSError, subprocess.SubprocessError):
             return False
+        return code == 0
 
     def export_file_info(self, input_file: str, output_path: str, format: str = 'txt') -> bool:
         info = self.get_file_summary(input_file)

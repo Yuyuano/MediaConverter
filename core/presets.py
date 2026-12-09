@@ -13,14 +13,13 @@
 
 import json
 import logging
-import os
-import tempfile
 from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from core import paths
+from core.atomic import atomic_write_text
 from core.options import ConvertOptions
 
 logger = logging.getLogger('MediaConverter')
@@ -136,22 +135,10 @@ def _write_payload(presets: Iterable[Dict[str, object]],
         preset for preset in (_normalize_preset(item) for item in presets)
         if preset is not None
     ]
-    target.parent.mkdir(parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        prefix='presets.', suffix='.tmp', dir=str(target.parent))
-    try:
-        with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-            json.dump(
-                {'version': _PRESET_VERSION, 'presets': normalized},
-                handle, ensure_ascii=False, indent=2,
-            )
-        os.replace(temp_name, target)
-    except OSError:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
-        raise
+    payload = json.dumps(
+        {'version': _PRESET_VERSION, 'presets': normalized},
+        ensure_ascii=False, indent=2)
+    atomic_write_text(target, payload)
     return target
 
 

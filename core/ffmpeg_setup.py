@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from . import platform_compat as pc
+from .atomic import atomic_write_text
 from .paths import history_dir, program_dir
 
 logger = logging.getLogger('MediaConverter')
@@ -135,7 +136,7 @@ def system_candidates() -> List[str]:
     if which:
         candidates.append(which)
     if pc.IS_WINDOWS:
-        which_exe = shutil.which('ffmpeg.exe')
+        which_exe = shutil.which(FFMPEG_EXE)
         if which_exe:
             candidates.append(which_exe)
 
@@ -463,11 +464,8 @@ def save_prompt_state(state: Dict) -> None:
     """
     path = state_file()
     try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = path.with_suffix('.json.tmp')
-        with open(tmp_path, 'w', encoding='utf-8') as handle:
-            json.dump(state, handle, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, path)
+        atomic_write_text(
+            path, json.dumps(state, ensure_ascii=False, indent=2))
     except OSError:
         logger.warning('保存 ffmpeg 安装询问状态失败', exc_info=True)
 
@@ -527,7 +525,8 @@ def describe_unavailable() -> str:
         if winget_available():
             return ('未找到 FFmpeg，可执行：'
                     f'winget install --id {WINGET_PACKAGE_ID} -e')
-        return ('未找到 FFmpeg。请把 ffmpeg.exe 放到程序目录，或用包管理器安装后设置 FFMPEG_PATH。')
+        return ('未找到 FFmpeg。请把 '
+                f'{pc.FFMPEG_EXE} 放到程序目录，或用包管理器安装后设置 FFMPEG_PATH。')
     hint = pc.ffmpeg_install_hint('zh')
     return (f'{hint}\n也可把 ffmpeg 放到程序目录（或 ffmpeg/ 子目录），'
             '或设置 FFMPEG_PATH 指向可执行文件。')

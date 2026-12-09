@@ -18,23 +18,23 @@ class ConvertWorker(MediaWorker):
             if not self.converter.ffmpeg_path:
                 if not self.converter.init():
                     self.log.emit('error', 'FFmpeg 未找到或初始化失败')
-                    self.finished.emit(False, '')
+                    self.done.emit(False, '')
                     return
 
             self.converter.reset_cancellation()
             self._bridge_callbacks()
             success = self.converter.convert(self.input_file, self.output_file, self.opts)
-            self.finished.emit(success, self.output_file if success else '')
+            self.done.emit(success, self.output_file if success else '')
         except Exception as e:
             import logging
             logging.getLogger('MediaConverter').error(f"转换工作线程异常: {e}", exc_info=True)
-            self.finished.emit(False, '')
+            self.done.emit(False, '')
         finally:
             self.converter.reset_callbacks()
 
 
 class BatchWorker(MediaWorker):
-    task_done = pyqtSignal(int, str, bool)
+    task_done = pyqtSignal(int, str, object)   # True / False / None(取消)
     all_done = pyqtSignal(int, int)
 
     def __init__(self, converter, tasks, max_workers: int = 2):
@@ -46,13 +46,14 @@ class BatchWorker(MediaWorker):
         self._cancel_requested = False
 
     def run(self):
+        success = False
         try:
             self.converter.reset_cancellation()
             self._bridge_callbacks()
 
             self._queue = ConversionQueue(
                 self.converter, self.max_workers,
-                on_task_done=lambda task, success: self.task_done.emit(task.id, task.input_file, success),
+                on_task_done=lambda task, result: self.task_done.emit(task.id, task.input_file, result),
                 on_all_done=lambda sc, t: self.all_done.emit(sc, t)
             )
             for i, (inp, out, opts) in enumerate(self.tasks, 1):
@@ -62,12 +63,15 @@ class BatchWorker(MediaWorker):
             if self._cancel_requested:
                 self._queue.cancel()
             self._queue.process()
+            success = True
         except Exception as e:
             import logging
             logging.getLogger('MediaConverter').error(f"批量工作线程异常: {e}", exc_info=True)
             self.all_done.emit(0, len(self.tasks))
         finally:
             self.converter.reset_callbacks()
+            # 必须发 done：批量对话框靠它恢复按钮；线程生命周期仍由原生 finished 管。
+            self.done.emit(success, '')
 
     def cancel(self):
         self._cancel_requested = True

@@ -17,13 +17,12 @@
 """
 import json
 import logging
-import os
-import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Dict, Optional
 
 from core import paths
+from core.atomic import atomic_write_text
 
 logger = logging.getLogger('MediaConverter')
 
@@ -82,22 +81,12 @@ class AppSettings:
     def save(self) -> None:
         """原子写入设置文件；不可写时只告警，不影响程序运行。"""
         target = self._path if self._path is not None else settings_path()
-        temp_name = ''
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, temp_name = tempfile.mkstemp(
-                prefix='settings.', suffix='.tmp', dir=str(target.parent))
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(self.to_dict(), handle, ensure_ascii=False, indent=2)
-            os.replace(temp_name, target)
+            atomic_write_text(
+                target, json.dumps(self.to_dict(), ensure_ascii=False, indent=2))
             self._path = target
         except OSError as exc:
             logger.warning(f"界面设置保存失败: {exc}")
-            if temp_name:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
 
     # ── 行为 ──
     def set_close_to_tray(self, enabled: bool, remember: bool = True) -> None:

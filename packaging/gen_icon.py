@@ -4,7 +4,7 @@
 
 打包链路需要的图标资源与平台相关：
 
-- **Windows**：直接使用项目根的 ``icon.ico``（``build.py`` 的 ``--icon``）；
+- **Windows**：直接使用 ``ico/Miku.ico``（``build.py`` 的 ``--icon``）；
 - **Linux**：AppImage / ``.desktop`` 需要 256x256 PNG（本脚本的
   ``build/icons/MediaConverter-256.png``）；
 - **macOS**：PyInstaller 的 ``--icon`` 需要 ``.icns``（本脚本把同一张 256x256

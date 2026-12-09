@@ -35,4 +35,8 @@ class InstallFFmpegWorker(QThread):
             logger.error(f"FFmpeg 安装异常: {exc}", exc_info=True)
             self.log.emit(f'安装异常: {exc}')
             success = False
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.error(f"FFmpeg 安装未预期异常: {exc}", exc_info=True)
+            self.log.emit(f'安装异常: {exc}')
+            success = False
         self.done.emit(bool(success))

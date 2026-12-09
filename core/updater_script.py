@@ -92,6 +92,7 @@ $WaitPid = @@WAIT_PID@@
 $WaitTimeout = @@WAIT_TIMEOUT@@
 $LogPath = @@LOG_PATH@@
 $Executable = @@EXECUTABLE@@
+$ExpectedSha = @@EXPECTED_SHA@@
 
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -163,6 +164,19 @@ function Restart-AppIfNeeded {
     }
 }
 
+function Assert-PackageHash {
+    # 安装/解压前再校验一次：Python 侧校验与真正使用之间隔着等待主进程退出，
+    # tmp/updates 里的文件在这段时间内可被替换，必须由脚本自己复核。
+    if (-not $ExpectedSha) {
+        throw '更新包缺少 SHA256 校验值，已取消更新（请重新下载）'
+    }
+    $actual = (Get-FileHash -LiteralPath $Package -Algorithm SHA256).Hash
+    if ($actual.ToLowerInvariant() -ne $ExpectedSha.ToLowerInvariant()) {
+        throw '更新包校验失败（SHA256 不匹配），已取消更新并保留原版本'
+    }
+    Write-UpdateLog '更新包 SHA256 校验通过'
+}
+
 $Window = New-UpdateWindow
 Write-UpdateLog '更新器已启动，等待主程序退出'
 try {
@@ -183,6 +197,7 @@ try {
         $Window.Form.Close()
     } else {
         Write-UpdateLog '主程序已退出'
+        Assert-PackageHash
 @@BODY@@        Write-UpdateLog '更新完成'
     }
 } catch {
@@ -420,6 +435,7 @@ def build_update_script(
     build_info: 'BuildInfo',
     wait_pid: int,
     stage_dir: Optional[Path] = None,
+    expected_sha256: str = '',
 ) -> str:
     r"""生成 PowerShell 更新脚本（纯字符串，便于单测）。
 
@@ -470,6 +486,7 @@ def build_update_script(
         WAIT_TIMEOUT=int(UPDATER_WAIT_TIMEOUT_SECONDS),
         LOG_PATH=_ps_quote(log_path),
         EXECUTABLE=_ps_quote(executable),
+        EXPECTED_SHA=_ps_quote(upd.normalize_sha256(expected_sha256)),
         BODY=body,
     )
 
@@ -532,8 +549,11 @@ def apply_update(
             raise upd.UpdateError(f'无法读取更新包：{exc}') from exc
         if actual != expected:
             raise upd.UpdateError('更新包校验失败（SHA256 不匹配），已拒绝安装')
+    else:
+        raise upd.UpdateError('缺少更新包校验值，请重新下载更新包')
 
-    script_text = build_update_script(package, build_info, wait_pid, stage_dir)
+    script_text = build_update_script(package, build_info, wait_pid, stage_dir,
+                                      expected_sha256=expected_sha256)
     script_path = upd.updates_dir() / 'apply_update.ps1'
     try:
         script_path.parent.mkdir(parents=True, exist_ok=True)

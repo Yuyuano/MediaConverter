@@ -515,9 +515,9 @@ class ThemeManager:
         try:
             self._icon_dir = render_icons(self.tokens, self._icon_root / self._current)
         except OSError:
-            # 程序目录不可写（如装在 Program Files）：退回系统临时目录
-            import tempfile
-            fallback = Path(tempfile.gettempdir()) / 'mediaconverter-icons' / self._current
+            # 图标根在 history/ 下（已按 paths 回落用户目录）；只有渲染/写入
+            # 异常时才退到用户数据目录，绝不写系统临时目录。
+            fallback = app_paths.user_data_dir() / 'icons' / self._current
             self._icon_dir = render_icons(self.tokens, fallback)
 
     # ── 主题切换 ──

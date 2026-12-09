@@ -13,8 +13,10 @@
     python scripts/release_notes.py                       # 版本取 core.constants.APP_VERSION，输出到 stdout
     python scripts/release_notes.py --output notes.md     # 写文件（CI 用）
     python scripts/release_notes.py --version 5.6.2 --changelog CHANGELOG.md
+    python scripts/release_notes.py --strict --output notes.md   # 发版流水线用：缺段落即失败
 
-找不到对应版本段落时不会失败：输出标题 + 提示 + 底部链接，并往 stderr 打 warning。
+找不到对应版本段落时默认不失败：输出标题 + 提示 + 底部链接，并往 stderr 打 warning；
+``--strict`` 时返回非 0（发版必须写 CHANGELOG）。
 """
 
 import argparse
@@ -116,6 +118,9 @@ def main(argv=None) -> int:
     parser.add_argument('--version', help='版本号（默认取 core.constants.APP_VERSION）')
     parser.add_argument('--changelog', default=str(ROOT / CHANGELOG_NAME), help='CHANGELOG 路径')
     parser.add_argument('--output', help='输出文件（默认写 stdout）')
+    parser.add_argument(
+        '--strict', action='store_true',
+        help='CHANGELOG 缺少该版本段落时直接失败（发版流水线必须开启）')
     args = parser.parse_args(argv)
 
     version = normalize_version(args.version or default_version())
@@ -129,6 +134,9 @@ def main(argv=None) -> int:
     notes, found = build_notes(text, version)
     if not found:
         print(f'[!] CHANGELOG 中未找到 v{version} 的段落，已输出兜底说明', file=sys.stderr)
+        if args.strict:
+            print(f'[!] --strict 模式：拒绝发布缺少 CHANGELOG 段落的 v{version}', file=sys.stderr)
+            return 1
 
     if args.output:
         out = Path(args.output)

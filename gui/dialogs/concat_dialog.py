@@ -173,8 +173,8 @@ class ConcatDialog(QDialog):
 
         converter = self._converter
         self._worker = ConcatWorker(converter, inputs, output, self.chk_stream_copy.isChecked())
-        self._worker.finished.connect(self._on_concat_done)
-        self._worker.finished.connect(self._worker.deleteLater)
+        self._worker.done.connect(self._on_concat_done)
+        self._worker.finished.connect(self._on_worker_finished)
         self._worker.log.connect(self.progress_panel.append_log)
         self._worker.progress.connect(self.progress_panel.append_progress)
         self._worker.progress_pct.connect(self.progress_panel.set_progress_pct)
@@ -189,6 +189,16 @@ class ConcatDialog(QDialog):
 
         self._worker.start()
 
+    def _on_worker_finished(self):
+        worker = self.sender() or self._worker
+        if worker is self._worker:
+            self._worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+
     def _cancel_concat(self):
         if self._worker:
             self._cancelled = True
@@ -196,7 +206,6 @@ class ConcatDialog(QDialog):
             self._worker.cancel()
             if not self._worker.wait(10000):
                 return
-            self._worker = None
             self.btn_start.setEnabled(True)
             self.btn_cancel.setEnabled(False)
             self.list_files.setEnabled(True)
@@ -205,7 +214,6 @@ class ConcatDialog(QDialog):
     def _on_concat_done(self, success: bool, output_path: str):
         if getattr(self, '_cancelled', False):
             self._cancelled = False
-            self._worker = None
             return
         if success:
             self.progress_panel.set_progress(100)
@@ -215,7 +223,6 @@ class ConcatDialog(QDialog):
             self.progress_panel.set_status("失败", "error")
             self.progress_panel.append_log('error', '拼接失败，请检查日志')
             QMessageBox.critical(self, "失败", "拼接失败，请检查日志")
-        self._worker = None
         self.btn_start.setEnabled(True)
         self.btn_cancel.setEnabled(False)
         self.list_files.setEnabled(True)
@@ -229,7 +236,7 @@ class ConcatDialog(QDialog):
                 self._worker.progress.disconnect()
                 self._worker.progress_pct.disconnect()
                 self._worker.eta.disconnect()
-                self._worker.finished.disconnect()
+                self._worker.done.disconnect()
             except (TypeError, RuntimeError):
                 pass
             self._worker.requestInterruption()
@@ -237,5 +244,5 @@ class ConcatDialog(QDialog):
             if not self._worker.wait(10000):
                 self._pending_worker = self._worker
                 self._worker.finished.connect(self._pending_worker.deleteLater)
-        self._worker = None
-        event.accept()
+            self._worker = None
+        super().closeEvent(event)

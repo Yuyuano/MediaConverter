@@ -109,6 +109,18 @@ def reset_cache() -> None:
     _data_root_cache = None
 
 
+def override_data_root(directory) -> Path:
+    """把运行时数据根目录钉到指定位置（测试 / 冒烟脚本用）。
+
+    与 ``reset_cache`` 配对使用；业务代码不应调用。
+    """
+    global _data_root_cache
+    target = Path(directory)
+    target.mkdir(parents=True, exist_ok=True)
+    _data_root_cache = target
+    return target
+
+
 def history_dir() -> Path:
     """
     历史记录目录（``<数据根>/history``，不存在时创建）

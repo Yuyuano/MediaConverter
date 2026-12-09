@@ -581,7 +581,7 @@ class FFmpegManager:
         reason = status.reason
         driver = status.driver_version
         driver_text = f'（当前驱动 {driver}）' if driver else ''
-        ffmpeg_name = 'ffmpeg.exe' if pc.IS_WINDOWS else 'ffmpeg'
+        ffmpeg_name = pc.FFMPEG_EXE
         if reason == GPU_DRIVER_TOO_OLD:
             req = status.required_version or '最新版本'
             lines = [

@@ -24,6 +24,11 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 
 - **入口顺序**：`log_bridge.set_console_enabled(False)` 必须先于 `from tui.app import ...`；`configure_language()` 也要先，因为 `BINDINGS` 文案在类定义时生成，且启动空窗期的日志会糊掉终端界面。
 - **线程模型**：bootstrap / probe / convert / batch / crop detect 全部 `@work(thread=True)`；后台线程只能经 `call_from_thread`（统一走 `App._post()`）改 UI。
+- **模态互斥**：启动任务的 `action_*`（convert / batch / concat / preview / probe / detect_crop）先查 `_reject_when_modal()`；`_on_overwrite_decided` / `_on_batch_text` 回调里再查一次 `_ensure_idle()`。Textual 的按键会冒泡到 App，不拦就会在覆盖确认窗上再叠一层。
+- **批量不覆盖**：`run_batch()` 对每个输出先 `unique_path()`（与 GUI 批量一致）；`batch_requests_from_text()` 会校验输入媒体类型，混入的图片 / 音频进 `invalid` 而不是硬转。
+- **英文界面日志**：`localize_core_log()` 翻译高频 core 中文日志（成功 / 失败 / 取消 / 超时 / 错误…），无法翻译的中文在英文界面丢弃（`history/converter.log` 保留原文）。
+- **进度节流**：`_post()` 对 `progress/pct/eta` 做 100ms 节流（100% 放行）；结果表插入走 `DataTable.add_row(index=0)`，不要每行全表重绘。
+
 - **禁止 `print`**：`tui/` 与 `tui.py` 零 print，输出走 `RichLog` / `notify` / `logging`（`tests/test_tui_layers.py` 静态扫描）。
 - **文案成对**：所有用户可见文案 `t('中文', 'English')`，不要硬编码单语。
 - 缺字终端可用 `MEDIACONVERTER_ASCII=1` 把日志前缀 `✖/⚠` 切为 `x/!`（默认行为不变）。

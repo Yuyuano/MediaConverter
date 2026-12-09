@@ -23,7 +23,7 @@ from core.constants import APP_REPO_URL, APP_VERSION
 from gui.dialogs.about_dialog import AboutDialog
 from gui.dialogs.update_dialog import UpdateDialog
 from gui.widgets.sidebar import Sidebar
-from gui.workers.update_worker import UpdateCheckWorker, UpdateDownloadWorker
+from gui.workers.update_worker import UpdateCacheWorker, UpdateCheckWorker, UpdateDownloadWorker
 from platform_fixtures import windows_platform  # noqa: E402
 
 
@@ -265,6 +265,14 @@ class TestUpdateDialog(_GuiTestBase):
             self.settings.remember_download('5.7.0', package)
             dialog = self._dialog()
             dialog._maybe_auto_download()
+            cache_worker = dialog._cache_worker
+            self.assertIsNotNone(cache_worker)
+            cache_worker.wait(3000)
+            # 等 cached / finished 信号投递
+            for _ in range(20):
+                QApplication.processEvents()
+                if dialog._package_path is not None:
+                    break
             self.assertEqual(dialog._package_path, package)
             self.assertEqual(dialog.btn_apply.text(), '立即更新')
 
@@ -370,6 +378,15 @@ class TestNonWindowsDialogs(_GuiTestBase):
 
 
 class TestUpdateWorkers(unittest.TestCase):
+    def test_cache_worker_reports_miss(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = updater.UpdateSettings.load(Path(tmp) / 'update.json')
+            worker = UpdateCacheWorker(settings, '5.7.0')
+            missed = []
+            worker.missed.connect(lambda: missed.append(True))
+            worker.run()
+        self.assertEqual(missed, [True])
+
     def test_check_worker_emits_result(self):
         result = _result()
         worker = UpdateCheckWorker()

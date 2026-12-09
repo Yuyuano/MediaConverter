@@ -34,6 +34,8 @@ class ConversionQueue:
         self._resume_event.set()
         self._on_task_done = on_task_done
         self._on_all_done = on_all_done
+        #: 本次 process() 中被取消的任务数（由 process() 写入，供 UI 展示）
+        self.cancelled_count = 0
 
     def add_task(self, input_file: str, output_file: str, opts: ConvertOptions) -> int:
         with self._tasks_lock:
@@ -96,7 +98,7 @@ class ConversionQueue:
         self._resume_event.set()
         self.converter.reset_cancellation()
 
-    def process(self) -> List[bool]:
+    def process(self) -> List[Optional[bool]]:
         with self._tasks_lock:
             tasks = list(self.tasks)
         total = len(tasks)
@@ -113,13 +115,13 @@ class ConversionQueue:
                     return False
             return not self._cancel_event.is_set()
 
-        def _do_convert(task: ConversionTask) -> bool:
+        def _do_convert(task: ConversionTask) -> Optional[bool]:
             if self._cancel_event.is_set():
                 task.status = 'cancelled'
-                return False
+                return None
             if not _wait_until_resumed(task):
                 task.status = 'cancelled'
-                return False
+                return None
             task.status = 'running'
             try:
                 success = self.converter.convert(
@@ -139,6 +141,9 @@ class ConversionQueue:
             for task in tasks:
                 if self._cancel_event.is_set():
                     task.status = 'cancelled'
+                    task.result = None
+                    if self._on_task_done:
+                        self._on_task_done(task, None)
                     continue
                 future = executor.submit(_do_convert, task)
                 future_to_task[future] = task
@@ -157,8 +162,10 @@ class ConversionQueue:
                     if self._on_task_done:
                         self._on_task_done(task, False)
 
-        results = [results_map.get(t.id, False) for t in tasks]
-        success_count = sum(1 for r in results if r)
+        results = [results_map.get(t.id) for t in tasks]
+        success_count = sum(1 for r in results if r is True)
+        cancelled_count = sum(1 for t in tasks if t.status == 'cancelled')
+        self.cancelled_count = cancelled_count
         if self._on_all_done:
             self._on_all_done(success_count, total)
         return results

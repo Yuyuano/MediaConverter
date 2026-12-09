@@ -482,7 +482,9 @@ class TestAssetSelection(WindowsBehaviorMixin, unittest.TestCase):
             _asset('MediaConverter-v5.7.0-full.zip'),
             _asset('MediaConverter-v5.7.0-full-setup.exe'),
         )
-        found = updater.find_update_asset(assets, '5.7.1', _build())
+        # 版本号必须严格等于 latest：容错匹配不能把旧版本包当成更新包
+        self.assertIsNone(updater.find_update_asset(assets, '5.7.1', _build()))
+        found = updater.find_update_asset(assets, '5.7.0', _build())
         self.assertIsNotNone(found)
         self.assertTrue(found.name.endswith('.zip'))
 
@@ -679,8 +681,19 @@ class TestDownloadIntegrity(unittest.TestCase):
         settings.remember_download('5.7.0', package)
         self.assertIsNotNone(settings.existing_download('5.7.0'))
         package.write_bytes(b'evil')
-        self.assertIsNone(settings.existing_download('5.7.0'))
+        with patch.object(updater, 'updates_dir', return_value=self.dir):
+            self.assertIsNone(settings.existing_download('5.7.0'))
         self.assertFalse(package.exists())
+
+    def test_existing_download_does_not_delete_outside_cache(self):
+        """配置被改成任意路径时，哈希不符只清记录，绝不删除程序外的文件。"""
+        package = self.dir / 'important.zip'
+        package.write_bytes(b'good')
+        settings = updater.UpdateSettings.load(self.dir / 'update.json')
+        settings.remember_download('5.7.0', package)
+        package.write_bytes(b'evil')
+        self.assertIsNone(settings.existing_download('5.7.0'))
+        self.assertTrue(package.exists())
 
     def test_existing_download_rejects_missing_hash_record(self):
         """旧版 settings 没记录指纹 → 无法复核，宁可不复用。"""
@@ -834,7 +847,8 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         package.write_bytes(b'zip')
         with patch.object(updater, 'updates_dir', return_value=self.updates), \
                 patch.object(updater.subprocess, 'Popen') as popen:
-            script_path = updater.apply_update(package, self.build, wait_pid=99)
+            script_path = updater.apply_update(package, self.build, wait_pid=99,
+                                              expected_sha256=_sha256(package.read_bytes()))
         self.assertTrue(script_path.is_file())
         raw = script_path.read_bytes()
         self.assertTrue(raw.startswith(b'\xef\xbb\xbf'), '更新脚本必须是 UTF-8 BOM')
@@ -904,7 +918,8 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         package.write_bytes(b'zip')
         with patch.object(updater, 'updates_dir', return_value=self.updates), \
                 patch.object(updater.subprocess, 'Popen') as popen:
-            updater.apply_update(package, self.build, wait_pid=99)
+            updater.apply_update(package, self.build, wait_pid=99,
+                                 expected_sha256=_sha256(package.read_bytes()))
         flags = popen.call_args.kwargs.get('creationflags', 0)
         self.assertTrue(
             flags & getattr(updater.subprocess, 'CREATE_NO_WINDOW', 0),
@@ -922,7 +937,8 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         with patch.object(updater, 'updates_dir', return_value=self.updates), \
                 patch.object(updater.subprocess, 'Popen', return_value=dead):
             with self.assertRaises(updater.UpdateError) as ctx:
-                updater.apply_update(package, self.build, wait_pid=99)
+                updater.apply_update(package, self.build, wait_pid=99,
+                                     expected_sha256=_sha256(package.read_bytes()))
         self.assertIn('立即退出', str(ctx.exception))
 
     def test_apply_raises_when_updater_dies_during_probe(self):
@@ -934,7 +950,8 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         with patch.object(updater, 'updates_dir', return_value=self.updates), \
                 patch.object(updater.subprocess, 'Popen', return_value=flaky):
             with self.assertRaises(updater.UpdateError):
-                updater.apply_update(package, self.build, wait_pid=99)
+                updater.apply_update(package, self.build, wait_pid=99,
+                                     expected_sha256=_sha256(package.read_bytes()))
 
     def test_apply_tolerates_popen_without_poll(self):
         """Popen 替身没有可判断的退出码时按「已启动」处理（保持测试/兼容性）。"""
@@ -944,8 +961,19 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         unknown.poll.return_value = Mock()      # 非 int：无法判断，按存活处理
         with patch.object(updater, 'updates_dir', return_value=self.updates), \
                 patch.object(updater.subprocess, 'Popen', return_value=unknown):
-            script_path = updater.apply_update(package, self.build, wait_pid=99)
+            script_path = updater.apply_update(package, self.build, wait_pid=99,
+                                              expected_sha256=_sha256(package.read_bytes()))
         self.assertTrue(script_path.is_file())
+
+    def test_apply_rejects_missing_hash_value(self):
+        """没有校验值就不允许启动更新器（fail-closed）。"""
+        package = self.dir / 'update.zip'
+        package.write_bytes(b'zip')
+        with patch.object(updater, 'updates_dir', return_value=self.updates), \
+                patch.object(updater.subprocess, 'Popen') as popen:
+            with self.assertRaises(updater.UpdateError):
+                updater.apply_update(package, self.build, wait_pid=99)
+        popen.assert_not_called()
 
 
 class TestNonWindowsDegradation(unittest.TestCase):
@@ -1089,6 +1117,44 @@ class TestHelpers(unittest.TestCase):
         self.assertEqual(updater.format_check_time('bad'), '')
         self.assertRegex(updater.format_check_time(1_800_000_000.0),
                          r'^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$')
+
+
+class TestUpdateHardening(unittest.TestCase):
+    """2026-12-09 审查：安装时复核 / 断流异常 / 版本容错。"""
+
+    def test_portable_script_verifies_hash_before_use(self):
+        """安装/解压前脚本必须自己复核 SHA256（Python 校验与使用之间有等待窗口）。"""
+        script = updater.build_update_script(
+            Path('C:/updates/pkg.zip'), _build(), wait_pid=1,
+            expected_sha256='a' * 64)
+        self.assertIn('$ExpectedSha', script)
+        self.assertIn('Get-FileHash', script)
+        self.assertIn('Assert-PackageHash', script)
+        self.assertIn('a' * 64, script)
+
+    def test_download_maps_incomplete_read_to_update_error(self):
+        """chunked 断流抛 IncompleteRead 时不能把原始异常抛给 UI/线程。"""
+        import http.client
+        from core import updater as upd
+
+        class _BadResponse:
+            headers = {'Content-Length': '10'}
+
+            def read(self, _n):
+                raise http.client.IncompleteRead(b'ab', 100)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(upd, '_open_stream', return_value=_BadResponse()):
+            with self.assertRaises(upd.UpdateError):
+                upd.download_update(
+                    upd.ReleaseAsset('x.zip', 'https://example.com/x.zip'),
+                    dest_dir=Path(tmp), expected_sha256='a' * 64)
 
 
 if __name__ == '__main__':

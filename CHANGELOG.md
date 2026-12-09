@@ -4,6 +4,41 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.6.7（2026-12-09）
+
+### 修复
+
+- **视频拼接可能覆盖源视频（数据丢失）**：输出路径与任一输入相同时，FFmpeg 的 `-i` 是 concat 清单、看不到「输出==输入」，`-y` 会直接截断源文件。现在 `concat_videos()` / `convert()` 都用大小写与符号链接安全的方式拒绝同文件输出，并在拼接前校验输入存在、输出为视频格式。
+- **GIF 输入转任何视频必失败**：`.gif` 同时命中图片扩展名，被路由到 image2 分支并传入 `-loop 1`，gif demuxer 报 `Option loop not found`。现在 `.gif` 只按视频输入处理，GIF→mp4/mkv/mov 等恢复正常。
+- **替换音轨后音画错位**：`-ss`/`-t` 只作用于第一个输入，视频被裁剪而新音轨从 0 开始。现在两条输入都加 `-ss`，`-t` 放到输出侧统一限制时长。
+- **GUI 槽函数 / 工作线程异常导致进程静默退出**：PyQt6 默认对逃出的异常 `qFatal`，而 GUI 是 `--windowed` 打包、没有 stderr。现在安装 `sys.excepthook` / `threading.excepthook` / `qInstallMessageHandler`，异常写入 `converter.log` 并弹中文错误框；更新下载等 worker 也统一兜底。
+- **批量对话框取消后可能永久卡死**：`wait(10000)` 超时后仍把 `_is_running` 置 False，随后到达的 `all_done` 被丢弃、按钮永久禁用；`BatchWorker` 又从不发 `finished`，`deleteLater` 是死连接。现在业务完成走新的 `done` 信号、生命周期只由原生 `finished` 驱动，取消超时保留「停止中」状态等待线程收尾。
+- **TUI 模态窗期间快捷键仍生效**：覆盖确认窗打开时按 `c`/`b` 会叠窗、覆盖 `_pending_request`，批量与单文件还可能共用同一 converter。现在任务类快捷键先检查模态栈，回调再检查 `_ensure_idle()`。
+- **TUI 批量静默覆盖且不校验输入类型**：批量输出现在自动改名（与 GUI 一致），混入的图片/音频会进 `invalid` 而不是硬转。
+- **更新器安全加固**：PowerShell 更新脚本在解压/启动安装包前用 `Get-FileHash` 复核 SHA256（缺少校验值直接失败）；`apply_update()` 拒绝无校验值的安装；资产容错必须版本严格匹配，避免装回旧版；`IncompleteRead` 等断流异常归一为 `UpdateError`；缓存哈希不符时只删除 `updates_dir()` 内文件。
+- **转换超时误杀慢而健康的转码**：原 `时长×10+120` 硬阈值改为「收到进度就续期、无进度 180s 才终止」。
+- **取消/失败残留半成品**：运行前不存在的新输出在失败/取消/超时后删除；历史文件出现非 dict 元素不再让之后每次转换都失败；队列取消不再被计成失败。
+- **其他**：侧栏自动折叠后窗口拉宽不再锁死；批量表格状态不再错行；历史回放不再继承上一条记录的裁剪/截取/压缩参数；更新包缓存哈希改到后台线程；主题图标失败回落用户数据目录；TUI 英文界面不再混入中文日志、进度 100ms 节流。
+
+### 变更
+
+- GitHub Actions 全部 pin 到 commit SHA；新增文档契约 workflow（`docs.yml`），纯文档变更不再跳过 AGENTS/Release notes 校验。
+- 发布流程：Inno Setup 缺失时硬失败；Release 资产数量硬断言（4 zip / 4 setup / 3 tar.gz / 1 AppImage / 1 dmg）；tar.gz 按平台固定加后缀；Release 先 draft 后公开；CHANGELOG 缺段落时 `--strict` 失败。
+- 打包：Windows 主程序增加版本资源（`--version-file`）；FFmpeg 下载支持 `FFMPEG_URL` / `FFMPEG_SHA256` / `FFMPEG_REQUIRE_HASH`；AppImage `AppRun` 改显式脚本、`.desktop` 带 `%F`、TUI 自动 `Terminal=true`；dmg 增加 `/Applications` 软链与 ad-hoc 签名。
+- 主题图标缓存不再写系统临时目录；删除与 `ico/Miku.ico` 完全重复的根 `icon.ico`；新增 `pyproject.toml`（mypy / coverage 配置）。
+- 测试隔离：`scripts/e2e_smoke.py` 的运行时数据钉到 `tmp/e2e-data/`，不再改写仓库 `history/`。
+
+### 测试
+
+- **全量 1,221 个用例**（v5.6.6 的 1,197 个 + 本轮 24 个回归），`ruff check .` 通过。
+- 新增回归：拼接同文件、GIF 路由、替换音轨参数、quality 上界、extra_args 出口、裁剪切序、半成品清理、probe 缓存失效、历史坏元素、队列取消三态、回放复位、侧栏自动展开、更新脚本哈希、版本容错、`--strict`、`.iss` 编码/AppId/权限契约、批量类型校验等。
+- 打包后冒烟：新增 `MC_GUI_SMOKE=1` / `MC_TUI_SMOKE=1`，CI 在三平台真实执行打包产物后再上传。
+- 真实 FFmpeg 9.1 端到端冒烟全通过（产物落 `tmp/e2e-data/`）。
+
+### 待定
+
+- 详见 [`docs/reviews/2026-12-09-pending-items.md`](docs/reviews/2026-12-09-pending-items.md)：Windows 代码签名 / macOS notarization、FFmpeg 哈希强制、`MediaConverter` 与 TUI 结构拆分、GUI 退出异步收尾、安装版 Full↔Slim 语义等。
+
 ## v5.6.6（2026-12-08）
 
 ### 新增

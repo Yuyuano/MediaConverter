@@ -14,7 +14,7 @@ class ConcatWorker(MediaWorker):
             if not self.converter.ffmpeg_path:
                 if not self.converter.init():
                     self.log.emit('error', 'FFmpeg 未找到或初始化失败')
-                    self.finished.emit(False, '')
+                    self.done.emit(False, '')
                     return
 
             self.converter.reset_cancellation()
@@ -22,11 +22,11 @@ class ConcatWorker(MediaWorker):
             success = self.converter.concat_videos(
                 self.input_files, self.output_file, self.stream_copy
             )
-            self.finished.emit(success, self.output_file if success else '')
+            self.done.emit(success, self.output_file if success else '')
         except Exception as e:
             import logging
             logging.getLogger('MediaConverter').error(f"拼接异常: {e}", exc_info=True)
-            self.finished.emit(False, '')
+            self.done.emit(False, '')
         finally:
             self.converter.reset_callbacks()
 

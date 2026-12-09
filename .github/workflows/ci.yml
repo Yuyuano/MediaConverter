@@ -50,9 +50,9 @@ jobs:
         os: [windows-latest, ubuntu-latest]
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.12'
           cache: pip
@@ -83,9 +83,9 @@ jobs:
         os: [windows-latest, ubuntu-latest, macos-latest]
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.12'
           cache: pip
@@ -127,7 +127,7 @@ jobs:
 
       - name: 上传失败时的运行日志
         if: failure()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ci-logs-${{ matrix.os }}-${{ github.run_id }}
           path: |
@@ -161,9 +161,9 @@ jobs:
             artifact: MediaConverter-slim-macos
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
 
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7
         with:
           python-version: '3.12'
           cache: pip
@@ -200,9 +200,21 @@ jobs:
         if: runner.os == 'Windows'
         run: python build.py --ui both --variant slim
 
+      - name: 打包产物冒烟（Windows）
+        # 真实执行打包出来的 exe：验证 onedir 的 data 文件 / QSS / Textual 资源齐全。
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $env:MC_GUI_SMOKE = '1'
+          & '.\MediaConverter-slim\MediaConverter-slim.exe'
+          if ($LASTEXITCODE -ne 0) { throw "GUI 冒烟失败（退出码 $LASTEXITCODE）" }
+          $env:MC_TUI_SMOKE = '1'
+          & '.\MediaConverterTUI-slim\MediaConverterTUI-slim.exe'
+          if ($LASTEXITCODE -ne 0) { throw "TUI 冒烟失败（退出码 $LASTEXITCODE）" }
+
       - name: 上传打包产物（Windows）
         if: runner.os == 'Windows'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ${{ matrix.artifact }}-${{ github.sha }}
           path: |
@@ -216,6 +228,14 @@ jobs:
         if: runner.os == 'Linux'
         shell: bash
         run: python build.py --ui both --variant slim
+
+      - name: 打包产物冒烟（Linux）
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          MC_GUI_SMOKE=1 ./MediaConverter-slim/MediaConverter-slim
+          MC_TUI_SMOKE=1 ./MediaConverterTUI-slim/MediaConverterTUI-slim
 
       - name: 生成 256×256 PNG 图标（AppImage 用）
         if: runner.os == 'Linux'
@@ -260,7 +280,7 @@ jobs:
 
       - name: 上传打包产物（Linux）
         if: runner.os == 'Linux'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ${{ matrix.artifact }}-${{ github.sha }}
           path: dist-release/*.AppImage
@@ -278,6 +298,18 @@ jobs:
         shell: bash
         run: python build.py --ui gui --variant slim
 
+      - name: 打包产物冒烟（macOS）
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          exe=$(find MediaConverter-slim.app -type f -perm -111 -name 'MediaConverter*' | head -n 1)
+          if [ -z "$exe" ]; then
+            echo "::error::在 .app 里找不到可执行文件"
+            exit 1
+          fi
+          MC_GUI_SMOKE=1 "$exe"
+
       - name: 构建 DMG（macOS）
         # build.py 在 macOS 上用 --windowed 产出 .app 包（MediaConverter-slim.app）
         if: runner.os == 'macOS'
@@ -294,7 +326,7 @@ jobs:
 
       - name: 上传打包产物（macOS）
         if: runner.os == 'macOS'
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
         with:
           name: ${{ matrix.artifact }}-${{ github.sha }}
           path: dist-release/*.dmg

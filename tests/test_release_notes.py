@@ -110,6 +110,15 @@ class TestRealChangelog(unittest.TestCase):
         self.assertIn('# MediaConverter v9.9.9', content)
         self.assertIn('完整更新日志', content)
 
+    def test_cli_strict_rejects_missing_section(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / 'notes.md'
+            code = release_notes.main(['--version', '9.9.9', '--strict',
+                                       '--output', str(out),
+                                       '--changelog', str(ROOT / 'CHANGELOG.md')])
+        self.assertNotEqual(code, 0, '发版流水线不允许静默退化成兜底说明')
+
 
 if __name__ == '__main__':
     unittest.main()

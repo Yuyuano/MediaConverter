@@ -553,7 +553,8 @@ class TestConvertWorkerLifecycle(_ConvertPageTestBase):
         worker.progress.connect.assert_called_once()
         worker.progress_pct.connect.assert_called_once()
         worker.eta.connect.assert_called_once()
-        self.assertEqual(worker.finished.connect.call_count, 2)
+        worker.done.connect.assert_called_once()
+        worker.finished.connect.assert_not_called()
         worker.start.assert_called_once()
         self.assertIs(page._worker, worker)
         self.assertFalse(page.btn_convert.isEnabled())
@@ -567,7 +568,7 @@ class TestConvertWorkerLifecycle(_ConvertPageTestBase):
         page._stop_worker = MagicMock(return_value=None)
         worker = self.convert_worker_cls.return_value
         page._start_convert('in.mp4', 'out.mp4', ConvertOptions())
-        old.finished.disconnect.assert_called_once()
+        old.done.disconnect.assert_called_once()
         old.log.disconnect.assert_called_once()
         self.converter.cleanup.assert_called_once()   # 杀掉旧 ffmpeg
         page._stop_worker.assert_called_once()
@@ -651,7 +652,7 @@ class TestConvertWorkerLifecycle(_ConvertPageTestBase):
         page._worker = worker
         page._stop_worker = MagicMock(return_value=None)
         page._on_cancel()
-        worker.finished.disconnect.assert_called_once()
+        worker.done.disconnect.assert_called_once()
         self.converter.cleanup.assert_called_once()
         page._stop_worker.assert_called_once()
         self.assertIsNone(page._worker)

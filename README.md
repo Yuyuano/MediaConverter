@@ -3,12 +3,12 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
-![Version](https://img.shields.io/badge/version-5.6.6-green.svg)
+![Version](https://img.shields.io/badge/version-5.6.7-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.6.6** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.6.7** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -122,7 +122,7 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 
 侧边栏左下角的「**关于**」按钮（或按 `F1`）会打开关于界面：显示作者 **遇缘**、当前版本与**构建类型**（GUI / TUI × Full / Slim，安装版 / 便携版 / 源码运行）、仓库地址与 **GPLv3** 许可信息，并提供**更新设置**（自动检查、自动下载、是否改为用浏览器打开下载页）。
 
-- **自动检查**：默认**开启**，**每次启动程序都会查询一次** GitHub Release 的最新版本；开关、上次检查时间与已下载记录保存在程序目录的 `history/update.json`；
+- **自动检查**：默认**开启**，**每天第一次启动检查一次**（距上次尝试满 6 小时才会再次请求，避免未登录 GitHub API 的 60 次/小时配额）；开关、上次检查时间与已下载记录保存在程序目录的 `history/update.json`；
 - **更新提醒**：发现新版本时弹窗提供三个选项 —— **立即更新** / **下次再说** / **不再提醒**（「不再提醒」只忽略当前版本，后续版本仍会提示）；
 - **完整性校验**：更新包下载完成后按 **SHA256** 校验（校验值取自 Release 资产的 `digest` 字段，或随 Release 发布的 `SHA256SUMS.txt`）；**校验不通过或拿不到可信校验值时一律拒绝安装**，缓存复用与安装前还会各复核一次；
 - **安装版（setup.exe）**：下载对应的 `*-setup.exe`，退出程序后**拉起可见的安装向导**（用 `/DIR` 钉住当前安装目录），装完校验主程序确实被替换后重启；用户取消或安装失败时自动重新启动原版本；

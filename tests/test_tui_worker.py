@@ -703,6 +703,19 @@ class TestBatchParsing(unittest.TestCase):
         self.assertEqual(requests[0].output_dir, str(tmp))
         self.assertEqual(requests[0].media_type, 'video')
 
+    def test_skips_media_type_mismatch(self):
+        """批量列表里混入图片时跳过（与 GUI 批量对话框行为一致）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            video = Path(tmp) / 'a.mp4'
+            image = Path(tmp) / 'b.png'
+            video.write_bytes(b'')
+            image.write_bytes(b'')
+            text = f'{video}\n{image}\n'
+            requests, invalid = worker.batch_requests_from_text(
+                text, 'video', 'mp4', {}, str(tmp))
+        self.assertEqual([r.input_file for r in requests], [str(video)])
+        self.assertEqual(invalid, [str(image)])
+
     def test_empty_text(self):
         requests, invalid = worker.batch_requests_from_text('', 'video', 'mp4', {})
         self.assertEqual(requests, [])

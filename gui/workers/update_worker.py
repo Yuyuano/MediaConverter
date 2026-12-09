@@ -74,12 +74,45 @@ class UpdateCheckWorker(QThread):
             logger.error(f"检查更新异常: {exc}", exc_info=True)
             result = updater.UpdateCheckResult(
                 False, self._current_version, error=f'检查更新失败：{exc}')
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.error(f"检查更新未预期异常: {exc}", exc_info=True)
+            result = updater.UpdateCheckResult(
+                False, self._current_version, error=f'检查更新失败：{exc}')
         if result is None or self.isInterruptionRequested():
             return
         try:
             self.checked.emit(result)
         except (RuntimeError, TypeError):
             pass
+
+
+class UpdateCacheWorker(QThread):
+    """后台复核已下载更新包（SHA256 可能涉及上百 MB，不能放 GUI 线程）。"""
+
+    cached = pyqtSignal(str)     # 校验通过、可复用的本地路径
+    missed = pyqtSignal()        # 无缓存 / 版本不符 / 哈希不匹配
+
+    def __init__(self, settings, version: str, parent=None):
+        super().__init__(parent)
+        self._settings = settings
+        self._version = version
+
+    def run(self):
+        path = None
+        try:
+            path = self._settings.existing_download(self._version)
+        except Exception as exc:  # noqa: BLE001 - 后台线程不能把异常抛给 Qt
+            logger.warning(f"校验更新包缓存异常: {exc}", exc_info=True)
+        if path is not None:
+            try:
+                self.cached.emit(str(path))
+            except (RuntimeError, TypeError):
+                pass
+        else:
+            try:
+                self.missed.emit()
+            except (RuntimeError, TypeError):
+                pass
 
 
 class UpdateDownloadWorker(QThread):
@@ -127,6 +160,9 @@ class UpdateDownloadWorker(QThread):
             self._emit_failed(str(exc))
         except (OSError, ValueError, TypeError, RuntimeError) as exc:
             logger.error(f"下载更新包异常: {exc}", exc_info=True)
+            self._emit_failed(f'下载失败：{exc}')
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.error(f"下载更新包未预期异常: {exc}", exc_info=True)
             self._emit_failed(f'下载失败：{exc}')
         else:
             try:

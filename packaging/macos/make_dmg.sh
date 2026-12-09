@@ -60,10 +60,8 @@ APP_NAME=$(basename -- "$APP_PATH")
 PRODUCT=${APP_NAME%.app}
 VOL_NAME=${VOL_NAME:-$PRODUCT}
 
-VERSION=${APP_VERSION:-}
-# 版本号唯一来源是 core/constants.py（PyInstaller 的 Info.plist 默认 0.0.0，
-# 只有读不到项目版本时才退回 plist）
-if [ -z "$VERSION" ] && command -v python3 >/dev/null 2>&1; then
+VERSION=""
+if command -v python3 >/dev/null 2>&1; then
     VERSION=$(cd -- "$REPO_ROOT" && python3 -c 'from core.constants import APP_VERSION; print(APP_VERSION)' 2>/dev/null || true)
 fi
 if [ -z "$VERSION" ] && [ -f "$APP_PATH/Contents/Info.plist" ] \
@@ -71,17 +69,35 @@ if [ -z "$VERSION" ] && [ -f "$APP_PATH/Contents/Info.plist" ] \
     VERSION=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' \
         "$APP_PATH/Contents/Info.plist" 2>/dev/null || true)
 fi
-VERSION=${VERSION:-unknown}
+if [ -z "$VERSION" ]; then
+    echo "[!] 无法确定版本号（core/constants.py 与 Info.plist 都读不到）" >&2
+    exit 1
+fi
 
 ARCH=$(uname -m)
 OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.dmg"
 OUT_PATH="$OUT_DIR/$OUT_NAME"
 
 echo "[*] 生成 dmg: ${OUT_NAME}（卷名 ${VOL_NAME}）"
+# 没有开发者证书时做 ad-hoc 签名：至少能避免 Gatekeeper 直接报「已损坏」，
+# 用户仍可在「系统设置 → 隐私与安全性」里放行。正式发布建议配置证书 + notarytool。
+if command -v codesign >/dev/null 2>&1; then
+    codesign --force --deep --sign - "$APP_PATH" \
+        || echo "[!] ad-hoc 签名失败（不影响 dmg 生成）" >&2
+fi
+# 暂存目录里加 /Applications 软链，用户打开 dmg 后可以直接拖入「应用程序」。
+STAGE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/mediaconverter-dmg.XXXXXX")
+cleanup_stage() {
+    rm -rf "$STAGE_DIR"
+}
+trap cleanup_stage EXIT
+cp -a "$APP_PATH" "$STAGE_DIR/"
+ln -s /Applications "$STAGE_DIR/Applications"
+
 # -ov 覆盖同名输出；UDZO = zlib 压缩的只读 dmg（发布常用格式）
 hdiutil create \
     -volname "$VOL_NAME" \
-    -srcfolder "$APP_PATH" \
+    -srcfolder "$STAGE_DIR" \
     -ov \
     -format UDZO \
     "$OUT_PATH"

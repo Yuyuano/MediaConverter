@@ -642,6 +642,7 @@ class ParamPanel(QWidget):
     # ═══════ 模式切换 ═══════
     def set_media_type(self, media_type: str):
         self._media_type = media_type
+        self._quality_user_set = False
         self._video_panel.setVisible(media_type == 'video')
         self._image_panel.setVisible(media_type == 'image')
         self._audio_panel.setVisible(media_type == 'audio')
@@ -649,7 +650,12 @@ class ParamPanel(QWidget):
 
     def set_output_format(self, fmt: str):
         """记录当前输出格式，保存预设时一并写入（空串表示不记录）。"""
-        self._output_format = str(fmt or '').strip().lstrip('.').lower()
+        new_format = str(fmt or '').strip().lstrip('.').lower()
+        if new_format != self._output_format:
+            # 换输出格式后让质量参数重新回到"未设置"，否则用户碰过一次滑块
+            # 就会永久压掉 GIF/WebM 的格式基线（单文件页与批量结果不一致）。
+            self._quality_user_set = False
+        self._output_format = new_format
 
     # ═══════ 参数预设 ═══════
     def refresh_presets(self, select_name: str = ''):
@@ -1078,7 +1084,53 @@ class ParamPanel(QWidget):
     def get_compress_target_mb(self) -> int:
         return self.spin_compress.value()
 
+    def _reset_controls(self):
+        """把控件复位到"新面板"状态，避免历史回放继承上一条记录的参数。"""
+        self._replace_audio_path = ''
+        if self._media_type == 'video':
+            for widget in (self.input_resolution, self.input_fps, self.input_bitrate,
+                           self.input_start, self.input_duration):
+                widget.clear()
+            for group in (self._res_btns, self._fps_btns, self._bitrate_btns,
+                          self._preset_btns):
+                for btn in group.values():
+                    btn.setChecked(False)
+            self.spin_quality.blockSignals(True)
+            self.spin_quality.setValue(23)
+            self.spin_quality.blockSignals(False)
+            self._quality_user_set = False
+            self.combo_codec.setCurrentIndex(0)
+            self.combo_preset.setCurrentText("默认")
+            for btn in self._preset_btns.values():
+                btn.setChecked(False)
+            self.check_gpu.setChecked(False)
+            self.combo_rate_control.setCurrentIndex(0)
+            self.check_lookahead.setChecked(False)
+            self.spin_lookahead.setValue(0)
+            for spin in (self.spin_crop_w, self.spin_crop_h,
+                         self.spin_crop_x, self.spin_crop_y):
+                spin.setValue(0)
+            self.check_trim.setChecked(False)
+            self.check_stream_copy.setChecked(False)
+            self.check_remove_audio.setChecked(False)
+            self.label_replace_audio.setText('')
+            self.btn_rot90.setChecked(False)
+            self.btn_rot270.setChecked(False)
+            self.btn_flip_h.setChecked(False)
+            self.btn_flip_v.setChecked(False)
+            self.check_compress.setChecked(False)
+            self.combo_audio_codec.setCurrentIndex(0)
+            self.combo_audio_bitrate.setCurrentText("192k")
+        elif self._media_type == 'image':
+            self.spin_img_quality.setValue(85)
+            self.spin_img_width.setValue(0)
+            self.spin_img_height.setValue(0)
+        elif self._media_type == 'audio':
+            self.combo_audio_only_codec.setCurrentIndex(0)
+            self.combo_audio_only_bitrate.setCurrentText("192k")
+
     def apply_options(self, options: dict):
+        self._reset_controls()
         if self._media_type == 'video':
             w = options.get('width')
             h = options.get('height')

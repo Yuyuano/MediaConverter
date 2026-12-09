@@ -6,6 +6,22 @@ from .constants import DEFAULT_AUDIO_BITRATE, DEFAULT_IMAGE_QUALITY
 
 _JPEG_EXT_SET = ('.jpg', '.jpeg')
 
+# 视频质量（CRF / CQ / QP）的合法上界：x264/x265、NVENC、AMF 都是 0-51。
+# 图片质量是 1-100 的另一套语义，由 build_image_opts 单独处理。
+MAX_VIDEO_QUALITY = 51
+
+
+def _clamp_video_quality(value: Optional[int]) -> Optional[int]:
+    """把视频质量收敛到 0-51（None 表示未设置）"""
+    if value is None:
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return max(0, min(MAX_VIDEO_QUALITY, number))
+
+
 # 支持硬件编码的容器（其它容器保持软件编码）
 _GPU_VIDEO_EXT_SET = ('.mp4', '.mov', '.mkv', '.m4v', '.flv', '.avi')
 
@@ -48,8 +64,12 @@ class CommandBuilder:
         return self._mgr.gpu_type
 
     def _build_transform_filters(self, opts: ConvertOptions) -> List[str]:
-        """旋转/翻转/裁剪滤镜（裁剪基于原始分辨率，必须置于 scale 之前）。"""
+        """裁剪/旋转/翻转滤镜（裁剪基于原始分辨率，必须置于旋转与 scale 之前）。"""
         filters = []
+        if opts.crop_w and opts.crop_h:
+            x = opts.crop_x or 0
+            y = opts.crop_y or 0
+            filters.append(f"crop={opts.crop_w}:{opts.crop_h}:{x}:{y}")
         if opts.rotate == 90 or opts.rotate == 180 or opts.rotate == 270:
             if opts.rotate == 90:
                 filters.append("transpose=1")
@@ -61,10 +81,6 @@ class CommandBuilder:
             filters.append("hflip")
         if opts.flip_v:
             filters.append("vflip")
-        if opts.crop_w and opts.crop_h:
-            x = opts.crop_x or 0
-            y = opts.crop_y or 0
-            filters.append(f"crop={opts.crop_w}:{opts.crop_h}:{x}:{y}")
         return filters
 
     def _vaapi_upload_filters(self) -> List[str]:
@@ -221,6 +237,7 @@ class CommandBuilder:
             codec: 可选的编码器名；用于显式选择硬件编码器时识别厂商
         """
         family = self._gpu_family(codec)
+        quality = _clamp_video_quality(quality) or 0
         if family == 'nvidia':
             if (rate_control or '').lower() == 'cqp':
                 return ['-qp', str(quality)]
@@ -314,16 +331,17 @@ class CommandBuilder:
             args.extend(self.get_software_lookahead_args(selected_codec, opts))
 
         cbr_like = (opts.rate_control or '').lower() in ('cbr', 'vbr')
+        quality = _clamp_video_quality(opts.quality)
         if hardware:
             if cbr_like and opts.bitrate:
                 args.extend(['-b:v', opts.bitrate])
-            elif opts.quality is not None:
+            elif quality is not None:
                 args.extend(self.get_gpu_quality_args(
-                    opts.quality, opts.rate_control, selected_codec))
+                    quality, opts.rate_control, selected_codec))
             elif opts.bitrate:
                 args.extend(['-b:v', opts.bitrate])
-        elif opts.quality is not None:
-            args.extend(['-crf', str(opts.quality)])
+        elif quality is not None:
+            args.extend(['-crf', str(quality)])
         elif opts.bitrate:
             args.extend(['-b:v', opts.bitrate])
 
@@ -352,7 +370,10 @@ class CommandBuilder:
         fps_val = opts.fps or 30
         filter_parts.append(f"fps={fps_val}")
         filter_parts.append(f"split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse")
-        return ['-vf', ','.join(filter_parts), '-loop', '0']
+        args = ['-vf', ','.join(filter_parts), '-loop', '0']
+        if opts.extra_args:
+            args.extend(validate_extra_args(opts.extra_args))
+        return args
 
     def build_audio_opts(self, ext: str, opts: ConvertOptions) -> List[str]:
         if opts.remove_audio:
@@ -419,18 +440,19 @@ class CommandBuilder:
             cmd.extend(self.get_gpu_rate_control_args(codec, opts))
         else:
             cmd.extend(self.get_software_lookahead_args(codec, opts))
-        if opts.quality is not None and not (
+        quality = _clamp_video_quality(opts.quality)
+        if quality is not None and not (
                 hardware and (opts.rate_control or '').lower() in ('cbr', 'vbr')
                 and opts.bitrate):
             if hardware:
                 cmd.extend(self.get_gpu_quality_args(
-                    opts.quality, opts.rate_control, codec))
+                    quality, opts.rate_control, codec))
                 if opts.preset:
                     mapped = self.map_gpu_preset(opts.preset)
                     if mapped:
                         cmd.extend(['-preset', mapped])
             else:
-                cmd.extend(['-crf', str(opts.quality)])
+                cmd.extend(['-crf', str(quality)])
         elif hardware and opts.bitrate:
             cmd.extend(['-b:v', opts.bitrate])
         return cmd

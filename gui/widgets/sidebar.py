@@ -197,7 +197,7 @@ class Sidebar(QWidget):
     def collapsed(self) -> bool:
         return self._collapsed
 
-    def set_collapsed(self, collapsed: bool):
+    def set_collapsed(self, collapsed: bool, emit: bool = True):
         if collapsed == self._collapsed:
             return
         self._collapsed = collapsed
@@ -222,7 +222,10 @@ class Sidebar(QWidget):
         self.btn_about.setProperty("collapsed", collapsed)
         self.btn_about.style().unpolish(self.btn_about)
         self.btn_about.style().polish(self.btn_about)
-        self.collapse_toggled.emit(collapsed)
+        if emit:
+            # 自动折叠（窗口宽度断点）不能发这个信号：MainWindow 会把它当成
+            # "用户手动折叠"，从而把 _user_collapsed 永久置 True。
+            self.collapse_toggled.emit(collapsed)
 
     def toggle_collapsed(self):
         self.set_collapsed(not self._collapsed)

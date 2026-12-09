@@ -172,5 +172,62 @@ class TestCompileVariant(unittest.TestCase):
         self.assertIn('Line B failure', text)
 
 
+class TestInstallerScripts(unittest.TestCase):
+    """Inno Setup 脚本的静态契约（编码 / AppId / 权限 / 语言文件）。
+
+    CI 上没有 Inno Setup，编译器不会跑；这些约束只能在这里钉死，
+    否则 BOM 被编辑器剥掉、AppId 复制粘贴撞 GUID 都只会在用户装不上时发现。
+    """
+
+    INSTALLER_DIR = ROOT / 'installer'
+
+    def _read_bytes(self, relative: str) -> bytes:
+        return (self.INSTALLER_DIR / relative).read_bytes()
+
+    def test_all_scripts_are_utf8_bom(self):
+        for path in sorted(self.INSTALLER_DIR.glob('*.iss')):
+            self.assertTrue(
+                path.read_bytes().startswith(b'\xef\xbb\xbf'),
+                f'{path.name} 必须是 UTF-8 BOM（版权行含 ©/·）')
+        for path in sorted((self.INSTALLER_DIR / 'Languages').glob('*.isl')):
+            self.assertTrue(
+                path.read_bytes().startswith(b'\xef\xbb\xbf'),
+                f'{path.name} 必须是 UTF-8 BOM')
+
+    def test_app_ids_are_unique_valid_guids(self):
+        import re
+        pattern = re.compile(
+            r'^#define\s+APP_ID\s+"([0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-'
+            r'[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})"\s*$',
+            re.MULTILINE)
+        app_ids = []
+        for path in sorted(self.INSTALLER_DIR.glob('*.iss')):
+            if path.name == 'common.iss':
+                continue
+            match = pattern.search(path.read_text(encoding='utf-8-sig'))
+            self.assertIsNotNone(match, f'{path.name} 缺少合法 APP_ID')
+            app_ids.append(match.group(1).lower())
+        self.assertEqual(len(app_ids), 4, f'期望 4 个变体，实际: {app_ids}')
+        self.assertEqual(len(set(app_ids)), len(app_ids), '四个变体的 AppId 不能重复')
+
+    def test_common_iss_permissions_and_language(self):
+        text = (self.INSTALLER_DIR / 'common.iss').read_text(encoding='utf-8-sig')
+        self.assertIn('AppId={{{#APP_ID}}', text)
+        self.assertIn('PrivilegesRequired=lowest', text)
+        self.assertIn('PrivilegesRequiredOverridesAllowed=dialog', text)
+        self.assertIn('{autopf}', text)
+        self.assertNotIn('compiler:Languages', text,
+                         '中文语言文件必须随仓库提供，runner 上没有非官方翻译')
+        self.assertIn('MessagesFile: "Languages\\ChineseSimplified.isl"', text)
+        self.assertIn('Name: "{app}\\history"; Permissions: users-modify', text)
+        self.assertIn('Name: "{app}\\tmp"; Permissions: users-modify', text)
+
+    def test_setup_defines_version_hook(self):
+        text = (self.INSTALLER_DIR / 'common.iss').read_text(encoding='utf-8-sig')
+        self.assertIn('#ifndef APP_VERSION', text)
+        self.assertIn('#error APP_VERSION is not defined', text)
+        self.assertIn('VersionInfoProductVersion={#APP_VERSION}', text)
+
+
 if __name__ == '__main__':
     unittest.main()

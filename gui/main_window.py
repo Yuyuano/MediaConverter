@@ -233,7 +233,9 @@ class MainWindow(QMainWindow):
     def _apply_responsive(self):
         w = self.width()
         if not self._user_collapsed:
-            self.sidebar.set_collapsed(w < D.BP_RAIL)
+            # emit=False：自动折叠不能写进 _user_collapsed，否则窗口再拉宽
+            # 导航栏会永久停在 rail（用户只能手动点两次才能恢复）。
+            self.sidebar.set_collapsed(w < D.BP_RAIL, emit=False)
         stacked = w < D.BP_STACK
         for page in self.pages.values():
             page.set_stacked(stacked)

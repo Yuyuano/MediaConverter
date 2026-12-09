@@ -23,7 +23,7 @@ from core import updater
 from core.constants import APP_VERSION
 from gui import design as D
 from gui.widgets.card import Card
-from gui.workers.update_worker import UpdateDownloadWorker, stop_worker
+from gui.workers.update_worker import UpdateCacheWorker, UpdateDownloadWorker, stop_worker
 
 logger = logging.getLogger('MediaConverter')
 
@@ -48,6 +48,7 @@ class UpdateDialog(QDialog):
         self._version = result.latest_version
         self._package_path = None
         self._download_worker = None
+        self._cache_worker = None
         self._auto_download_started = False
         self._apply_after_download = False
         self._applying = False
@@ -130,27 +131,27 @@ class UpdateDialog(QDialog):
         footer.setSpacing(D.SPACE_SM)
         self.btn_page = QPushButton("打开下载页")
         self.btn_page.setObjectName("ghostBtn")
-        self.btn_page.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_page, D.H_BUTTON)
         self.btn_page.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_page.clicked.connect(self._open_page)
         footer.addWidget(self.btn_page)
         footer.addStretch()
 
         self.btn_later = QPushButton("下次再说")
-        self.btn_later.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_later, D.H_BUTTON)
         self.btn_later.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_later.clicked.connect(self._on_later)
         footer.addWidget(self.btn_later)
 
         self.btn_never = QPushButton("不再提醒")
-        self.btn_never.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_never, D.H_BUTTON)
         self.btn_never.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_never.clicked.connect(self._on_never)
         footer.addWidget(self.btn_never)
 
         self.btn_apply = QPushButton("立即更新")
         self.btn_apply.setObjectName("primaryBtn")
-        self.btn_apply.setFixedHeight(D.H_BUTTON)
+        D.apply_control_height(self.btn_apply, D.H_BUTTON)
         self.btn_apply.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_apply.clicked.connect(self._on_apply)
         footer.addWidget(self.btn_apply)
@@ -211,9 +212,43 @@ class UpdateDialog(QDialog):
                 "该版本未提供与当前程序匹配的更新包，请打开下载页手动下载。")
             self._refresh_actions()
             return
-        existing = self._settings.existing_download(self._version)
+        if self._settings.downloaded_path:
+            self._start_cache_check()
+            return
+        self._after_cache_check(None)
+
+    def _start_cache_check(self):
+        """后台复核已下载更新包（大文件哈希不能阻塞 GUI 线程）。"""
+        if self._cache_worker is not None:
+            return
+        self.status_label.setText("正在校验已有更新包…")
+        worker = UpdateCacheWorker(self._settings, self._version)
+        worker.cached.connect(self._on_cache_checked)
+        worker.missed.connect(self._on_cache_missed)
+        worker.finished.connect(self._on_cache_finished)
+        self._cache_worker = worker
+        self._refresh_actions()
+        worker.start()
+
+    def _on_cache_checked(self, path: str):
+        self._use_package(Path(path), already_saved=True)
+
+    def _on_cache_missed(self):
+        self._after_cache_check(None)
+
+    def _on_cache_finished(self):
+        worker = self._cache_worker
+        self._cache_worker = None
+        if worker is not None:
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        self._refresh_actions()
+
+    def _after_cache_check(self, existing):
         if existing is not None:
-            self._use_package(existing, already_saved=True)
+            self._use_package(Path(existing), already_saved=True)
             return
         if self._settings.auto_download:
             self._start_download()
@@ -306,6 +341,9 @@ class UpdateDialog(QDialog):
         elif self._download_worker is not None:
             self.btn_apply.setText("下载中…")
             self.btn_apply.setEnabled(False)
+        elif self._cache_worker is not None:
+            self.btn_apply.setText("校验中…")
+            self.btn_apply.setEnabled(False)
         else:
             self.btn_apply.setText("下载并更新")
             self.btn_apply.setEnabled(True)
@@ -384,10 +422,20 @@ class UpdateDialog(QDialog):
     #  生命周期
     # ══════════════════════════════════════════════════════
     def cleanup(self):
-        """安全停止下载线程（关闭对话框 / 主窗口退出时调用）。"""
+        """安全停止下载 / 缓存校验线程（关闭对话框 / 主窗口退出时调用）。"""
+        cache_worker = self._cache_worker
+        self._cache_worker = None
+        if cache_worker is not None:
+            for signal_name in ('cached', 'missed', 'finished'):
+                try:
+                    getattr(cache_worker, signal_name).disconnect()
+                except (TypeError, RuntimeError):
+                    pass
+            stop_worker(cache_worker, wait_ms=2000)
         worker = self._download_worker
         self._download_worker = None
         if worker is None:
+            self.progress.setVisible(False)
             return
         for signal_name in ('progress', 'downloaded', 'failed', 'cancelled'):
             try:

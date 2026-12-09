@@ -27,6 +27,7 @@
 
 import hashlib
 import html
+import http.client
 import json
 import logging
 import os
@@ -45,6 +46,7 @@ from typing import Callable, Dict, Optional, Tuple
 from xml.etree import ElementTree
 
 from core import paths, platform_compat as pc
+from core.atomic import atomic_write_text
 from core.constants import (
     APP_RELEASES_URL, APP_REPO_NAME, APP_REPO_OWNER, APP_VERSION,
 )
@@ -443,22 +445,12 @@ class UpdateSettings:
     def save(self) -> None:
         """原子写入设置文件；不可写时只告警，不影响程序运行。"""
         target = self._path if self._path is not None else settings_path()
-        temp_name = ''
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            fd, temp_name = tempfile.mkstemp(
-                prefix='update.', suffix='.tmp', dir=str(target.parent))
-            with os.fdopen(fd, 'w', encoding='utf-8') as handle:
-                json.dump(self.to_dict(), handle, ensure_ascii=False, indent=2)
-            os.replace(temp_name, target)
+            atomic_write_text(
+                target, json.dumps(self.to_dict(), ensure_ascii=False, indent=2))
             self._path = target
         except OSError as exc:
             logger.warning(f"更新设置保存失败: {exc}")
-            if temp_name:
-                try:
-                    os.unlink(temp_name)
-                except OSError:
-                    pass
 
     # ── 行为 ──
     def should_auto_check(self) -> bool:
@@ -569,7 +561,8 @@ class UpdateSettings:
             return None
         if actual != expected:
             logger.warning("更新包缓存校验失败（文件已被改动），已删除并要求重新下载")
-            _safe_unlink(candidate)
+            if _within_updates_dir(candidate):
+                _safe_unlink(candidate)
             self.forget_download()
             return None
         return candidate
@@ -663,6 +656,12 @@ def find_sums_asset(assets: Tuple[ReleaseAsset, ...]) -> Optional[ReleaseAsset]:
     return None
 
 
+def find_sums_assets(assets: Tuple[ReleaseAsset, ...]) -> Tuple[ReleaseAsset, ...]:
+    """所有 ``SHA256SUMS*`` 附件（可能有多份，逐个尝试）"""
+    return tuple(asset for asset in assets
+                 if asset.name.lower().startswith(SUMS_ASSET_PREFIX))
+
+
 def parse_sums(text: str) -> Dict[str, str]:
     """解析 ``<sha256>  <文件名>`` 文本，返回 ``{小写文件名: 小写 hex}``。
 
@@ -703,14 +702,21 @@ def resolve_expected_sha256(
     digest = normalize_sha256(getattr(asset, 'digest', ''))
     if digest:
         return digest
-    sums_asset = find_sums_asset(tuple(assets or ()))
-    if sums_asset is None:
+    sums_assets = find_sums_assets(tuple(assets or ()))
+    if not sums_assets:
         raise UpdateError('该版本未提供更新包校验值（SHA256），已拒绝安装')
-    table = parse_sums(_fetch_text(sums_asset.url, timeout))
-    digest = table.get(Path(asset.name).name.lower(), '')
-    if not digest:
-        raise UpdateError(f'校验文件里没有 {asset.name} 的 SHA256，已拒绝安装')
-    return digest
+    wanted = Path(asset.name).name.lower()
+    for sums_asset in sums_assets:
+        try:
+            table = parse_sums(_fetch_text(sums_asset.url, timeout))
+        except (urllib.error.URLError, TimeoutError, OSError,
+                http.client.HTTPException) as exc:
+            logger.debug("读取校验文件失败 %s: %s", sums_asset.name, exc)
+            continue
+        digest = table.get(wanted, '')
+        if digest:
+            return digest
+    raise UpdateError(f'校验文件里没有 {asset.name} 的 SHA256，已拒绝安装')
 
 
 def parse_release(payload: object) -> ReleaseInfo:
@@ -876,7 +882,7 @@ def check_for_update(
         else:
             message = f'GitHub 返回错误（HTTP {exc.code}）'
         return UpdateCheckResult(False, current, error=message)
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         fallback = _check_via_release_feed(current, timeout) if allow_feed_fallback else None
         if fallback is not None:
             logger.info("GitHub API 连接失败，已改用 Release Atom 源完成检查")
@@ -923,13 +929,18 @@ def find_update_asset(
     for asset in assets:
         if asset.name.lower() == expected:
             return asset
-    # 容错：发布包版本号写法不完全一致时，按前缀 / 变体 / 扩展名匹配
+    # 容错：发布包版本号写法不完全一致时，按前缀 / 变体 / 扩展名匹配。
+    # 但版本号必须与 latest 完全相同——忽略版本会把同 Release 里的旧资产
+    # 当成更新包，造成"更新"后版本反而变旧。
     prefix = 'mediaconvertertui-v' if build_info.ui == 'tui' else 'mediaconverter-v'
     extension = '.exe' if build_info.installed else '.zip'
     variant = build_info.variant if build_info.variant in ('full', 'slim') else 'full'
+    wanted = normalize_version(version)
     for asset in assets:
         name = asset.name.lower()
         if not name.startswith(prefix) or not name.endswith(extension):
+            continue
+        if normalize_version(asset.name) != wanted:
             continue
         if build_info.installed:
             if f'-{variant}-setup' not in name:
@@ -965,6 +976,16 @@ def _safe_unlink(path: Path) -> None:
         path.unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _within_updates_dir(path: Path) -> bool:
+    """路径是否位于更新缓存目录之内（防止被篡改的配置指向任意文件后误删）"""
+    try:
+        root = os.path.realpath(updates_dir())
+        target = os.path.realpath(path)
+        return os.path.commonpath([root, target]) == root
+    except (OSError, ValueError):
+        return False
 
 
 def download_update(
@@ -1049,7 +1070,7 @@ def download_update(
     except UpdateError:
         _safe_unlink(part)
         raise
-    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
         _safe_unlink(part)
         raise UpdateError(f'下载失败：{exc}') from exc
 

@@ -34,6 +34,10 @@ from core.options import ConvertOptions                      # noqa: E402
 from core.options_builder import merge_options               # noqa: E402
 from core.target_size import target_size_to_bitrate          # noqa: E402
 
+# 冒烟产物与运行期数据全部钉在项目的 tmp/e2e-data 下：否则 concat_videos()
+# 会往仓库 history/history.json 写真实记录，污染开发者本机状态。
+paths.override_data_root(paths.program_dir() / 'tmp' / 'e2e-data')
+
 #: 失败项名称（供退出码与汇总使用；测试会读写它）
 FAILED = []
 
@@ -63,8 +67,9 @@ def check(name: str, ok: bool, detail: str = '') -> bool:
 
 def _ffmpeg(*args: str) -> subprocess.CompletedProcess:
     """直接调用系统 ffmpeg 准备测试素材（不走被测代码）。"""
-    return subprocess.run(['ffmpeg', '-hide_banner', '-loglevel', 'error', *args],
-                          capture_output=True, text=True)
+    return subprocess.run([pc.FFMPEG_EXE, '-hide_banner', '-loglevel', 'error', *args],
+                          capture_output=True, text=True,
+                          **pc.no_window_kwargs())
 
 
 def _make_inputs(out_dir: Path):

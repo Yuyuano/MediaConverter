@@ -11,3 +11,6 @@
 *.png binary
 *.icns binary
 *.jpg binary
+# Inno Setup 脚本必须是 UTF-8 BOM，禁止 Git 做换行/编码转换
+*.iss -text
+*.isl -text

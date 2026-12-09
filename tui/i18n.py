@@ -150,11 +150,6 @@ def detect_system_language() -> str:
     if detected:
         return detected
 
-    if os.name == 'nt':
-        detected = _detect_windows_language()
-        if detected:
-            return detected
-
     detected = _detect_locale_environment()
     return detected or DEFAULT_LANGUAGE
 

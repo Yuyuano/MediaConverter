@@ -60,6 +60,14 @@ _FAILURE_HINTS = (
      '源文件缺少所选轨道（例如没有音频流）'),
     (re.compile(r'conversion failed', re.IGNORECASE),
      'FFmpeg 转换未完成（详见下方 FFmpeg 输出）'),
+    (re.compile(r'not divisible by 2', re.IGNORECASE),
+     '分辨率或裁剪尺寸必须是偶数（x264/x265 的 4:2:0 限制），请调整宽高后重试'),
+    (re.compile(r'option not found|unrecognized option', re.IGNORECASE),
+     '当前 FFmpeg 版本不支持该参数（可能是编码器或封装格式不匹配）'),
+    (re.compile(r'filter not found|error initializing filter', re.IGNORECASE),
+     '当前 FFmpeg 缺少所选滤镜（请更新 FFmpeg 或关闭相关参数）'),
+    (re.compile(r'invalid stream specifier|matches no streams', re.IGNORECASE),
+     '源文件缺少所选轨道或轨道序号无效'),
 )
 
 # 失败时写进日志文件的输出行数（保留上下文，日志要"看得懂"）
@@ -79,7 +87,10 @@ _GPU_CODEC_NAMES = frozenset({
 _NO_GPU_RETRY_RE = re.compile(
     r'no space left|disk full|permission denied|access is denied|'
     r'invalid data found|could not find codec parameters|moov atom not found|'
-    r'no such file|could not open|could not find codec',
+    r'no such file|could not open input|could not open file|'
+    r'not divisible by 2|option not found|unrecognized option|'
+    r'filter not found|invalid stream specifier|matches no streams|'
+    r'error initializing filter',
     re.IGNORECASE,
 )
 
@@ -90,6 +101,17 @@ def _format_cmd(cmd: List[str]) -> str:
         return pc.shell_join([str(part) for part in cmd])
     except (TypeError, ValueError):
         return ' '.join(str(part) for part in cmd)
+
+
+def _same_file(left: str, right: str) -> bool:
+    """判断两个路径是否指向同一个文件（跨平台、大小写/符号链接安全）"""
+    def _normalized(path: str) -> str:
+        try:
+            return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        except (OSError, ValueError):
+            return os.path.normcase(os.path.abspath(path))
+
+    return _normalized(left) == _normalized(right)
 
 
 class MediaConverter:
@@ -107,9 +129,21 @@ class MediaConverter:
         self._cancel_event = threading.Event()
         self._cancel_gen = 0
         self._gpu_warned = False
-        self._probe = MediaProbe(self._ffmpeg_mgr)
+        self._probe = MediaProbe(
+            self._ffmpeg_mgr,
+            process_start=self._register_process,
+            process_end=self._unregister_process)
         self._cmd_builder = CommandBuilder(self._ffmpeg_mgr)
         self._progress = ProgressParser()
+
+    def _register_process(self, process) -> None:
+        """登记由探测/缩略图/裁剪切起的子进程（供 cleanup 统一终止）"""
+        with self._process_lock:
+            self._active_processes.add(process)
+
+    def _unregister_process(self, process) -> None:
+        with self._process_lock:
+            self._active_processes.discard(process)
 
     def set_callbacks(self, on_log=None, on_progress=None, on_progress_pct=None, on_eta=None):
         with self._callback_lock:
@@ -318,6 +352,21 @@ class MediaConverter:
                       stream_copy: bool = True) -> bool:
         if not self.ffmpeg_path or len(input_files) < 2:
             return False
+        if not output_file:
+            self._on_log('error', '请选择拼接输出文件')
+            return False
+        if Path(output_file).suffix.lower() not in VIDEO_EXTS:
+            self._on_log('error', '拼接输出必须是视频格式（如 mp4 / mkv / mov）')
+            return False
+        for source in input_files:
+            if not os.path.isfile(source):
+                self._on_log('error', f'拼接输入文件不存在: {source}')
+                return False
+            if _same_file(source, output_file):
+                # 清单里的路径不会被 FFmpeg 当作 -i，它发现不了「输出==输入」，
+                # -y 会直接把源视频截断/覆盖，属于不可恢复的数据丢失。
+                self._on_log('error', '拼接输出不能与任何输入文件相同，请换一个输出文件名')
+                return False
 
         total_duration = 0.0
         for f in input_files:
@@ -466,12 +515,31 @@ class MediaConverter:
         self._on_log('warning', f'完整命令与错误输出已写入日志: {log_path}')
         return explanation
 
+    @staticmethod
+    def _cleanup_partial_output(output_file: str, snapshot) -> None:
+        """删除本次运行新建的半成品输出（取消 / 失败 / 超时）。
+
+        运行前已存在的文件不删：那时旧内容已被 ``-y`` 覆盖，删除只会让用户
+        失去更多；新建的文件则是纯半成品，留着会被误当成成品。
+        """
+        if snapshot is not None:
+            return
+        try:
+            if os.path.isfile(output_file):
+                os.unlink(output_file)
+                logger.info("已删除未完成的输出文件: %s", output_file)
+        except OSError as exc:
+            logger.warning("删除未完成的输出文件失败: %s (%s)", output_file, exc)
+
     def _run_ffmpeg(self, cmd: List[str], input_file: str, output_file: str,
                     output_ext: str, opts: ConvertOptions, add_to_history: bool = True,
                     gen: Optional[int] = None,
                     failure_sink: Optional[Dict] = None) -> bool:
         process = None
         reader_thread = None
+        snapshot = None
+        keep_output = False
+        started = False
         try:
             total_duration = self.get_duration(input_file)
             if opts.trim_duration:
@@ -496,6 +564,7 @@ class MediaConverter:
                     **pc.no_window_kwargs()
                 )
                 self._active_processes.add(process)
+                started = True
 
             error_lines = []
             tail_lines = deque(maxlen=80)
@@ -520,6 +589,10 @@ class MediaConverter:
                 max_wait = int(total_duration * 10 + 120)
             else:
                 max_wait = 3600
+            # 首次等待沿用旧阈值；一旦收到进度行就按「无进度 180s」续期。
+            # 这样慢但健康的转码（4K/HEVC slow 等）不会被 ×10 硬阈值误杀，
+            # 真正挂死的进程也会在最后一次进度输出 3 分钟后终止。
+            stall_timeout = 180.0
             deadline = time.monotonic() + max_wait
             timed_out = False
 
@@ -540,6 +613,7 @@ class MediaConverter:
                     continue
                 tail_lines.append(line)
                 if any(x in line for x in ['frame=', 'size=', 'time=', 'out_time_ms']):
+                    deadline = max(deadline, time.monotonic() + stall_timeout)
                     self._on_progress(line)
                     pct = self._progress.parse_progress(line, total_duration)
                     if pct is not None:
@@ -556,7 +630,7 @@ class MediaConverter:
                     failure_sink.update({'returncode': None, 'timed_out': True,
                                          'explanation': '转换超时', 'lines': list(tail_lines),
                                          'produced': False})
-                self._on_log('error', f'转换超时 ({max_wait}s)，已终止')
+                self._on_log('error', f'转换超时 ({max_wait}s 未完成且无进度输出)，已终止')
                 logger.error(
                     "FFmpeg 执行超时，强制终止\n"
                     f"  超时阈值: {max_wait}s\n"
@@ -592,6 +666,7 @@ class MediaConverter:
                 if add_to_history:
                     target_format = output_ext.replace('.', '')
                     self.history.add_record(input_file, target_format, opts, output_file)
+                keep_output = True
                 return True
 
             if returncode is None and produced:
@@ -608,6 +683,7 @@ class MediaConverter:
                 if add_to_history:
                     target_format = output_ext.replace('.', '')
                     self.history.add_record(input_file, target_format, opts, output_file)
+                keep_output = True
                 return True
 
             self._report_failure(cmd, output_file, returncode,
@@ -639,6 +715,8 @@ class MediaConverter:
                     reader_thread.join(timeout=2)
                 with self._process_lock:
                     self._active_processes.discard(process)
+            if started and not keep_output:
+                self._cleanup_partial_output(output_file, snapshot)
 
     def build_command(self, input_file: str, output_file: str,
                       opts: Optional[ConvertOptions] = None) -> Optional[List[str]]:
@@ -658,10 +736,31 @@ class MediaConverter:
         output_ext = output_path.suffix.lower()
 
         is_video_input = input_ext in VIDEO_EXTS or input_ext == '.gif'
-        is_image_input = input_ext in IMAGE_EXTS
+        # .gif 是动图/视频输入：不能走 image2（-loop 1）分支，否则 FFmpeg 报
+        # "Option loop not found"（gif demuxer 只有 ignore_loop）。
+        is_image_input = input_ext in IMAGE_EXTS and input_ext != '.gif'
         is_video_output = output_ext in VIDEO_EXTS or output_ext == '.gif'
         is_image_output = output_ext in IMAGE_EXTS
         is_audio_output = output_ext in AUDIO_EXTS
+
+        if opts.replace_audio_file and is_video_output:
+            # 替换音轨：-ss 是输入选项，必须同时作用于两条输入，否则新音轨从 0 开始、
+            # 与裁剪后的视频错位；-t 放到输出侧统一限制两条流的时长。
+            cmd = [self.ffmpeg_path, '-y']
+            if opts.start_time:
+                cmd.extend(['-ss', opts.start_time])
+            cmd.extend(['-i', input_file])
+            if opts.start_time:
+                cmd.extend(['-ss', opts.start_time])
+            cmd.extend(['-i', opts.replace_audio_file,
+                        '-c:v', 'copy', '-c:a', 'copy',
+                        '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '0'])
+            if opts.extra_args:
+                cmd.extend(validate_extra_args(opts.extra_args))
+            if opts.trim_duration:
+                cmd.extend(['-t', opts.trim_duration])
+            cmd.extend(['-shortest', output_file])
+            return cmd
 
         cmd = [self.ffmpeg_path, '-y']
         if is_video_input and is_video_output and opts.use_gpu and self.hwaccel:
@@ -675,14 +774,10 @@ class MediaConverter:
             cmd.extend(['-t', opts.trim_duration])
         cmd.extend(['-i', input_file])
 
-        if opts.replace_audio_file and is_video_output:
-            cmd.extend(['-i', opts.replace_audio_file, '-c:v', 'copy', '-c:a', 'copy',
-                        '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '0',
-                        '-shortest', output_file])
-            return cmd
-
         if opts.stream_copy and is_video_output and not is_image_input:
             cmd.extend(self._build_stream_copy_cmd(opts))
+            if opts.extra_args:
+                cmd.extend(validate_extra_args(opts.extra_args))
             cmd.append(output_file)
             return cmd
 
@@ -698,6 +793,8 @@ class MediaConverter:
                     prefix.extend(['-ss', opts.start_time])
                 cmd = self._build_img_to_video_cmd(input_file, opts, prefix)
                 cmd.extend(['-map_metadata', '0'])
+                if opts.extra_args:
+                    cmd.extend(validate_extra_args(opts.extra_args))
                 cmd.append(output_file)
                 return cmd
             else:
@@ -713,6 +810,8 @@ class MediaConverter:
                 cmd.extend(['-vn'])
             cmd.extend(self._build_audio_opts(output_ext, opts))
 
+        if opts.extra_args and not is_video_output:
+            cmd.extend(validate_extra_args(opts.extra_args))
         cmd.extend(['-map_metadata', '0'])
         cmd.append(output_file)
         return cmd
@@ -736,11 +835,18 @@ class MediaConverter:
             if validated is None:
                 self._on_log('error', f'无效输出目录: {opts.output_dir}')
                 return False
+        if _same_file(input_file, output_file):
+            # 与拼接同理：-y 会覆盖源文件（GUI 正常命名不会撞，但 API / 自定义路径可能）
+            self._on_log('error', '输出文件不能与输入文件相同，请换一个输出文件名')
+            return False
+        if opts.replace_audio_file and not os.path.isfile(opts.replace_audio_file):
+            self._on_log('error', f'替换音轨文件不存在: {opts.replace_audio_file}')
+            return False
 
         input_ext = Path(input_file).suffix.lower()
         output_ext = Path(output_file).suffix.lower()
         is_video_input = input_ext in VIDEO_EXTS or input_ext == '.gif'
-        is_image_input = input_ext in IMAGE_EXTS
+        is_image_input = input_ext in IMAGE_EXTS and input_ext != '.gif'
         is_video_output = output_ext in VIDEO_EXTS or output_ext == '.gif'
         is_image_output = output_ext in IMAGE_EXTS
         is_audio_output = output_ext in AUDIO_EXTS

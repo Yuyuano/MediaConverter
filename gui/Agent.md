@@ -28,11 +28,18 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 ## 线程与 worker 生命周期
 
 - 每个 `ConvertPage` 自己管 `_worker` / `_batch_worker` / `_crop_worker`；各页面 `MediaConverter` 独立。
-- 重新开始转换：断开旧 `finished` → `converter.cleanup()` 杀 ffmpeg → `requestInterruption()` → `wait(10000)` → `self._worker = None`。
-- **结束后必须把 worker 置 None**（`_on_convert_done` / `_on_cancel` / `cleanup`），别只依赖 `deleteLater`。
+- **业务完成信号叫 `done`，不要覆盖 `QThread.finished`**（`MediaWorker` 已定义 `done(bool, str)`）：覆盖同名信号会把 `deleteLater` 挂到 `run()` 返回前发出的业务信号上，实测触发 `QThread: Destroyed while thread is still running` 并 abort。线程生命周期只用原生 `finished`。
+- 重新开始转换：断开旧 `done` → `converter.cleanup()` 杀 ffmpeg → `requestInterruption()` → `wait(10000)` → `self._worker = None`。
+- **结束后必须把 worker 置 None**（`_on_convert_done` / `_on_cancel` / `cleanup`），别只依赖 `deleteLater`；但处置顺序是先挂到 `_pending_workers`、等原生 `finished` 再 `deleteLater`。
+
 - **禁止 `QThread.terminate()`**；`_stop_worker(worker, wait_ms)` 超时后把 worker 放进 `_pending_workers` 并连 `finished → deleteLater`（不能删除运行中的 QThread）。
-- 对话框 `closeEvent` 先断开 `log/progress/progress_pct/eta/finished` 再取消 worker，防止信号投递到已销毁对象。
+- 对话框 `closeEvent` 先断开 `log/progress/progress_pct/eta/done` 再取消 worker，防止信号投递到已销毁对象。
 - 对话框 `closeEvent` 清理完必须调 `super().closeEvent(event)`：`QDialog` 的默认实现内部 `reject()` 才会发 `finished`，只 `event.accept()` 会跳过它，主窗口缓存的对话框永不清理 → 表现为「关于 / 更新窗口只能打开一次」。主窗口复用缓存实例前用 `MainWindow._reopen_dialog()` 判 `isVisible()`，隐藏未销毁的旧实例走 `_discard_dialog()` 后重建（`raise_()` 对不可见窗口是空操作）。
+- 批量对话框：取消后 `wait(10000)` 超时**不能**把 `_is_running` 置 False（否则随后到达的 `all_done` 被丢弃，按钮永久禁用）；`BatchWorker` 必须在 `finally` 里 emit `done`，线程释放只由原生 `finished` 驱动。
+- `main.py` 安装 `sys.excepthook` / `threading.excepthook` / `qInstallMessageHandler`：PyQt6 对槽与 `QThread.run` 中逃出的异常默认 `qFatal`，GUI 是 `--windowed` 打包，不接管就会「窗口突然消失且无日志」。
+- 历史回放 `ParamPanel.apply_options()` 必须先 `_reset_controls()` 再写字段，否则没有裁剪 / 截取的记录会沿用上一条记录的参数。
+- 更新包缓存的 SHA256 复核走 `UpdateCacheWorker`（后台线程），不要在 `showEvent` 的 GUI 线程里哈希整包。
+
 - 无父控件的 `QWidget` 本身就是顶层窗口：构造期间先 `addWidget`/`setParent` 再 `setVisible`，否则 Windows 启动会连续闪窗（回归测试 `test_gui_no_flash_windows.py`）。
 
 ## 动效规范（WinUI 3 / Fluent）

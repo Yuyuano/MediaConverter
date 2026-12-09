@@ -651,6 +651,54 @@ def is_core_gpu_log(message: str) -> bool:
             or is_core_gpu_noise(message))
 
 
+_CORE_LOG_EN_MAP = (
+    ('转换成功: ', 'Conversion complete: '),
+    ('转换失败: ', 'Conversion failed: '),
+    ('FFmpeg 返回码: ', 'FFmpeg exit code: '),
+    ('错误: ', 'Error: '),
+    ('已删除未完成的输出文件: ', 'Removed incomplete output: '),
+)
+
+
+def localize_core_log(message: str) -> Optional[str]:
+    """把 core 的常见中文运行时日志转成英文；英文界面下无法翻译的中文日志返回 None。
+
+    core 的日志是中文单语（GUI 直接用，没问题）。TUI 选择英文界面时，
+    若不处理就会出现"一半英文一半中文"；这里只翻译高频、用户可见的行，
+    其余中文在英文界面丢弃（``history/converter.log`` 仍保留原文）。
+    中文界面原样返回。
+    """
+    text = str(message or '')
+    if get_language() != 'en':
+        return text
+    if not any('\u4e00' <= ch <= '\u9fff' for ch in text):
+        return text
+    for prefix, english in _CORE_LOG_EN_MAP:
+        if text.startswith(prefix):
+            return english + text[len(prefix):]
+    if text == '转换已取消':
+        return 'Conversion cancelled'
+    if text.startswith('转换超时'):
+        return 'Conversion timed out; FFmpeg was terminated'
+    if text.startswith('流复制模式'):
+        return 'Stream copy mode (no re-encode)'
+    if text.startswith('替换音频模式'):
+        return 'Replace audio mode'
+    if text.startswith('图片转视频模式'):
+        return 'Image to video mode'
+    if text.startswith('视频转图片模式'):
+        return 'Video to image mode (extract first frame)'
+    if text.startswith('视频提取音频模式'):
+        return 'Extract audio mode'
+    if text.startswith('GPU 加速不可用'):
+        return 'GPU acceleration unavailable; using CPU for this run'
+    if text.startswith('已使用 CPU 编码完成转换'):
+        return 'Conversion completed with CPU encoding'
+    if text.startswith('CPU 编码重试同样失败'):
+        return 'CPU retry also failed; see the FFmpeg output above'
+    return None
+
+
 @dataclass
 class Events:
     """工作线程 → UI 的事件回调集合（全部可选，未设置时静默忽略）
@@ -1315,7 +1363,9 @@ def run_batch(
             ) if events is not None else None,
         )
         for request in tasks:
-            queue.add_task(request.input_file, output_path(request),
+            # 与 GUI 批量一致：输出已存在时自动改名，绝不静默覆盖用户文件
+            request.output_file = unique_path(output_path(request))
+            queue.add_task(request.input_file, request.output_file,
                            build_options(converter, request))
         if on_queue is not None:
             on_queue(queue)
@@ -1472,6 +1522,12 @@ def batch_requests_from_text(
             continue
         seen.add(line)
         if not os.path.isfile(line):
+            invalid.append(line)
+            continue
+        actual_type = media_type_of(line)
+        if actual_type and actual_type != media_type:
+            # 与 GUI 批量对话框一致：输入类型与当前转换页不匹配时跳过，
+            # 不能拿「视频页的 mp4」去硬转一张图片。
             invalid.append(line)
             continue
         requests.append(ConvertRequest(

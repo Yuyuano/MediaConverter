@@ -539,7 +539,7 @@ class ConvertPage(QWidget):
     def _start_convert(self, input_file: str, output_file: str, opts: ConvertOptions):
         if self._worker and self._worker.isRunning():
             try:
-                self._worker.finished.disconnect()
+                self._worker.done.disconnect()
                 self._worker.log.disconnect()
                 self._worker.progress.disconnect()
                 self._worker.progress_pct.disconnect()
@@ -561,8 +561,7 @@ class ConvertPage(QWidget):
         self._worker.progress.connect(self.progress_panel.append_progress)
         self._worker.progress_pct.connect(self.progress_panel.set_progress_pct)
         self._worker.eta.connect(self.progress_panel.set_eta)
-        self._worker.finished.connect(self._on_convert_done)
-        self._worker.finished.connect(self._worker.deleteLater)
+        self._worker.done.connect(self._on_convert_done)
         self._worker.start()
 
     def _stop_worker(self, worker, wait_ms: int = 10000):
@@ -590,6 +589,21 @@ class ConvertPage(QWidget):
             pass
         return None
 
+    def _retire_worker(self, worker):
+        """业务完成后延迟释放 worker：等原生 finished 再 deleteLater。
+
+        业务信号 ``done`` 在 ``run()`` 返回前发出；此时直接 deleteLater 可能在
+        QThread 仍在执行 finally 时析构它（Qt 会 abort）。这里保留引用直到
+        原生 ``finished``，再交给 Qt 删除。
+        """
+        if worker is None:
+            return
+        if worker is self._worker:
+            self._worker = None
+        self._pending_workers.append(worker)
+        worker.finished.connect(lambda w=worker: self._release_pending_worker(w))
+        worker.finished.connect(worker.deleteLater)
+
     def _release_pending_worker(self, worker):
         try:
             if worker in self._pending_workers:
@@ -598,7 +612,7 @@ class ConvertPage(QWidget):
             pass
 
     def _on_convert_done(self, success: bool, output_path: str):
-        self._worker = None
+        self._retire_worker(self._worker)
         self.progress_panel.set_converting(False)
         self.progress_panel.set_eta('')
         self.btn_convert.setEnabled(True)
@@ -646,7 +660,7 @@ class ConvertPage(QWidget):
     def _on_cancel(self):
         if self._worker and self._worker.isRunning():
             try:
-                self._worker.finished.disconnect()
+                self._worker.done.disconnect()
                 self._worker.log.disconnect()
                 self._worker.progress.disconnect()
                 self._worker.progress_pct.disconnect()
@@ -698,11 +712,6 @@ class ConvertPage(QWidget):
         self.format_selector.clear_selection()
         self.progress_panel.clear()
         self._update_output_preview()
-
-    def is_converting(self) -> bool:
-        if self._worker and self._worker.isRunning():
-            return True
-        return False
 
     def cleanup(self):
         if self._crop_worker:

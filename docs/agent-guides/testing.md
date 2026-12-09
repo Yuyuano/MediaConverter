@@ -20,12 +20,13 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 | `test_ffmpeg.py` / `test_ffmpeg_setup.py` | 路径探测、GPU 检测（1 帧实测全部 mock）、安装提示与询问状态 |
 | `test_updater.py` | 版本比较、资产选择、下载、**SHA256 校验（fail-closed / 缓存复核 / zip-slip）**、更新器脚本、非 Windows 降级 |
 | `test_paths.py` / `test_platform_compat.py` | 只读安装回落、兼容层 API 与三平台分支 |
-| `test_gui_platform.py` / `test_param_panel.py` / `test_form_helpers.py` / `test_options_builder.py` / `test_gui_no_flash_windows.py` / `test_gui_update_dialogs.py` / `test_workers.py` | GUI 控件、通用表单件、格式基线合并、平台行为、闪窗回归、更新对话框、worker |
+| `test_gui_platform.py` / `test_param_panel.py` / `test_form_helpers.py` / `test_options_builder.py` / `test_gui_no_flash_windows.py` / `test_gui_update_dialogs.py` / `test_workers.py` / `test_anim.py` / `test_winui_spec.py` / `test_gui_menu_style.py` / `test_app_settings.py` / `test_gui_install_worker.py` | GUI 控件、通用表单件、格式基线合并、平台行为、闪窗回归、更新对话框、worker、动效规范、菜单样式、托盘偏好 |
 | `test_gui_main_window.py` / `test_gui_convert_page.py` | 主窗口装配（折叠 / 响应式 / GPU 徽章 / 更新与安装流程 / 快捷键 / 回放 / 关闭清理）与转换页行为（格式联动 / 参数合并 / 预览 / 开始与取消 / 批量与拼接入口），全部 offscreen + 替身化外部依赖 |
 | `test_tui_app.py` / `test_tui_worker.py` / `test_tui_layers.py` / `test_tui_i18n.py` / `test_tui_update.py` / `test_tui_log_bridge.py` | TUI 分层、线程约束、布局回归、双语文案、更新降级、日志闸门引用计数 |
-| `test_build_ui.py` / `test_pack_release.py` / `test_build_installer.py` | 打包参数、归档命名、Inno 参数、shell 脚本静态契约（AppImage / dmg 的 shebang、`set -euo pipefail`、LF、`${VAR}`、版本号来源） |
+| `test_build_ui.py` / `test_pack_release.py` / `test_build_installer.py` | 打包参数、归档命名、Inno 参数、shell 脚本静态契约（AppImage / dmg 的 shebang、`set -euo pipefail`、LF、`${VAR}`、版本号来源）、`.iss`/`.isl` 的 BOM / AppId / 权限 / 语言文件契约 |
 | `test_imports.py` | 全模块导入冒烟（结构改动的第一道闸） |
 | `test_e2e_smoke.py` | `scripts/e2e_smoke.py` 的可导入性与"无 FFmpeg 时优雅退出"（真实转换不在 CI 跑） |
+| `test_agents_docs.py` / `test_release_notes.py` | 根 AGENTS.md 行数/章节/链接、Release 说明生成规则（由 `.github/workflows/docs.yml` 在文档变更时必跑） |
 
 ## 真实 FFmpeg 冒烟（可选，非 CI）
 
@@ -92,6 +93,7 @@ with temp_data_root() as root:
 规则：
 
 - 新增用例只要可能走到 `convert()` / `_run_ffmpeg()` / `HistoryManager` 落盘，就套上面的隔离；
+- `scripts/e2e_smoke.py` 也在入口调用 `paths.override_data_root(tmp/e2e-data)`，避免冒烟跑一次就往仓库 `history/` 写真实记录；
 - **不要**给 `tests/test_paths.py` 套：它专门验证 `data_root()` 的回落逻辑，patch 掉会失去意义；
 - 验收方式：跑完用例后 `git status` 里 `history/` 的 mtime 不应变化（该目录本身被 gitignore，看时间戳）。
 
@@ -120,7 +122,7 @@ TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施
 - 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
   把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
 
-**耗时预算**：全量 `unittest discover tests` 本机约 32s（约 1100 个用例）；超过 ~90s 视为回归，
+**耗时预算**：全量 `unittest discover tests` 本机约 60s（约 1200 个用例）；超过 ~120s 视为回归，
 先看是不是有人又在 TUI 用例里逐用例新建 App 或加固定睡眠。
 
 ## 跨平台验证（已删除 POSIX 模拟层）

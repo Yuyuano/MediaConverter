@@ -150,11 +150,12 @@ class TestMediaProbe(unittest.TestCase):
             self.assertIsNone(result)
 
     def test_detect_crop_success(self):
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(
-                returncode=0,
-                stderr='some lines\n[cropdetect @ 0x55] crop=1280:720:0:30\nmore lines'
-            )
+        with patch('subprocess.Popen') as mock_popen:
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = (
+                '', 'some lines\n[cropdetect @ 0x55] crop=1280:720:0:30\nmore lines')
+            mock_popen.return_value = proc
             result = self.probe.detect_crop('test.mp4')
             self.assertEqual(result, {'w': 1280, 'h': 720, 'x': 0, 'y': 30})
 
@@ -164,8 +165,11 @@ class TestMediaProbe(unittest.TestCase):
         self.assertIsNone(result)
 
     def test_extract_thumbnail_success(self):
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0)
+        with patch('subprocess.Popen') as mock_popen:
+            proc = MagicMock()
+            proc.returncode = 0
+            proc.communicate.return_value = ('', '')
+            mock_popen.return_value = proc
             result = self.probe.extract_thumbnail('test.mp4', 'out.jpg')
             self.assertTrue(result)
 

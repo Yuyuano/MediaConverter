@@ -67,12 +67,15 @@ if [ -z "$APP_EXEC_NAME" ]; then
 fi
 chmod +x "$APP_DIR/$APP_EXEC_NAME"
 
-# 版本号：优先环境变量，其次项目里的 APP_VERSION（纯展示用，读不到就 unknown）
-VERSION=${APP_VERSION:-}
-if [ -z "$VERSION" ] && command -v python3 >/dev/null 2>&1; then
+# 版本号唯一来源：core/constants.py（不允许环境变量覆盖，避免产出与 tag 不一致的资产名）
+VERSION=""
+if command -v python3 >/dev/null 2>&1; then
     VERSION=$(cd -- "$REPO_ROOT" && python3 -c 'from core.constants import APP_VERSION; print(APP_VERSION)' 2>/dev/null || true)
 fi
-VERSION=${VERSION:-unknown}
+if [ -z "$VERSION" ]; then
+    echo "[!] 无法从 core/constants.py 读取 APP_VERSION" >&2
+    exit 1
+fi
 
 ARCH=${ARCH:-$(uname -m)}
 
@@ -117,17 +120,26 @@ echo "[*] 构造 AppDir: $APPDIR"
 # onedir 的全部内容平铺进 usr/bin（_internal/ 等按原结构保留）
 cp -a "$APP_DIR/." "$APPDIR/usr/bin/"
 
-# .desktop：以仓库模板为基准，把 Exec 换成真实可执行名
+# .desktop：以仓库模板为基准，把 Exec 换成真实可执行名（保留 %F 以便文件管理器传参）
 DESKTOP_SRC="$SCRIPT_DIR/mediaconverter.desktop"
 DESKTOP_DST="$APPDIR/usr/share/applications/mediaconverter.desktop"
-sed -e "s|^Exec=.*|Exec=$APP_EXEC_NAME|" "$DESKTOP_SRC" > "$DESKTOP_DST"
+sed -e "s|^Exec=.*|Exec=$APP_EXEC_NAME %F|" "$DESKTOP_SRC" > "$DESKTOP_DST"
+# TUI 版本需要终端才能显示界面
+case "$PRODUCT" in
+    *TUI*) sed -i 's|^Terminal=false|Terminal=true|' "$DESKTOP_DST" ;;
+esac
 cp -f "$ICON_PNG" "$APPDIR/usr/share/icons/hicolor/256x256/apps/mediaconverter.png"
 cp -f "$ICON_PNG" "$APPDIR/mediaconverter.png"
 # AppDir 根目录也放一份 .desktop，供 appimagetool 做桌面集成
 cp -f "$DESKTOP_DST" "$APPDIR/mediaconverter.desktop"
 
-# AppRun 软链到可执行文件（AppImage spec 要求 AppRun 在 AppDir 根）
-ln -sfn "usr/bin/$APP_EXEC_NAME" "$APPDIR/AppRun"
+# AppRun 用显式脚本而不是软链：软链依赖源文件的可执行位，产物从 Windows 拷贝
+# 回来或权限位丢失时会直接 "Permission denied"；脚本自己 chmod 后 exec。
+cat > "$APPDIR/AppRun" <<APPRUN_EOF
+#!/bin/sh
+exec "\${APPDIR}/usr/bin/$APP_EXEC_NAME" "\$@"
+APPRUN_EOF
+chmod 755 "$APPDIR/AppRun"
 
 OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.AppImage"
 OUT_PATH="$OUT_DIR/$OUT_NAME"

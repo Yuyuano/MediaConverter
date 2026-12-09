@@ -52,6 +52,26 @@ class TestParamPanel(unittest.TestCase):
         self.assertTrue(panel._preset_btns['faster'].isChecked())
         self.assertFalse(panel._preset_btns['medium'].isChecked())
 
+    def test_apply_options_resets_stale_fields(self):
+        """回放一条"没有裁剪/截取"的记录时，不能沿用上一条记录的参数。"""
+        panel = self._panel('video')
+        panel.apply_options({
+            'width': 1920, 'height': 1080, 'quality': 18,
+            'crop_w': 100, 'crop_h': 80, 'crop_x': 10, 'crop_y': 20,
+            'start_time': '00:01:00', 'trim_duration': '00:00:30',
+            'stream_copy': True,
+        })
+        panel.apply_options({'fps': 30})
+        self.assertEqual(panel.input_resolution.text(), '')
+        self.assertEqual(panel.spin_quality.value(), 23)
+        self.assertFalse(panel._quality_user_set)
+        self.assertEqual(panel.spin_crop_w.value(), 0)
+        self.assertEqual(panel.spin_crop_h.value(), 0)
+        self.assertFalse(panel.check_trim.isChecked())
+        self.assertEqual(panel.input_start.text(), '')
+        self.assertEqual(panel.input_duration.text(), '')
+        self.assertFalse(panel.check_stream_copy.isChecked())
+
     def test_apply_options_image(self):
         panel = self._panel('image')
         panel.apply_options({'quality': 85, 'width': 800, 'height': 600})

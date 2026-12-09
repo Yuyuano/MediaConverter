@@ -375,8 +375,8 @@ class TestPackagingScripts(unittest.TestCase):
         self.assertIn('usr/bin', text)
         self.assertIn('usr/share/icons/hicolor/256x256/apps', text)
         self.assertIn('usr/share/applications', text)
-        self.assertIn('ln -sfn', text)
         self.assertIn('AppRun', text)
+        self.assertIn('chmod 755', text)
         # appimagetool：可用环境变量覆盖，找不到时给下载地址并非 0 退出。
         # 无 FUSE 的 CI / 容器里用 --appimage-extract-and-run 解包运行。
         self.assertIn('APPIMAGETOOL', text)
@@ -390,7 +390,7 @@ class TestPackagingScripts(unittest.TestCase):
         lines = {line.split('=', 1)[0]: line.split('=', 1)[1]
                  for line in text.splitlines()
                  if '=' in line and not line.startswith('[')}
-        self.assertEqual(lines['Exec'], 'MediaConverter')
+        self.assertEqual(lines['Exec'], 'MediaConverter %F')
         self.assertEqual(lines['Icon'], 'mediaconverter')
         self.assertEqual(lines['Categories'], 'AudioVideo;Audio;Video;')
         self.assertEqual(lines['Terminal'], 'false')
