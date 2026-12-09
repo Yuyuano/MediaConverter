@@ -202,15 +202,19 @@ jobs:
 
       - name: 打包产物冒烟（Windows）
         # 真实执行打包出来的 exe：验证 onedir 的 data 文件 / QSS / Textual 资源齐全。
+        # GUI 是 --windowed 子系统，PowerShell 的 & 调用不会等待它结束，必须
+        # Start-Process -Wait 才能拿到真实退出码。
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $env:MC_GUI_SMOKE = '1'
-          & '.\MediaConverter-slim\MediaConverter-slim.exe'
-          if ($LASTEXITCODE -ne 0) { throw "GUI 冒烟失败（退出码 $LASTEXITCODE）" }
+          $gui = Start-Process -FilePath '.\MediaConverter-slim\MediaConverter-slim.exe' `
+            -Wait -PassThru -NoNewWindow
+          if ($gui.ExitCode -ne 0) { throw "GUI 冒烟失败（退出码 $($gui.ExitCode)）" }
           $env:MC_TUI_SMOKE = '1'
-          & '.\MediaConverterTUI-slim\MediaConverterTUI-slim.exe'
-          if ($LASTEXITCODE -ne 0) { throw "TUI 冒烟失败（退出码 $LASTEXITCODE）" }
+          $tui = Start-Process -FilePath '.\MediaConverterTUI-slim\MediaConverterTUI-slim.exe' `
+            -Wait -PassThru -NoNewWindow
+          if ($tui.ExitCode -ne 0) { throw "TUI 冒烟失败（退出码 $($tui.ExitCode)）" }
 
       - name: 上传打包产物（Windows）
         if: runner.os == 'Windows'
