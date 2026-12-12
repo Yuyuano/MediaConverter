@@ -42,6 +42,10 @@ MediaConverter.zip
 # FFmpeg 二进制（通过 build.py 下载/复制）
 ffmpeg/
 
+# 可选的 libmpv 预览运行库（见 libmpv/README.md；只提交说明，不提交二进制）
+libmpv/*
+!libmpv/README.md
+
 # macOS
 .DS_Store
 Thumbs.db

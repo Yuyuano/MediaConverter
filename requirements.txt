@@ -1,2 +1,7 @@
 PyQt6==6.12.1
 textual==8.2.8  # needed by tui.py (TUI); GUI does not import it
+
+# 视频剪辑预览：纯 Python 的 libmpv ctypes 绑定（约 46KB）。
+# 运行库（libmpv-2.dll 等）不随此包分发：缺失时剪辑页自动降级为「无预览但可编辑/导出」，
+# 其它功能完全不受影响；Full 版打包会把 libmpv/ 下的运行库内置。
+python-mpv==1.0.8

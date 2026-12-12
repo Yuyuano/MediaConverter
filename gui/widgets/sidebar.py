@@ -17,14 +17,15 @@ from gui.theme import get_theme
 
 # (索引, key, 图标名, 文案)
 NAV_ITEMS = [
-    (0, "video",   "video",   "视频转换"),
-    (1, "image",   "image",   "图片转换"),
-    (2, "audio",   "audio",   "音频转换"),
-    (3, "history", "history", "历史记录"),
+    (0, "video",   "video",    "视频转换"),
+    (1, "image",   "image",    "图片转换"),
+    (2, "audio",   "audio",    "音频转换"),
+    (3, "edit",    "scissors", "视频剪辑"),
+    (4, "history", "history",  "历史记录"),
 ]
 
 # 分组标题：出现在该索引之前
-_GROUPS = {0: "转换", 3: "记录"}
+_GROUPS = {0: "转换", 3: "剪辑", 4: "记录"}
 
 
 class Sidebar(QWidget):

@@ -5,7 +5,7 @@ v2 变化
 * 主题切换移到侧边栏底部，状态栏只留「状态文本 + 硬件徽标 + 版本」，不再挤三样东西。
 * 状态栏文字改用 QSS 动态属性（level）着色，不再写内联 stylesheet。
 * 新增窗口宽度断点：窄窗口自动折叠导航为图标 rail，并把转换页左右分栏改为上下堆叠。
-* 新增页面切换快捷键 Ctrl+1~4。
+* 新增页面切换快捷键 Ctrl+1~5（转换 ×3、视频剪辑、历史记录）。
 """
 import os
 import logging
@@ -31,6 +31,7 @@ from gui.theme import find_app_icon
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
 from gui.pages.convert_page import ConvertPage
+from gui.pages.edit_page import EditPage
 from gui.dialogs.about_dialog import AboutDialog
 from gui.dialogs.update_dialog import UpdateDialog
 from gui.workers.detect_worker import DetectWorker
@@ -41,6 +42,10 @@ logger = logging.getLogger('MediaConverter')
 
 
 _PAGE_ORDER = ['video', 'image', 'audio']
+
+#: 页面栈索引：0-2 转换页，3 视频剪辑页，4 历史记录
+_EDIT_INDEX = len(_PAGE_ORDER)
+_HISTORY_INDEX = _EDIT_INDEX + 1
 
 # GPUStatus.reason → 状态栏用的简体中文短标签
 _GPU_REASON_SHORT = {
@@ -148,6 +153,11 @@ class MainWindow(QMainWindow):
             self.pages[mt] = page
             self.stack.addWidget(page)
 
+        # 视频剪辑页有独立转换器：与转换页并发时互不干扰（各自 ffmpeg 进程）
+        self._converters['edit'] = MediaConverter()
+        self.edit_page = EditPage(self._converters['edit'])
+        self.stack.addWidget(self.edit_page)
+
         self.history_table = HistoryTable(self._converters['video'].history)
         self.stack.addWidget(self.history_table)
 
@@ -177,6 +187,9 @@ class MainWindow(QMainWindow):
             page.status_message.connect(self._set_status)
             page.conversion_done.connect(self.history_table.refresh)
             page.conversion_done.connect(self._refresh_tray_menu)
+        self.edit_page.status_message.connect(self._set_status)
+        self.edit_page.conversion_done.connect(self.history_table.refresh)
+        self.edit_page.conversion_done.connect(self._refresh_tray_menu)
         self.history_table.replay_requested.connect(self._on_replay)
 
     def _install_shortcuts(self):
@@ -187,7 +200,7 @@ class MainWindow(QMainWindow):
                 sc.setContext(Qt.ShortcutContext.ApplicationShortcut)
                 sc.activated.connect(slot)
 
-        for i in range(4):
+        for i in range(len(_PAGE_ORDER) + 2):
             bind(f"Ctrl+{i + 1}", lambda idx=i: self.sidebar.set_active(idx))
         bind("F1", self._open_about)
 
@@ -219,6 +232,7 @@ class MainWindow(QMainWindow):
         self.sidebar.refresh_icons()
         for page in self.pages.values():
             page.refresh_theme()
+        self.edit_page.refresh_theme()
         self.history_table.refresh_theme()
         self._apply_tray_icons()      # 托盘菜单图标按新主题重新渲染
 
@@ -239,6 +253,7 @@ class MainWindow(QMainWindow):
         stacked = w < D.BP_STACK
         for page in self.pages.values():
             page.set_stacked(stacked)
+        self.edit_page.set_stacked(stacked)
 
     # ══════════════════════════════════════════════════════
     #  硬件检测 / FFmpeg 安装
@@ -253,6 +268,7 @@ class MainWindow(QMainWindow):
     def _on_gpu_detected(self, gpu_type, gpu_name):
         for page in self.pages.values():
             page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
+        self.edit_page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
         if gpu_type:
             self._set_status(f"GPU: {gpu_name}")
         else:
@@ -282,6 +298,7 @@ class MainWindow(QMainWindow):
         # 参数面板同步同一份结论（GPU 复选框 tooltip 展示型号/原因/建议首行）
         for page in self.pages.values():
             page.set_gpu_status(status)
+        self.edit_page.set_gpu_status(status)
 
         # 状态栏徽标：一行结论 + 多行建议
         vendor = _GPU_VENDOR_LABELS.get(hardware_type, hardware_type.upper())
@@ -587,6 +604,7 @@ class MainWindow(QMainWindow):
         current = self.stack.currentWidget()
         candidates = [current] if current is not None else []
         candidates.extend(page for page in self.pages.values() if page is not current)
+        candidates.append(self.edit_page)
         for page in candidates:
             getter = getattr(page, 'last_output_dir', None)
             if not callable(getter):
@@ -619,7 +637,8 @@ class MainWindow(QMainWindow):
 
     def _any_conversion_running(self) -> bool:
         """是否有页面正在转换（托盘「退出」前要确认，避免打断任务）。"""
-        for page in self.pages.values():
+        pages = list(self.pages.values()) + [self.edit_page]
+        for page in pages:
             checker = getattr(page, 'is_converting', None)
             if not callable(checker):
                 continue
@@ -877,9 +896,11 @@ class MainWindow(QMainWindow):
         if page is not None and self.isVisible():
             # WinUI 页面刷新过渡（上滑 24epx + 淡入），见 gui/anim.py
             anim.page_enter(page)
-        if idx < 3:
+        if idx < len(_PAGE_ORDER):
             names = ['视频转换', '图片转换', '音频转换']
             self._set_status(f"当前：{names[idx]}")
+        elif idx == _EDIT_INDEX:
+            self._set_status("当前：视频剪辑")
         else:
             self.history_table.refresh()
             self._set_status("历史记录")
@@ -942,4 +963,5 @@ class MainWindow(QMainWindow):
             pass
         for page in self.pages.values():
             page.cleanup()
+        self.edit_page.cleanup()
         event.accept()

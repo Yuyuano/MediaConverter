@@ -473,6 +473,48 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
     return binaries
 
 
+# ---------------------------------------------------------------- libmpv（视频剪辑预览）
+
+
+#: 可选预览运行库目录：放入 Windows 的 ``libmpv-2.dll``（或 POSIX 的
+#: ``libmpv.so*`` / ``libmpv.dylib``、软件 OpenGL 的 ``opengl32sw.dll``）后，
+#: Full 变体会把它们内置到包根（python-mpv 会在 ``mpv.py`` 同目录查找）。
+LIBMPV_DIR = ROOT / "libmpv"
+
+
+def is_libmpv_binary(path: Path) -> bool:
+    """判断文件是否是随包分发的 mpv 预览运行库
+
+    Args:
+        path: 候选文件
+
+    Returns:
+        bool: ``libmpv*`` 运行库或 ``opengl32sw.dll`` 时为 True
+    """
+    if not path.is_file():
+        return False
+    name = path.name.lower()
+    if name == 'opengl32sw.dll':
+        return True
+    return name.startswith('libmpv')
+
+
+def collect_libmpv_binaries() -> List[Tuple[str, str]]:
+    """收集 ``libmpv/`` 下的预览运行库
+
+    目录不存在 / 为空时返回空列表：**不阻断打包**，运行时剪辑页自动降级为
+    「无预览但可编辑/导出」（Slim 语义）。
+
+    Returns:
+        List[Tuple[str, str]]: (源文件绝对路径, 包内目标目录)；目标固定为
+            ``.``（包根），因为 python-mpv 在 ``mpv.py`` 同目录找 DLL。
+    """
+    if not LIBMPV_DIR.is_dir():
+        return []
+    return [(str(path), '.') for path in sorted(LIBMPV_DIR.iterdir())
+            if is_libmpv_binary(path)]
+
+
 # ---------------------------------------------------------------- PyInstaller
 
 
@@ -538,6 +580,10 @@ def pyinstaller_args(
         bundled = list(binaries) if binaries is not None else collect_binaries(verbose=False)
         for src, dst in bundled:
             args.append(pair_arg('--add-binary', src, dst))
+        if ui == 'gui':
+            # 视频剪辑预览运行库（可选）：缺省不存在时静默跳过
+            for src, dst in collect_libmpv_binaries():
+                args.append(pair_arg('--add-binary', src, dst))
 
     return args
 
@@ -766,6 +812,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for variant in variants:
             print(f"    - {UI_DESCRIPTION[ui]} / {VARIANT_DESCRIPTION[variant]}")
     print("=" * 60)
+    if 'gui' in targets and 'full' in variants:
+        preview_libs = collect_libmpv_binaries()
+        if preview_libs:
+            print("[*] 将内置 libmpv 预览运行库: "
+                  + ', '.join(Path(src).name for src, _dst in preview_libs))
+        else:
+            print("[*] 未找到 libmpv/ 运行库：视频剪辑页预览将自动降级"
+                  "（选区/参数/导出不受影响）")
 
     if args.dry_run:
         for ui in targets:

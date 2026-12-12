@@ -1,0 +1,596 @@
+"""视频剪辑页（gui/pages/edit_page.py）测试（offscreen）。
+
+预览后端一律降级：offscreen 平台没有真实 HWND，本页必须显示中文原因且
+参数编辑 / 导出仍可用；真实 libmpv 播放验证见 ``scripts/mpv_smoke.py``。
+"""
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(Path(__file__).parent))
+
+from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtGui import QKeySequence, QShortcut  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+from core.options import ConvertOptions  # noqa: E402
+from gui import anim  # noqa: E402
+from gui import design as D  # noqa: E402
+from gui.pages.edit_page import EditPage  # noqa: E402
+from gui.widgets.responsive import FieldRow  # noqa: E402
+from isolation import temp_data_root  # noqa: E402
+
+
+class _StubConverter:
+    def __init__(self):
+        self.ffmpeg_path = '/usr/bin/ffmpeg'
+        self.ffprobe_path = '/usr/bin/ffprobe'
+        self.history = MagicMock()
+        self.cleanup = MagicMock()
+        self.register_process = MagicMock()
+        self.unregister_process = MagicMock()
+        self.build_command = MagicMock(
+            return_value=['ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4'])
+
+    def get_default_opts(self, fmt, media_type='video'):
+        return ConvertOptions(quality=23, preset='medium')
+
+    def get_keyframes(self, path):
+        return []
+
+
+class _Base(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.app = QApplication.instance() or QApplication([])
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-editpage-')
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        # 关闭动效：进度条 / 折叠动画会让断言依赖事件循环时序
+        anim.set_motion_enabled(False)
+        self.addCleanup(anim.set_motion_enabled, None)
+        self.converter = _StubConverter()
+        self.page = EditPage(self.converter)
+        self.addCleanup(self._destroy)
+        # 不启动真实后台线程（雪碧图 / 关键帧探测在别处单独覆盖）
+        self.page._start_timeline_workers = MagicMock()
+
+    def _destroy(self):
+        try:
+            self.page._preview_timer.stop()
+            self.page._play_timer.stop()
+            self.page.deleteLater()
+        except RuntimeError:
+            pass
+
+    # ── 辅助 ──
+    def _load(self, duration=30.0):
+        self.page._media_path = str(self.dir / 'clip.mp4')
+        self.page._on_info_ready(self.page._media_path,
+                                 {'valid': True, 'duration': duration})
+        self.page._preview_timer.stop()
+
+    def _set_cuts(self, start, end):
+        self.page._set_cut_value('start', start)
+        self.page._set_cut_value('end', end)
+
+    def _shortcut_keys(self):
+        return {shortcut.key().toString()
+                for shortcut in self.page.findChildren(QShortcut)}
+
+
+class TestConstruction(_Base):
+
+    def test_widgets_and_defaults(self):
+        self.assertIsNotNone(self.page.timeline)
+        self.assertIsNotNone(self.page.progress_panel)
+        self.assertFalse(self.page.btn_play.isEnabled(),
+                         '未加载视频时播放按钮应禁用')
+        self.assertEqual(self.page._format(), 'mp4')
+        self.assertEqual(self.page.combo_format.findData('mkv') > -1, True)
+        self.assertEqual(self.page._model.start, 0.0)
+        self.assertIsNone(self.page._model.end)
+
+    def test_shortcuts_registered(self):
+        keys = self._shortcut_keys()
+        for sequence in ('Ctrl+O', 'Ctrl+E', 'Ctrl+P', 'Space',
+                         'Left', 'Right', 'Shift+Left', 'Shift+Right',
+                         'Alt+I', 'Alt+O'):
+            self.assertIn(QKeySequence(sequence).toString(), keys, sequence)
+        # 方向键必须只作用于时间轴（否则会抢走时间码输入框的光标移动）
+        for shortcut in self.page.findChildren(QShortcut):
+            if shortcut.key().toString() in ('Left', 'Right', 'Shift+Left',
+                                             'Shift+Right'):
+                self.assertEqual(shortcut.context(),
+                                 Qt.ShortcutContext.WidgetWithChildrenShortcut)
+                self.assertIs(shortcut.parent(), self.page.timeline)
+
+    def test_stacked_orientation(self):
+        self.page.set_stacked(True)
+        self.assertEqual(self.page.top_splitter.orientation(),
+                         Qt.Orientation.Vertical)
+        self.page.set_stacked(False)
+        self.assertEqual(self.page.top_splitter.orientation(),
+                         Qt.Orientation.Horizontal)
+
+    def test_pool_column_has_room_for_file_names(self):
+        """视频池默认分栏要放得下中文文件名 + 时长/分辨率信息。"""
+        self.assertGreater(D.POOL_DEFAULT_W, D.POOL_MIN_W)
+        self.assertGreaterEqual(D.POOL_MIN_W, 260)
+        self.assertEqual(self.page.media_pool.minimumWidth(), D.POOL_MIN_W)
+        self.page.resize(1069, 760)
+        self.page.show()
+        QApplication.processEvents()
+        self.page.resize(1069, 760)
+        QApplication.processEvents()
+        pool_width = self.page.bottom_splitter.sizes()[0]
+        self.assertGreaterEqual(pool_width, D.POOL_DEFAULT_W,
+                                f'视频池分栏只有 {pool_width}px，文件名会被省略')
+
+    def test_gpu_available(self):
+        self.assertFalse(self.page.check_gpu.isEnabled())
+        self.page.set_gpu_available(True, 'RTX 4090', 'nvidia')
+        self.assertTrue(self.page.check_gpu.isEnabled())
+        self.assertIn('RTX 4090', self.page.check_gpu.toolTip())
+
+
+class TestMediaLoading(_Base):
+
+    def test_info_ready_populates_model_and_timeline(self):
+        self._load(30.0)
+        self.assertEqual(self.page._duration, 30.0)
+        self.assertEqual(self.page.timeline.duration, 30.0)
+        self.assertEqual(self.page.timeline.selection, (0.0, 30.0))
+        self.assertEqual(self.page._model.end, 30.0)
+        self.assertEqual(self.page.label_duration.text(), '/ 00:00:30.000')
+
+    def test_preview_degrades_without_native_window(self):
+        self._load(30.0)
+        self.assertIsNone(self.page._pipeline)
+        text = self.page.preview_placeholder.text()
+        self.assertTrue('offscreen' in text.lower() or '无界面' in text)
+        self.assertIn('导出', text)
+
+    def test_invalid_info_shows_reason(self):
+        self.page._media_path = str(self.dir / 'broken.mp4')
+        self.page._on_info_ready(self.page._media_path, {})
+        self.assertIn('无法读取视频信息', self.page.preview_placeholder.text())
+
+    def test_open_file_starts_info_worker(self):
+        worker = MagicMock(name='InfoWorker')
+        with patch('gui.pages.edit_page.InfoWorker', return_value=worker):
+            self.page.open_file(str(self.dir / 'movie.mp4'))
+        worker.start.assert_called_once()
+        self.assertEqual(self.page._media_path, str(self.dir / 'movie.mp4'))
+        self.assertIn('movie.mp4', self.page.label_media.text())
+
+    def test_export_preview_mentions_output_file(self):
+        self._load(30.0)
+        self.page._update_export_preview()
+        self.assertIn('clip_edited.mp4', self.page.label_output_preview.text())
+
+
+class TestModelSync(_Base):
+
+    def test_picture_controls_update_model(self):
+        self._load(30.0)
+        self.page.spin_crop_x.setValue(100)
+        self.page.spin_crop_y.setValue(50)
+        self.page.spin_crop_w.setValue(400)
+        self.page.spin_crop_h.setValue(200)
+        self.page.combo_rotate.setCurrentIndex(1)   # 90°
+        self.page.check_flip_h.setChecked(True)
+        self.page.spin_width.setValue(1280)
+        self.page.spin_height.setValue(720)
+        self.page._preview_timer.stop()
+        model = self.page._model
+        self.assertEqual(model.crop(), (400, 200, 100, 50))
+        self.assertEqual(model.rotate, 90)
+        self.assertTrue(model.flip_h)
+        self.assertEqual((model.width, model.height), (1280, 720))
+
+    def test_range_changed_updates_model_and_inputs(self):
+        self._load(30.0)
+        self.page.timeline.range_changed.emit(5.0, 20.0)
+        self.page._preview_timer.stop()
+        self.assertEqual(self.page._model.start, 5.0)
+        self.assertEqual(self.page._model.end, 20.0)
+        self.assertEqual(self.page.input_start.text(), '00:00:05.000')
+        self.assertEqual(self.page.input_end.text(), '00:00:20.000')
+        self.assertIn('15.000', self.page.label_selection.text())
+
+    def test_edit_timecodes(self):
+        self._load(30.0)
+        self.page.input_start.setText('00:00:12.500')
+        self.page._on_start_edited()
+        self.assertEqual(self.page._model.start, 12.5)
+        self.page.input_end.setText('00:00:20')
+        self.page._on_end_edited()
+        self.assertEqual(self.page._model.end, 20.0)
+        self.page._preview_timer.stop()
+
+    def test_invalid_timecode_reverts(self):
+        self._load(30.0)
+        self.page.input_start.setText('not-a-time')
+        self.page._on_start_edited()
+        self.assertEqual(self.page._model.start, 0.0)
+        self.assertEqual(self.page.input_start.text(), '00:00:00.000')
+
+
+class TestExport(_Base):
+
+    def test_export_options_map_selection_and_transforms(self):
+        self._load(30.0)
+        self._set_cuts(10.0, 20.0)
+        self.page.spin_crop_w.setValue(400)
+        self.page.spin_crop_h.setValue(200)
+        self.page.spin_crop_x.setValue(10)
+        self.page.spin_crop_y.setValue(20)
+        self.page.combo_rotate.setCurrentIndex(2)   # 180°
+        self.page._preview_timer.stop()
+        opts = self.page._build_export_options()
+        self.assertEqual(opts.start_time, '00:00:10.000')
+        self.assertEqual(opts.trim_duration, '00:00:10.000')
+        self.assertEqual((opts.crop_w, opts.crop_h), (400, 200))
+        self.assertEqual((opts.crop_x, opts.crop_y), (10, 20))
+        self.assertEqual(opts.rotate, 180)
+        self.assertEqual(opts.quality, 23, '应合入格式基线质量')
+
+    def test_stream_copy_sets_option(self):
+        self._load(30.0)
+        self._set_cuts(0.0, 10.0)
+        self.page.check_stream_copy.setChecked(True)
+        self.page._preview_timer.stop()
+        self.assertTrue(self.page._build_export_options().stream_copy)
+
+    def test_stream_copy_rejects_non_keyframe_cut(self):
+        self._load(30.0)
+        self.page._keyframes = [0.0, 2.0, 4.0, 6.0]
+        self._set_cuts(1.0, 4.0)
+        self.page.check_stream_copy.setChecked(True)
+        self.assertFalse(self.page._stream_copy_cut_ok())
+        self.assertIn('关键帧', self.page.label_stream_copy.text())
+        self.page._start_export = MagicMock()
+        with patch('gui.pages.edit_page.QMessageBox.warning') as warning:
+            self.page._on_export()
+        warning.assert_called_once()
+        self.page._start_export.assert_not_called()
+
+    def test_stream_copy_accepts_keyframe_cut(self):
+        self._load(30.0)
+        self.page._keyframes = [0.0, 2.0, 4.0, 6.0]
+        self._set_cuts(2.0, 6.0)
+        self.page.check_stream_copy.setChecked(True)
+        self.assertTrue(self.page._stream_copy_cut_ok())
+        self.page._start_export = MagicMock()
+        self.page._on_export()
+        self.page._start_export.assert_called_once()
+        output = self.page._start_export.call_args.args[0]
+        self.assertTrue(output.endswith('clip_edited.mp4'))
+
+    def test_invalid_model_blocks_export(self):
+        self._load(30.0)
+        self.page._set_cut_value('start', 20.0)
+        self.page._set_cut_value('end', 20.0)
+        self.page._model.end = 10.0        # 非法：出点早于入点
+        self.page._start_export = MagicMock()
+        with patch('gui.pages.edit_page.QMessageBox.warning') as warning:
+            self.page._on_export()
+        warning.assert_called_once()
+        self.page._start_export.assert_not_called()
+
+    def test_export_done_updates_state(self):
+        self._load(30.0)
+        done = []
+        self.page.conversion_done.connect(lambda: done.append(True))
+        self.page._on_export_done(True, str(self.dir / 'out' / 'clip_edited.mp4'))
+        self.assertEqual(done, [True])
+        self.assertFalse(self.page.btn_open_out.isHidden())
+        self.assertEqual(self.page.last_output_dir(), str(self.dir / 'out'))
+        self.assertEqual(self.page.progress_panel.progress_bar.value(), 100)
+
+    def test_preview_command_requires_media(self):
+        with patch('gui.pages.edit_page.QMessageBox.warning') as warning:
+            self.page._on_preview_command()
+        warning.assert_called_once()
+
+
+class TestResponsiveLayout(_Base):
+    """右侧参数栏必须随窗口宽度自适应：不出现水平滚动条、不裁切控件"""
+
+    def _layout(self, width: int, height: int = 760):
+        self.page.resize(width, height)
+        self.page.show()
+        QApplication.processEvents()
+        # 再 resize 一次：首次 show 时 splitter 还按 sizeHint 分配宽度，
+        # 第二次才能拿到「窗口变化后」的真实分栏尺寸
+        self.page.resize(width, height)
+        QApplication.processEvents()
+        return self.page.params_scroll
+
+    def test_params_column_is_vertical_scroll_only(self):
+        scroll = self._layout(1069)
+        content = scroll.widget()
+        self.assertFalse(scroll.horizontalScrollBar().isVisible())
+        self.assertLessEqual(content.minimumSizeHint().width(),
+                             scroll.viewport().width())
+        self.assertGreaterEqual(scroll.width(), D.EDIT_PARAMS_MIN_W)
+
+    def test_params_column_fits_at_narrow_page(self):
+        scroll = self._layout(760)
+        content = scroll.widget()
+        self.assertFalse(scroll.horizontalScrollBar().isVisible())
+        self.assertLessEqual(content.minimumSizeHint().width(),
+                             scroll.viewport().width())
+
+    def test_visible_field_rows_are_not_clipped(self):
+        scroll = self._layout(1069)
+        content = scroll.widget()
+        rows = [row for row in content.findChildren(FieldRow)
+                if row.isVisible()]
+        self.assertGreaterEqual(len(rows), 4)
+        for row in rows:
+            for field in (row._label, *row._fields):
+                if not field.isVisible():
+                    continue
+                self.assertLessEqual(
+                    field.geometry().right(), row.width() + 1,
+                    f'{type(field).__name__} 在 FieldRow 内被裁切: '
+                    f'{field.geometry()} vs {row.width()}')
+
+    def test_preview_controls_wrap_on_narrow_page(self):
+        self._layout(1069)
+        expanded = self.page.preview_controls.is_stacked()
+        self.page.resize(760, 760)
+        QApplication.processEvents()
+        self.assertTrue(self.page.preview_controls.is_stacked(),
+                        '窄页面下预览控制条必须换行，而不是把按钮压扁')
+        del expanded
+
+    def test_analysis_buttons_wrap_into_grid(self):
+        self._layout(1069)
+        buttons = self.page.advanced._analysis_buttons
+        self.assertEqual(len(buttons), 6)
+        tops = {button.geometry().top() for button in buttons}
+        self.assertGreaterEqual(len(tops), 2, '6 个分析按钮必须折成多行')
+        for button in buttons:
+            self.assertTrue(button.isVisible())
+            self.assertLessEqual(button.geometry().right(),
+                                 self.page.advanced.width() + 1)
+
+
+class TestMultiClip(_Base):
+    """多段序列：视频池 → 拖入时间轴 → 多段导出"""
+
+    def _add_clip(self, name: str, duration: float, width: int = 1280,
+                  height: int = 720, fps: float = 30.0, audio: bool = True):
+        path = str(self.dir / name)
+        Path(path).write_bytes(b'x')      # 只用于 os.path.isfile 校验
+        self.page._pool_info[path] = {
+            'valid': True, 'duration': duration, 'width': width,
+            'height': height, 'fps': fps,
+            'audio_codec': 'aac' if audio else '',
+        }
+        self.page.media_pool.add_paths([path])
+        self.assertTrue(self.page._append_clip(path), name)
+        return path
+
+    def test_drop_adds_clip_to_timeline(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        self.assertEqual(len(self.page._sequence.clips), 2)
+        self.assertEqual(len(self.page.timeline.clips), 2)
+        self.assertAlmostEqual(self.page.timeline.duration, 15.0)
+        self.assertEqual(self.page._selected, 1)
+
+    def test_import_fills_pool_without_timeline(self):
+        worker = MagicMock(name='InfoWorker')
+        with patch('gui.pages.edit_page.InfoWorker', return_value=worker):
+            paths = [str(self.dir / 'one.mp4'), str(self.dir / 'two.mp4')]
+            for path in paths:
+                Path(path).write_bytes(b'x')
+            self.page._import_files(paths)
+        self.assertEqual(self.page.media_pool.count(), 2)
+        self.assertEqual(len(self.page._sequence.clips), 0)
+        self.assertEqual(worker.start.call_count, 2)
+
+    def test_drop_inserts_at_requested_index(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        third = str(self.dir / 'c.mp4')
+        Path(third).write_bytes(b'x')
+        self.page._pool_info[third] = {
+            'valid': True, 'duration': 3.0, 'width': 1280,
+            'height': 720, 'fps': 30.0, 'audio_codec': 'aac',
+        }
+        self.page.media_pool.add_paths([third])
+        self.page._on_clip_dropped(third, 0)
+        sources = [clip.source for clip in self.page._sequence.clips]
+        self.assertEqual(sources, [third, first, second])
+
+    def test_remove_selected_clip(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        self.page._remove_selected_clip()
+        self.assertEqual(len(self.page._sequence.clips), 1)
+        self.assertEqual(self.page._selected, 0)
+        self.assertAlmostEqual(self.page.timeline.duration, 10.0)
+
+    def test_multi_clip_disables_stream_copy_and_advanced(self):
+        self._add_clip('a.mp4', 10.0)
+        self.assertEqual(self.page.check_stream_copy.isEnabled(), True)
+        self._add_clip('b.mp4', 5.0)
+        self.assertFalse(self.page.check_stream_copy.isEnabled())
+        self.assertFalse(self.page.advanced_card.isEnabled())
+
+    def test_multi_export_uses_sequence_plan(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        plan = MagicMock(name='ExportPlan')
+        plan.cmd = ['ffmpeg', '-i', 'a', '-i', 'b', 'out.mp4']
+        self.page._start_export_plan = MagicMock()
+        with patch('gui.pages.edit_page.build_sequence_plan',
+                   return_value=plan) as build:
+            self.page._on_export()
+        build.assert_called_once()
+        clips = build.call_args.args[1]
+        self.assertEqual(len(clips), 2)
+        self.page._start_export_plan.assert_called_once_with(plan)
+
+    def test_multi_export_rejects_advanced_effects(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        self.page.advanced.spin_speed.setValue(1.5)
+        self.page._preview_timer.stop()
+        self.page._start_export_plan = MagicMock()
+        with patch('gui.pages.edit_page.QMessageBox.warning') as warning:
+            self.page._on_export()
+        warning.assert_called_once()
+        self.page._start_export_plan.assert_not_called()
+
+    def test_single_clip_still_uses_convert_path(self):
+        self._add_clip('a.mp4', 10.0)
+        self.page._start_export = MagicMock()
+        self.page._on_export()
+        self.page._start_export.assert_called_once()
+        output = self.page._start_export.call_args.args[0]
+        self.assertTrue(output.endswith('a_edited.mp4'))
+
+    def test_in_out_panel_applies_to_selected_clip(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        self.page._set_cut_value('end', 3.0)
+        clip = self.page._sequence.clips[self.page._selected]
+        self.assertAlmostEqual(clip.end, 3.0)
+        self.assertAlmostEqual(self.page.timeline.selection[1],
+                              self.page._clip_offset(1) + 3.0)
+
+
+class TestCleanup(_Base):
+
+    def test_cleanup_closes_player_and_removes_sprites(self):
+        self._load(30.0)
+        fake_pipeline = MagicMock()
+        self.page._pipeline = fake_pipeline
+        with temp_data_root() as root:
+            sprites = Path(root) / 'tmp' / 'sprites' / 'x'
+            sprites.mkdir(parents=True)
+            (sprites / 'a.jpg').write_bytes(b'x')
+            self.page._sprites_root = str(sprites)
+            self.page.cleanup()
+            self.assertFalse(sprites.exists())
+        fake_pipeline.close.assert_called_once()
+        self.assertIsNone(self.page._pipeline)
+
+
+class TestAdvancedFeatures(_Base):
+
+    def test_advanced_values_sync_to_model(self):
+        self._load(30.0)
+        self.page.advanced.spin_speed.setValue(1.5)
+        self.page.advanced.check_loudnorm.setChecked(True)
+        self.page.advanced.check_silence_remove.setChecked(True)
+        self.page.advanced.edit_watermark_text.setText('水印')
+        self.page.advanced.spin_segment.setValue(60)
+        self.page._preview_timer.stop()
+        model = self.page._model
+        self.assertAlmostEqual(model.speed, 1.5)
+        self.assertTrue(model.loudnorm)
+        self.assertTrue(model.silence_remove)
+        self.assertEqual(model.watermark_text, '水印')
+        self.assertEqual(model.segment_seconds, 60)
+        self.assertIn('分段', self.page.label_output_preview.text())
+
+    def test_streams_fill_track_combos(self):
+        self._load(30.0)
+        streams = [
+            {'index': 0, 'type': 'video', 'codec': 'h264'},
+            {'index': 1, 'type': 'audio', 'codec': 'aac', 'language': 'chi'},
+            {'index': 2, 'type': 'audio', 'codec': 'aac', 'language': 'eng'},
+            {'index': 3, 'type': 'subtitle', 'codec': 'subrip', 'language': 'chi'},
+        ]
+        self.page._on_streams_ready(self.page._media_path, streams)
+        self.assertEqual(self.page.advanced.combo_audio_track.count(), 3)
+        self.assertEqual(self.page.advanced.combo_subtitle_track.count(), 2)
+        self.assertEqual(
+            self.page.advanced.combo_audio_track.itemData(2), 1)
+
+    def test_keyframes_fill_panel_list(self):
+        self._load(30.0)
+        self.page._on_keyframes_ready(self.page._media_path, [0.0, 2.0, 4.0])
+        self.assertEqual(self.page.advanced.list_keyframes.count(), 3)
+        self.assertEqual(len(self.page._keyframes), 3)
+
+    def test_auto_trim_applies_cuts(self):
+        self._load(30.0)
+        self.page._on_analysis_done('auto_trim', (1.5, 20.0), '报告')
+        self.page._preview_timer.stop()
+        self.assertAlmostEqual(self.page._model.start, 1.5)
+        self.assertAlmostEqual(self.page._model.end, 20.0)
+        self.assertEqual(self.page.input_start.text(), '00:00:01.500')
+
+    def test_analysis_request_starts_worker(self):
+        self._load(30.0)
+        worker = MagicMock(name='AnalysisWorker')
+        with patch('gui.pages.edit_page.AnalysisWorker', return_value=worker):
+            self.page._on_analysis_requested('black')
+        worker.start.assert_called_once()
+        self.assertFalse(self.page.advanced._analysis_buttons[0].isEnabled())
+
+    def test_export_advanced_uses_plan(self):
+        self._load(30.0)
+        self.page.advanced.spin_speed.setValue(2.0)
+        plan = MagicMock()
+        plan.cmd = ['ffmpeg', '-i', 'in', 'out']
+        with patch('gui.pages.edit_page.build_export_plan',
+                   return_value=plan) as build:
+            self.page._start_export_plan = MagicMock()
+            with patch('gui.pages.edit_page.QMessageBox.warning') as warning:
+                self.page._on_export()
+        build.assert_called_once()
+        warning.assert_not_called()
+        self.page._start_export_plan.assert_called_once_with(plan)
+
+    def test_zoom_slider_and_fit(self):
+        self._load(30.0)
+        before = self.page.timeline.px_per_sec
+        self.page._on_zoom_slider(90)
+        self.assertGreater(self.page.timeline.px_per_sec, before)
+        self.page._on_timeline_zoom_changed(self.page.timeline.px_per_sec)
+        self.assertGreaterEqual(self.page.slider_zoom.value(), 0)
+        self.assertNotEqual(self.page.label_zoom.text(), '—')
+        self.page.timeline.fit_to_width()
+        self.assertGreaterEqual(self.page.slider_zoom.value(), 0)
+
+    def test_segments_done_reports_count(self):
+        self._load(30.0)
+        messages = []
+        self.page.status_message.connect(messages.append)
+        self.page._last_segments = [str(self.dir / 'a_part_000.mp4'),
+                                    str(self.dir / 'a_part_001.mp4')]
+        self.page._on_export_done(True, '')
+        self.assertTrue(any('2 段' in message for message in messages), messages)
+        self.assertEqual(self.page._last_output, self.page._last_segments[0])
+
+    def test_cleanup_stops_analysis(self):
+        self._load(30.0)
+        worker = MagicMock(name='AnalysisWorker')
+        worker.isRunning.return_value = True
+        worker.wait.return_value = True
+        self.page._analysis_worker = worker
+        self.page.cleanup()
+        worker.cancel.assert_called_once()
+        self.assertIsNone(self.page._analysis_worker)
+
+
+if __name__ == '__main__':
+    unittest.main()

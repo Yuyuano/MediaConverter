@@ -279,7 +279,7 @@ class SystemDirsTest(unittest.TestCase):
 
 
 class BuildHelpersTest(unittest.TestCase):
-    """打包 / 命令回显 / concat 转义辅助函数"""
+    """打包 / 命令回显辅助函数"""
 
     def test_app_executable(self):
         with patch.object(pc, 'EXE_SUFFIX', '.exe'):
@@ -298,19 +298,6 @@ class BuildHelpersTest(unittest.TestCase):
     def test_shell_join_posix(self):
         with patch.object(pc, 'IS_WINDOWS', False):
             self.assertEqual(pc.shell_join(['ffmpeg', '-i', 'a b.mp4']), "ffmpeg -i 'a b.mp4'")
-
-    def test_escape_concat_path_windows(self):
-        with patch.object(pc, 'IS_WINDOWS', True):
-            self.assertEqual(pc.escape_concat_path(r'C:\a\b.mp4'), r'C:\\a\\b.mp4')
-            self.assertEqual(pc.escape_concat_path("C:/a's.mp4"), "C:/a'\\''s.mp4")
-
-    def test_escape_concat_path_posix_keeps_backslash(self):
-        with patch.object(pc, 'IS_WINDOWS', False):
-            self.assertEqual(pc.escape_concat_path(r'/home/a\b.mp4'), r'/home/a\b.mp4')
-            self.assertEqual(pc.escape_concat_path("/home/a'b.mp4"), "/home/a'\\''b.mp4")
-
-    def test_escape_concat_path_strips_newlines(self):
-        self.assertEqual(pc.escape_concat_path('/tmp/a\nb.mp4'), '/tmp/a_b.mp4')
 
 
 class LanguageTest(unittest.TestCase):

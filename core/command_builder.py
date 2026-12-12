@@ -53,6 +53,65 @@ _GPU_CODEC_FAMILIES = (
 )
 
 
+def build_transform_filters(opts: ConvertOptions) -> List[str]:
+    """裁剪/旋转/翻转滤镜（裁剪基于原始分辨率，必须置于旋转与 scale 之前）。
+
+    模块级纯函数：**预览（mpv vf）与导出（FFmpeg -vf）共用同一份实现**，
+    保证「所见即所得」。``gui/pages/edit_page.py`` 与 ``core/edit.py``
+    不得另写一套裁剪/旋转/翻转逻辑。
+
+    Args:
+        opts: 转换选项（读取 crop_* / rotate / flip_h / flip_v）
+
+    Returns:
+        List[str]: 滤镜片段，顺序固定为 crop → transpose → hflip → vflip
+    """
+    filters = []
+    if opts.crop_w and opts.crop_h:
+        x = opts.crop_x or 0
+        y = opts.crop_y or 0
+        filters.append(f"crop={opts.crop_w}:{opts.crop_h}:{x}:{y}")
+    if opts.rotate == 90 or opts.rotate == 180 or opts.rotate == 270:
+        if opts.rotate == 90:
+            filters.append("transpose=1")
+        elif opts.rotate == 270:
+            filters.append("transpose=2")
+        else:
+            filters.append("transpose=2,transpose=2")
+    if opts.flip_h:
+        filters.append("hflip")
+    if opts.flip_v:
+        filters.append("vflip")
+    return filters
+
+
+def build_filter_chain(opts: ConvertOptions) -> List[str]:
+    """完整滤镜链：crop → transpose → flip → scale → fps（不含 VAAPI 上传）。
+
+    预览层直接把返回值拼成 mpv 的 ``vf`` 字符串；导出层在末尾追加
+    ``format=nv12,hwupload``（VAAPI）后作为 ``-vf`` 参数。
+
+    Args:
+        opts: 转换选项
+
+    Returns:
+        List[str]: 滤镜片段列表（可能为空）
+    """
+    filters = build_transform_filters(opts)
+    if opts.width or opts.height:
+        w = opts.width or -1
+        h = opts.height or -1
+        if w == -1:
+            filters.append(f"scale=-1:{h}")
+        elif h == -1:
+            filters.append(f"scale={w}:-1")
+        else:
+            filters.append(f"scale={w}:{h}")
+    if opts.fps:
+        filters.append(f"fps={opts.fps}")
+    return filters
+
+
 class CommandBuilder:
     """构建 FFmpeg 命令行参数（无状态，从 FFmpegManager 读取 GPU 状态）"""
 
@@ -64,24 +123,8 @@ class CommandBuilder:
         return self._mgr.gpu_type
 
     def _build_transform_filters(self, opts: ConvertOptions) -> List[str]:
-        """裁剪/旋转/翻转滤镜（裁剪基于原始分辨率，必须置于旋转与 scale 之前）。"""
-        filters = []
-        if opts.crop_w and opts.crop_h:
-            x = opts.crop_x or 0
-            y = opts.crop_y or 0
-            filters.append(f"crop={opts.crop_w}:{opts.crop_h}:{x}:{y}")
-        if opts.rotate == 90 or opts.rotate == 180 or opts.rotate == 270:
-            if opts.rotate == 90:
-                filters.append("transpose=1")
-            elif opts.rotate == 270:
-                filters.append("transpose=2")
-            else:
-                filters.append("transpose=2,transpose=2")
-        if opts.flip_h:
-            filters.append("hflip")
-        if opts.flip_v:
-            filters.append("vflip")
-        return filters
+        """裁剪/旋转/翻转滤镜（模块级 :func:`build_transform_filters` 的委托）"""
+        return build_transform_filters(opts)
 
     def _vaapi_upload_filters(self) -> List[str]:
         """
@@ -108,18 +151,7 @@ class CommandBuilder:
         Returns:
             List[str]: ``['-vf', ...]`` 或空列表
         """
-        filters = self._build_transform_filters(opts)
-        if opts.width or opts.height:
-            w = opts.width or -1
-            h = opts.height or -1
-            if w == -1:
-                filters.append(f"scale=-1:{h}")
-            elif h == -1:
-                filters.append(f"scale={w}:-1")
-            else:
-                filters.append(f"scale={w}:{h}")
-        if opts.fps:
-            filters.append(f"fps={opts.fps}")
+        filters = build_filter_chain(opts)
         if upload:
             filters.extend(self._vaapi_upload_filters())
         if filters:

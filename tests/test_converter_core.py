@@ -30,7 +30,7 @@ def tearDownModule():
 class TestMediaConverterDelegation(unittest.TestCase):
     """converter → CommandBuilder / ProgressParser 的委托包装
 
-    具体逻辑（滤镜拼接、GPU 编码器选择、进度解析）在 test_command_builder.py
+    具体逻辑（滤镜链构建、GPU 编码器选择、进度解析）在 test_command_builder.py
     与 test_progress_parser.py 里逐条覆盖；这里只钉「包装确实转发了参数」，
     防止抽取子模块后某一层漏接线（曾经有过一次）。
     """
@@ -486,48 +486,6 @@ class TestMediaConverterExtractThumbnail(unittest.TestCase):
         mock_popen.return_value = proc
         result = self.conv.extract_thumbnail('in.mp4', 'out.jpg')
         self.assertFalse(result)
-
-
-class TestMediaConverterConcatVideos(unittest.TestCase):
-
-    def setUp(self):
-        self.conv = MediaConverter()
-        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
-        self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
-        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-concat-')
-        self.addCleanup(self._tmp.cleanup)
-        self.workdir = Path(self._tmp.name)
-        self.a = self.workdir / 'a.mp4'
-        self.b = self.workdir / 'b.mp4'
-        self.a.write_bytes(b'a' * 128)
-        self.b.write_bytes(b'b' * 128)
-        self.out = self.workdir / 'out.mp4'
-
-    def test_concat_too_few_files(self):
-        result = self.conv.concat_videos([str(self.a)], str(self.out))
-        self.assertFalse(result)
-
-    def test_concat_rejects_output_equal_to_input(self):
-        """输出 == 输入时必须拒绝：FFmpeg 看不到清单里的路径，-y 会截断源视频。"""
-        result = self.conv.concat_videos([str(self.a), str(self.b)], str(self.a))
-        self.assertFalse(result)
-
-    @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('core.converter.MediaConverter.get_file_summary')
-    def test_concat_success(self, mock_summary, mock_run):
-        mock_summary.return_value = {'duration': 10.0, 'valid': True}
-        result = self.conv.concat_videos([str(self.a), str(self.b)], str(self.out))
-        self.assertTrue(result)
-        mock_run.assert_called_once()
-
-    @patch('core.converter.MediaConverter._run_ffmpeg', return_value=True)
-    @patch('core.converter.MediaConverter.get_file_summary')
-    def test_concat_computes_total_duration(self, mock_summary, mock_run):
-        mock_summary.return_value = {'duration': 15.5, 'valid': True}
-        self.conv.concat_videos([str(self.a), str(self.b)], str(self.out))
-        call_args = mock_run.call_args
-        opts = call_args[0][4]
-        self.assertEqual(opts.trim_duration, '31.0')
 
 
 class TestMediaConverterConvertErrorPaths(unittest.TestCase):

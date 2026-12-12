@@ -95,7 +95,7 @@ class FakeConverter:
         return ConvertOptions()
 
     def build_command(self, *args, **kwargs):
-        """假 FFmpeg 命令（预览用例断言拼接结果）"""
+        """假 FFmpeg 命令（预览用例断言命令回显）"""
         return ['ffmpeg', '-i', 'in.mp4', 'out.mkv']
 
     def convert(self, *args, **kwargs):

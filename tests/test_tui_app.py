@@ -52,7 +52,6 @@ from tui import log_bridge  # noqa: E402
 from tui.app import (  # noqa: E402
     BatchModal,
     CommandModal,
-    ConcatModal,
     InstallFFmpegModal,
     MediaConverterTUI,
     OverwriteModal,
@@ -178,7 +177,7 @@ async def _reset_shared_app(session, profile: str = 'default') -> None:
         changed = True
     if len(app.workers):
         await app.workers.wait_for_complete()
-    # 用例可能替换掉的实例方法（test_concat_modal_opens_and_validates 换过 push_screen）
+    # 用例可能替换掉的实例方法（模态用例换过 push_screen）
     app.push_screen = session.push_screen
     app.exit = session.exit
     app._exit = False
@@ -999,7 +998,7 @@ class TestTuiPlatformBranches(_TuiCase):
 
 
 class TestTuiNewFeatures(_TuiCase):
-    """主题切换 / 历史回放 / 队列暂停恢复 / 视频拼接入口 / GPU 高级参数。"""
+    """主题切换 / 历史回放 / 队列暂停恢复 / GPU 高级参数。"""
 
     async def test_theme_toggle_persists_and_switches(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1076,28 +1075,6 @@ class TestTuiNewFeatures(_TuiCase):
             app._mode = None
             app._batch_queue = None
 
-    async def test_concat_modal_opens_and_validates(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            first = Path(tmp) / 'a.mp4'
-            second = Path(tmp) / 'b.mp4'
-            first.write_bytes(b'')
-            second.write_bytes(b'')
-            async with _app() as (app, pilot, _converter):
-                app.action_concat()
-                await wait_until(pilot, lambda: isinstance(app.screen, ConcatModal))
-                modal = app.screen
-                await wait_until(pilot, lambda: modal.query_one('#concat-copy').display)
-                self.assertIsInstance(app.screen, ConcatModal)
-                modal.query_one('#concat-inputs').text = f'{first}\n{second}'
-                modal.query_one('#concat-output').value = str(Path(tmp) / 'merged.mp4')
-                captured = []
-                app.push_screen = lambda *a, **k: None
-                modal.dismiss = lambda result=None: captured.append(result)
-                modal._start()
-                self.assertEqual(len(captured), 1)
-                self.assertEqual(captured[0][0], [str(first), str(second)])
-                self.assertTrue(captured[0][2])
-
     async def test_batch_modal_reorders_lines(self):
         async with _app() as (app, pilot, _converter):
             app.action_batch()
@@ -1146,7 +1123,6 @@ class TestTuiNewFeatures(_TuiCase):
             self.assertIsNotNone(app.query_one('#preset-scheme', Select))
             self.assertIsNotNone(app.query_one('#btn-pause', Button))
             self.assertIsNotNone(app.query_one('#btn-theme', Button))
-            self.assertIsNotNone(app.query_one('#btn-concat', Button))
 
 
 if __name__ == '__main__':

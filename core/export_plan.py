@@ -1,0 +1,400 @@
+"""高级导出命令构建（剪辑页专用）。
+
+普通剪辑（剪切 / 裁剪 / 旋转 / 缩放 / 帧率）继续走 ``MediaConverter.convert()``；
+本模块负责把「变速、降噪、补帧、响度、静音切除、字幕烧录、水印/画中画、元数据、
+封面、多轨选择」编排成一条完整 FFmpeg 命令，再交给
+``MediaConverter.run_command()`` 执行（复用进度 / 取消 / 失败诊断）。
+
+设计取舍
+--------
+* 入点/出点仍用输入侧 ``-ss`` / ``-t``（帧精确且快）——与 ``build_command()`` 一致。
+* 能放进 ``-vf`` / ``-af`` 的滤镜就不上 ``-filter_complex``；只有图片/视频水印
+  需要第二条输入时才用复杂图（含音频链时一并放进去）。
+* 预设 `-map` 规则：视频输出默认不写 map（让 FFmpeg 自动挑），只有用户显式选
+  音轨或使用复杂图时才显式映射。
+* 字幕：外部文件直接烧录；仅给「内嵌字幕轨」时先抽取到 ``tmp/subs/`` 再烧录，
+  ``ExportPlan.cleanup_files`` 记录临时文件，导出结束由调用方清理。
+"""
+import os
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import List, Optional, Tuple
+
+from .command_builder import CommandBuilder
+from .constants import AUDIO_EXTS, VIDEO_EXTS
+from .edit import EditModel
+from .paths import tmp_dir
+
+#: 水印 / 画中画位置 → overlay / drawtext 坐标表达式
+_POSITION_EXPR = {
+    '左上': ('24', '24'),
+    '右上': ('W-w-24', '24'),
+    '左下': ('24', 'H-h-24'),
+    '右下': ('W-w-24', 'H-h-24'),
+    '居中': ('(W-w)/2', '(H-h)/2'),
+}
+
+#: drawtext 的位置变量名与 overlay 不同：main_w/main_h + 文本宽高 tw/th
+_DRAWTEXT_POSITION = {
+    '左上': ('24', '24'),
+    '右上': ('main_w-tw-24', '24'),
+    '左下': ('24', 'main_h-th-24'),
+    '右下': ('main_w-tw-24', 'main_h-th-24'),
+    '居中': ('(main_w-tw)/2', '(main_h-th)/2'),
+}
+
+#: atempo 单级只支持 0.5–2.0，超出时串联多级
+_ATEMPO_MIN = 0.5
+_ATEMPO_MAX = 2.0
+
+
+@dataclass
+class ExportPlan:
+    """一条待执行的高级导出命令及其后续动作"""
+    cmd: List[str]
+    output_file: str
+    segment_pattern: Optional[str] = None
+    segment_seconds: Optional[int] = None
+    extract_subtitle: Optional[Tuple[int, str]] = None
+    cleanup_files: List[str] = field(default_factory=list)
+    notes: List[str] = field(default_factory=list)
+
+    @property
+    def produce_check_path(self) -> str:
+        """给 ``run_command`` 做「是否产出」判断的路径（分段时取第一段）"""
+        if self.segment_pattern:
+            return self.segment_pattern.replace('%03d', '000')
+        return self.output_file
+
+
+def _escape_filter_path(path: str) -> str:
+    """滤镜参数里的文件路径转义（Windows 反斜杠与冒号）"""
+    text = str(path).replace('\\', '/')
+    return (text.replace('\\', '\\\\')
+            .replace(':', '\\:')
+            .replace("'", "\\'")
+            .replace('[', '\\[')
+            .replace(']', '\\]')
+            .replace(';', '\\;')
+            .replace(',', '\\,'))
+
+
+def _escape_drawtext(text: str) -> str:
+    """drawtext 文本转义（冒号 / 单引号 / 逗号 / 分号 / 方括号 / 百分号）"""
+    escaped = str(text)
+    for char in ('\\', '%', ':', "'", ',', ';', '[', ']'):
+        escaped = escaped.replace(char, '\\' + char)
+    return escaped
+
+
+def _find_font_file() -> str:
+    """找一个可用的字体文件（drawtext 在 Windows 上默认 fontconfig 可能缺配置）"""
+    candidates = (
+        'C:/Windows/Fonts/msyh.ttc',
+        'C:/Windows/Fonts/msyh.ttf',
+        'C:/Windows/Fonts/arial.ttf',
+        '/System/Library/Fonts/PingFang.ttc',
+        '/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf',
+        '/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc',
+        '/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc',
+    )
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return ''
+
+
+def atempo_chain(speed: float) -> List[str]:
+    """把任意速度拆成若干级 ``atempo``（单级范围 0.5–2.0）"""
+    try:
+        value = float(speed)
+    except (TypeError, ValueError):
+        return []
+    if abs(value - 1.0) < 1e-9 or value <= 0:
+        return []
+    parts: List[str] = []
+    while value > _ATEMPO_MAX + 1e-9:
+        parts.append(f'atempo={_ATEMPO_MAX:g}')
+        value /= _ATEMPO_MAX
+    while value < _ATEMPO_MIN - 1e-9:
+        parts.append(f'atempo={_ATEMPO_MIN:g}')
+        value /= _ATEMPO_MIN
+    if abs(value - 1.0) > 1e-9:
+        parts.append(f'atempo={value:.6g}')
+    return parts
+
+
+def _watermark_overlay_filters(model: EditModel, input_index: int,
+                               main_chain: List[str]) -> Tuple[List[str], str]:
+    """构造「主画面 + 水印」复杂滤镜图，返回 (滤镜列表, 输出标签)"""
+    x_expr, y_expr = _POSITION_EXPR.get(
+        model.watermark_position, _POSITION_EXPR['右下'])
+    width = int(model.watermark_size or 200)
+    chain = ','.join(main_chain) if main_chain else 'null'
+    filters = [
+        f'[{input_index}:v]scale={width}:-1[wm]',
+        f'[0:v]{chain}[base]',
+        f'[base][wm]overlay={x_expr}:{y_expr}[vout]',
+    ]
+    return filters, '[vout]'
+
+
+def build_export_plan(converter, input_file: str, output_file: str,
+                      model: EditModel, *, source_duration: float = 0.0,
+                      quality: Optional[int] = None,
+                      use_gpu: bool = False,
+                      stream_copy: bool = False) -> Optional[ExportPlan]:
+    """构建高级导出计划
+
+    Args:
+        converter: ``MediaConverter``（提供 ``command_builder`` / 文件信息）
+        input_file: 源文件
+        output_file: 输出文件（扩展名决定容器）
+        model: 剪辑模型（含高级处理参数）
+        source_duration: 源时长（入/出点钳制用）
+        quality: 视频质量（CRF/QP）
+        use_gpu: 是否启用硬件编码
+        stream_copy: 无损流复制（与高级处理互斥，只做剪切/改封装）
+
+    Returns:
+        Optional[ExportPlan]: 计划；无法构建（缺 FFmpeg / 无高级处理且命令构建失败）返回 None
+    """
+    if not getattr(converter, 'ffmpeg_path', None):
+        return None
+    builder: CommandBuilder = converter.command_builder
+    normalized = model.normalized(source_duration)
+    ext = Path(output_file).suffix.lower()
+    is_audio_output = ext in AUDIO_EXTS
+    is_video_output = ext in VIDEO_EXTS or ext == '.gif'
+    if not (is_audio_output or is_video_output):
+        return None
+
+    opts = normalized.to_options(ext, source_duration,
+                                 stream_copy=stream_copy, quality=quality)
+    opts.use_gpu = bool(use_gpu) and not stream_copy
+    # 简单路径：没有高级处理且不需要多轨/字幕时，完全交给既有的 build_command()
+    if stream_copy or (not normalized.has_advanced_effects()
+                       and normalized.audio_track is None):
+        cmd = converter.build_command(input_file, output_file, opts)
+        if cmd is None:
+            return None
+        notes = []
+        if stream_copy and normalized.has_advanced_effects():
+            notes.append('流复制模式已忽略高级处理参数（无损切割优先）')
+        return ExportPlan(cmd=cmd, output_file=output_file, notes=notes)
+
+    notes: List[str] = []
+    cleanup: List[str] = []
+    extract_subtitle: Optional[Tuple[int, str]] = None
+
+    # ── 输入与剪切（输入侧 -ss / -t）──
+    cmd: List[str] = [converter.ffmpeg_path, '-y']
+    if opts.start_time:
+        cmd.extend(['-ss', opts.start_time])
+    if opts.trim_duration:
+        cmd.extend(['-t', opts.trim_duration])
+    cmd.extend(['-i', input_file])
+
+    # ── 附加输入：水印 / 画中画 / 封面 ──
+    watermark_index = None
+    loop_watermark = False
+    if is_video_output and (normalized.watermark_image
+                            or normalized.watermark_video):
+        watermark_source = normalized.watermark_video or normalized.watermark_image
+        if normalized.watermark_video:
+            cmd.extend(['-stream_loop', '-1'])
+            loop_watermark = True
+            notes.append('视频水印（画中画）循环播放')
+        cmd.extend(['-i', watermark_source])
+        watermark_index = 1
+        notes.append(f'水印/画中画：{Path(watermark_source).name}')
+
+    cover_index = None
+    if is_audio_output and normalized.cover_image:
+        cmd.extend(['-i', normalized.cover_image])
+        cover_index = 1
+        notes.append(f'嵌入专辑封面：{Path(normalized.cover_image).name}')
+
+    # ── 视频滤镜链 ──
+    base_opts = normalized.to_options(ext, source_duration)
+    video_chain = _base_video_chain(builder, base_opts)
+    if opts.use_gpu and getattr(converter, 'gpu_type', '') == 'vaapi':
+        video_chain.append('format=nv12,hwupload')
+    if normalized.denoise == 'hqdn3d':
+        video_chain.append('hqdn3d')
+        notes.append('降噪：hqdn3d（快速）')
+    elif normalized.denoise == 'nlmeans':
+        video_chain.append('nlmeans=s=1.0:p=7:r=15')
+        notes.append('降噪：nlmeans（质量优先，较慢）')
+    if normalized.interpolate:
+        video_chain.append('minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc')
+        notes.append('补帧到 60fps（minterpolate，实验性：显存/CPU 占用高）')
+    if abs(normalized.speed - 1.0) > 1e-9:
+        video_chain.append(f'setpts=PTS/{normalized.speed:.6g}')
+        notes.append(f'变速 {normalized.speed:g}×（视频 setpts）')
+    subtitle_for_burn = normalized.subtitle_file
+    if not subtitle_for_burn and normalized.subtitle_track is not None:
+        target = str(tmp_dir() / 'subs' / f'{uuid.uuid4().hex}.srt')
+        try:
+            Path(target).parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            target = ''
+        if target:
+            subtitle_for_burn = target
+            extract_subtitle = (int(normalized.subtitle_track), target)
+            cleanup.append(target)
+            notes.append(f'烧录内嵌字幕轨 #{normalized.subtitle_track}')
+    if subtitle_for_burn:
+        video_chain.append(
+            f"subtitles=filename='{_escape_filter_path(subtitle_for_burn)}'")
+        notes.append(f'烧录字幕：{Path(subtitle_for_burn).name}')
+    if normalized.watermark_text:
+        x_expr, y_expr = _DRAWTEXT_POSITION.get(
+            normalized.watermark_position, _DRAWTEXT_POSITION['右下'])
+        font = _find_font_file()
+        font_arg = (f"fontfile='{_escape_filter_path(font)}':" if font else '')
+        video_chain.append(
+            "drawtext={}text='{}':fontcolor=white:fontsize=28:box=1:"
+            "boxcolor=black@0.4:boxborderw=8:x={}:y={}".format(
+                font_arg, _escape_drawtext(normalized.watermark_text),
+                x_expr, y_expr))
+        notes.append(f'文字水印：{normalized.watermark_text}')
+
+    # ── 音频滤镜链 ──
+    audio_chain: List[str] = []
+    if not opts.remove_audio:
+        if abs(normalized.speed - 1.0) > 1e-9:
+            audio_chain.extend(atempo_chain(normalized.speed))
+        if normalized.silence_remove:
+            audio_chain.append(
+                'silenceremove=start_periods=1:start_threshold=-40dB:'
+                'stop_periods=-1:stop_threshold=-40dB:stop_duration=0.3')
+            notes.append('静音切除（silenceremove）')
+        if normalized.loudnorm:
+            audio_chain.append('loudnorm=I=-16:TP=-1.5:LRA=11')
+            notes.append('响度归一化 loudnorm（I=-16 LUFS / TP=-1.5 dBTP）')
+
+    use_complex = watermark_index is not None
+    if use_complex:
+        filters, video_out = _watermark_overlay_filters(
+            normalized, watermark_index, video_chain)
+        if audio_chain:
+            filters.append(f'[0:a]{",".join(audio_chain)}[aout]')
+        cmd.extend(['-filter_complex', ';'.join(filters)])
+        cmd.extend(['-map', video_out])
+        if audio_chain:
+            cmd.extend(['-map', '[aout]'])
+        elif not opts.remove_audio:
+            cmd.extend(['-map', '0:a?'])
+    else:
+        if is_video_output and video_chain:
+            cmd.extend(['-vf', ','.join(video_chain)])
+        if audio_chain:
+            cmd.extend(['-af', ','.join(audio_chain)])
+        if normalized.audio_track is not None:
+            if is_video_output:
+                cmd.extend(['-map', '0:v:0',
+                            '-map', f'0:a:{int(normalized.audio_track)}'])
+            else:
+                cmd.extend(['-map', f'0:a:{int(normalized.audio_track)}'])
+            notes.append(f'音轨选择：第 {normalized.audio_track + 1} 条')
+
+    # ── 编码参数 ──
+    if is_audio_output:
+        codec_args = builder.build_audio_opts(ext, opts)
+        if cover_index is not None:
+            codec_args = ['-c:a', opts.audio_codec or 'aac',
+                          '-b:a', opts.audio_bitrate or '192k'] \
+                if opts.audio_codec or opts.audio_bitrate else codec_args
+        cmd.extend(codec_args)
+        if cover_index is not None:
+            cmd.extend(['-map', f'0:a:{normalized.audio_track or 0}',
+                        '-map', f'{cover_index}:v:0',
+                        '-c:v', 'mjpeg', '-disposition:v', 'attached_pic'])
+            notes.append('专辑封面以 attached_pic 方式嵌入')
+    else:
+        codec_args = builder.build_video_opts(ext, opts)
+        codec_args = _strip_filter_args(codec_args)
+        cmd.extend(codec_args)
+        if opts.remove_audio:
+            cmd.extend(['-an'])
+
+    # ── 元数据（覆盖 -map_metadata 0 中的同名项）──
+    if loop_watermark:
+        # 循环水印是无限输入，必须显式限制输出时长，否则 FFmpeg 永不结束
+        limit = opts.trim_duration
+        if not limit and source_duration > normalized.start:
+            limit = f'{source_duration - normalized.start:.3f}'.rstrip('0').rstrip('.')
+        if limit:
+            cmd.extend(['-t', limit])
+    cmd.extend(['-map_metadata', '0'])
+    if normalized.metadata_title:
+        cmd.extend(['-metadata', f'title={normalized.metadata_title}'])
+        notes.append(f'标题元数据：{normalized.metadata_title}')
+    if normalized.metadata_artist:
+        cmd.extend(['-metadata', f'artist={normalized.metadata_artist}'])
+        notes.append(f'作者元数据：{normalized.metadata_artist}')
+
+    # ── 输出 / 分段 ──
+    segment_pattern = None
+    segment_seconds = None
+    if normalized.segment_seconds and is_video_output:
+        segment_seconds = int(normalized.segment_seconds)
+        target = Path(output_file)
+        segment_pattern = str(
+            target.with_name(f'{target.stem}_part_%03d{target.suffix}'))
+        cmd.extend(['-f', 'segment',
+                    '-segment_time', str(segment_seconds),
+                    '-force_key_frames', f'expr:gte(t,n_forced*{segment_seconds})',
+                    '-reset_timestamps', '1'])
+        notes.append(f'分段导出：每 {segment_seconds}s 一段（单次编码直接切分）')
+        cmd.append(segment_pattern)
+    elif normalized.segment_seconds:
+        notes.append('分段导出只对视频输出生效，已忽略')
+        cmd.append(output_file)
+    else:
+        cmd.append(output_file)
+    return ExportPlan(cmd=cmd, output_file=output_file,
+                      segment_pattern=segment_pattern,
+                      segment_seconds=segment_seconds,
+                      extract_subtitle=extract_subtitle,
+                      cleanup_files=cleanup, notes=notes)
+
+
+def _base_video_chain(builder: CommandBuilder, opts) -> List[str]:
+    """基础视频链（裁剪/旋转/翻转/缩放/帧率；VAAPI 时补 hwupload）"""
+    chain = list(builder.build_filter(opts))
+    if chain and chain[0] == '-vf':
+        chain = chain[1].split(',')
+    elif not chain:
+        chain = []
+    codec = (opts.codec or '').lower()
+    if codec.endswith('_vaapi') and chain:
+        chain.append('format=nv12,hwupload')
+    return chain
+
+
+def _strip_filter_args(args: List[str]) -> List[str]:
+    """从命令参数里去掉 ``-vf`` / ``-af`` 及其值（本模块自行构建滤镜）"""
+    result: List[str] = []
+    skip_next = False
+    for item in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if item in ('-vf', '-af'):
+            skip_next = True
+            continue
+        result.append(item)
+    return result
+
+
+def cleanup_plan(plan: ExportPlan) -> None:
+    """清理计划产生的临时文件（内嵌字幕抽取结果等）"""
+    for path in plan.cleanup_files:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    plan.cleanup_files = []

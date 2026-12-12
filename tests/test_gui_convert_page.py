@@ -1,14 +1,14 @@
 """转换页行为测试（offscreen）。
 
 覆盖 ``gui/pages/convert_page.py``：格式选择与参数面板联动、输出目录 / 文件名
-预览与校验、批量 / 拼接 / 预览入口的可用性、状态更新、裁剪入口，以及开始转换
+预览与校验、批量 / 预览入口的可用性、状态更新、裁剪入口，以及开始转换
 时的 worker 启动与回调。
 
 外部依赖全部替身化：
 * ``InfoWorker`` / ``ConvertWorker`` / ``CropWorker`` 换成 MagicMock，不启动真实
   QThread；FFmpeg / ffprobe 子进程因此完全不会被执行；
 * ``QMessageBox`` / ``QFileDialog`` 全部 mock，不弹真实模态框；
-* ``BatchDialog`` / ``ConcatDialog`` / ``InfoDialog`` 换成 MagicMock；
+* ``BatchDialog`` / ``InfoDialog`` 换成 MagicMock；
 * 平台差异用 ``tests/platform_fixtures.py`` 的 ``windows_platform()`` /
   ``posix_platform()`` 复现，不依赖本机系统。
 """
@@ -136,46 +136,12 @@ class TestPageAssembly(_ConvertPageTestBase):
         self.assertIn('选择输出格式', page.header.subtitle_label.text())
         self.assertEqual(page.btn_batch.text(), '批量转换')
         self.assertIn('Ctrl+B', page.btn_batch.toolTip())
-        self.assertEqual(page.btn_concat.text(), '视频拼接')
-        self.assertIn('合并', page.btn_concat.toolTip())
         self.assertEqual(page.btn_convert.text(), '开始转换')
         self.assertEqual(page.btn_preview.text(), '预览命令')
         self.assertTrue(page.btn_open_out.isHidden())
         self.assertEqual(page.action_bar.objectName(), 'actionBar')
         self.assertEqual(page.splitter.count(), 2)
         self.assertEqual(page.progress_panel.status_label.text(), '就绪')
-
-    def test_concat_button_hidden_for_image_and_audio(self):
-        for media_type in ('image', 'audio'):
-            with self.subTest(media_type=media_type):
-                page = self._page(media_type)
-                self.assertTrue(page.btn_concat.isHidden())
-
-    def test_concat_button_is_wired(self):
-        page = self._page('video')
-        with patch('gui.dialogs.concat_dialog.ConcatDialog') as dialog_cls:
-            page.btn_concat.click()
-        dialog_cls.assert_called_once_with(self.converter, page)
-
-    def test_concat_action_is_mounted_in_header(self):
-        """视频页的「视频拼接」按钮必须挂在页头动作区
-
-        回归：按钮曾只创建 + 接线却没 ``header.add_action()``，成为无父控件的
-        孤儿，界面上完全看不到拼接入口（批量按钮正常，所以很容易漏）。
-        """
-        page = self._page('video')
-        self.assertIsNotNone(page.btn_concat.parent(),
-                             '「视频拼接」按钮没有父控件：漏了 header.add_action()')
-        self.assertFalse(page.btn_concat.isHidden())
-        self.assertIs(page.btn_concat.parent(), page.btn_batch.parent(),
-                      '两个页头动作应挂在同一行')
-
-    def test_concat_action_hidden_but_mounted_on_image_and_audio(self):
-        for media_type in ('image', 'audio'):
-            with self.subTest(media_type=media_type):
-                page = self._page(media_type)
-                self.assertIsNotNone(page.btn_concat.parent())
-                self.assertTrue(page.btn_concat.isHidden())
 
     def test_format_chips_follow_media_type(self):
         expected = {
@@ -833,8 +799,8 @@ class TestFileSelection(_ConvertPageTestBase):
         page.format_selector.select_format.assert_called_once_with('mkv')
 
 
-class TestBatchConcatPreview(_ConvertPageTestBase):
-    """批量 / 拼接 / 命令预览入口的可用性。"""
+class TestBatchPreview(_ConvertPageTestBase):
+    """批量 / 命令预览入口的可用性。"""
 
     def test_batch_blocked_while_converting(self):
         page = self._page()
@@ -850,22 +816,6 @@ class TestBatchConcatPreview(_ConvertPageTestBase):
         page = self._page()
         with patch('gui.dialogs.batch_dialog.BatchDialog') as dialog_cls:
             page._open_batch()
-        dialog_cls.assert_called_once_with(self.converter, page)
-        dialog_cls.return_value.exec.assert_called_once()
-
-    def test_concat_blocked_while_converting(self):
-        page = self._page()
-        page._worker = self._worker_stub(running=True)
-        with patch('gui.dialogs.concat_dialog.ConcatDialog') as dialog_cls, \
-                patch('gui.pages.convert_page.QMessageBox.warning') as warning:
-            page._open_concat()
-        self.assertIn('拼接', warning.call_args[0][2])
-        dialog_cls.assert_not_called()
-
-    def test_concat_opens_when_idle(self):
-        page = self._page()
-        with patch('gui.dialogs.concat_dialog.ConcatDialog') as dialog_cls:
-            page._open_concat()
         dialog_cls.assert_called_once_with(self.converter, page)
         dialog_cls.return_value.exec.assert_called_once()
 

@@ -177,28 +177,6 @@ def shell_join(command: List[str]) -> str:
     return shlex.join(parts)
 
 
-def escape_concat_path(path: str) -> str:
-    """
-    生成 FFmpeg ``concat`` 解复用器文件清单里的路径行内容
-
-    concat demuxer 用单引号包裹路径；Windows 路径里的反斜杠需要再转义一次
-    （``\\\\``），而 POSIX 上反斜杠是合法文件名字符，不能改动；换行在两端都
-    替换成下划线，避免破坏清单格式。
-
-    Args:
-        path: 源文件路径
-
-    Returns:
-        str: 转义后的路径文本（不含 ``file '...'`` 外壳）
-    """
-    text = str(path).replace('\n', '_').replace('\r', '_')
-    if IS_WINDOWS:
-        # Windows：反斜杠 + 单引号都要转义（反斜杠先处理）
-        return text.replace('\\', '\\\\').replace("'", "'\\''")
-    # POSIX：反斜杠是合法字符，仅转义单引号
-    return text.replace("'", "'\\''")
-
-
 # ---------------------------------------------------------------- 子进程
 
 def no_window_kwargs() -> Dict[str, object]:

@@ -144,8 +144,7 @@ class TestOpenPathIntegration(unittest.TestCase):
 
     def test_no_star_dot_star_file_filters_left(self):
         """GTK / macOS 原生对话框里 *.* 看不到无扩展名文件，过滤串必须是 (*)。"""
-        for rel in ("gui/widgets/file_drop.py", "gui/widgets/param_panel.py",
-                    "gui/dialogs/concat_dialog.py"):
+        for rel in ("gui/widgets/file_drop.py", "gui/widgets/param_panel.py"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertNotIn("(*.*)", text, rel)
 

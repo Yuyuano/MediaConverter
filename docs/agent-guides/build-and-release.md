@@ -20,10 +20,16 @@ python build.py --ui tui --variant slim --dry-run    # 只打印参数
 - PyInstaller 成功时抛 `SystemExit(0)`，`build.py` 同时捕获 `RuntimeError` 与 `SystemExit`；`FFMPEG_SKIP_CONFIRM=true` 跳过交互确认。
 - 内置 FFmpeg 在 onedir 里位于 `_internal/`，`FFmpegManager.base_dir = sys._MEIPASS` 已指向它。
 
+### 预览运行库（可选，libmpv）
+
+- 把运行库放进仓库根 `libmpv/`（Windows `libmpv-2.dll`，POSIX `libmpv.so*` / `libmpv.dylib`，可选 `opengl32sw.dll`）后，`build.py` 的 **`--ui gui --variant full`** 会自动 `--add-binary` 到包根（`python-mpv` 在 `mpv.py` 同目录找 DLL，冻结后即 `_MEIPASS`）。目录为空或不存在**不阻断打包**，运行时剪辑页自动降级为「无预览但可编辑 / 导出」。
+- 运行库**不随源码分发**（`.gitignore` 忽略 `libmpv/*`，只提交 `libmpv/README.md`）。当前 `.github/workflows/ci.yml` / `release.yml` **没有下载 libmpv 的步骤**，因此 CI 产出的发布包不内置 libmpv；如需官方包带预览，后续要在 workflow 增加下载 / 校验步骤（待定）。
+- 获取方式、许可与版本兼容见 `libmpv/README.md` 与 `docs/agent-guides/video-editing.md`。
+
 ## pack_release.py（发布包）
 
 ```bash
-python pack_release.py [--dist dist-release] [--version 5.6.7]
+python pack_release.py [--dist dist-release] [--version 5.7.0]
 ```
 
 - Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。
@@ -77,7 +83,7 @@ python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-ful
 
 **Release 说明规则**：正文直接取 `CHANGELOG.md` 中该版本的段落（`### 子标题` 与列表原样保留），首行是 `# MediaConverter v<版本>`，**底部固定一行**「**完整更新日志**：<仓库>/blob/main/CHANGELOG.md」（与 v5.6.0 及更早版本一致）。因此：
 
-- 发版前必须在 `CHANGELOG.md` 写好该版本段落，否则说明会退化为兜底文案（脚本会打 warning）；
+- 发版前必须在 `CHANGELOG.md` 写好该版本段落：`release.yml` 用 `scripts/release_notes.py --strict`，缺段落会**直接失败**（不会退化为兜底文案）；
 - 本地预览：`python scripts/release_notes.py`（默认取 `APP_VERSION`）；
 - 相关测试：`tests/test_release_notes.py`。
 

@@ -7,11 +7,12 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 | 路径 | 职责 |
 |---|---|
 | `main.py` | 入口：日志、`configure_application()`（Linux `desktopFileName`、非 Windows `Fusion` 风格、PNG/ico 图标）、主题与主窗口 |
-| `main_window.py` | 薄壳：侧栏 + `QStackedWidget`；**每页独立 `MediaConverter` 实例**（互不阻塞）；状态栏（`_status_label` + GPU badge + 版本）；响应式断点；Ctrl+1..4 |
+| `main_window.py` | 薄壳：侧栏 + `QStackedWidget`；**每页独立 `MediaConverter` 实例**（互不阻塞）；状态栏（`_status_label` + GPU badge + 版本）；响应式断点；Ctrl+1..5 |
 | `pages/convert_page.py` | 自包含转换页（实例化 3 次：视频/图片/音频）：`PageHeader` → `QSplitter`（左：源文件/格式/输出位置；右：参数）→ 底部动作条（进度 + 预览命令 + 开始转换） |
-| `widgets/` | `sidebar` / `param_panel` / `form_helpers` / `progress_panel` / `file_drop` / `format_selector` / `history_table` / `card` / `responsive` |
-| `dialogs/` | 批量 / 拼接 / 媒体信息 / 关于 / 更新提醒 |
-| `workers/` | QThread 封装：转换、批量、GPU 检测、裁剪、信息、拼接、缩略图、安装 FFmpeg、更新 |
+| `pages/edit_page.py` | 视频剪辑页（栈索引 3）：顶部 mpv 预览 + 参数栏，下半区「视频池（`gui/widgets/media_pool.py`）+ `TimelineView` 多段序列」双窗口：导入进池 → 双击 / 拖到时间轴 → 入出点与画面参数 → 导出；单段走 `ConvertWorker` / `build_export_plan`，多段走 `core/sequence_export.build_sequence_plan` + `EditExportWorker`（详见 `docs/agent-guides/video-editing.md`） |
+| `widgets/` | `sidebar` / `param_panel` / `form_helpers` / `progress_panel` / `file_drop` / `format_selector` / `history_table` / `card` / `responsive` / `media_pool`（视频池：多选导入 / 拖拽 MIME / 双击加入时间轴）/ `timeline`（QGraphicsView 多段时间轴：每段胶片条 + 段分隔 + 游标 + 入出点手柄 + 缩放 / 关键帧吸附 + 拖放插入）/ `edit_advanced`（速度/降噪/补帧/分析/字幕/水印/元数据/分段面板） |
+| `dialogs/` | 批量 / 媒体信息 / 关于 / 更新提醒 |
+| `workers/` | QThread 封装：转换、批量、GPU 检测、裁剪、信息、缩略图、安装 FFmpeg、更新；`edit_workers`（雪碧图 / 关键帧）、`analysis_worker`（`AnalysisWorker` 分析 / `StreamsWorker` 轨道列表）、`edit_export_worker`（高级导出） |
 | `theme.py` + `styles/material.qss` | 双主题 token + QSS 模板（`{token}` 占位） |
 | `design.py` | 布局数字唯一来源（间距 / 圆角 / 控件高度 / 断点 / 快捷键序列） |
 | `anim.py` | 动效唯一来源：WinUI 时长档位、cubic-bezier 缓动、页面刷新过渡、系统动画开关 |
@@ -27,7 +28,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 
 ## 线程与 worker 生命周期
 
-- 每个 `ConvertPage` 自己管 `_worker` / `_batch_worker` / `_crop_worker`；各页面 `MediaConverter` 独立。
+- 每个 `ConvertPage` 自己管 `_worker` / `_batch_worker` / `_crop_worker`；各页面 `MediaConverter` 独立。`EditPage` 也一样：`_worker`（导出）/ `_sprite_worker` / `_keyframe_worker` / `_info_worker` / `_analysis_worker` / `_streams_worker`，统一登记在 `_pending_workers` 里等待原生 `finished` 再释放，并额外持有 mpv 播放器（`_pipeline`）。
 - **业务完成信号叫 `done`，不要覆盖 `QThread.finished`**（`MediaWorker` 已定义 `done(bool, str)`）：覆盖同名信号会把 `deleteLater` 挂到 `run()` 返回前发出的业务信号上，实测触发 `QThread: Destroyed while thread is still running` 并 abort。线程生命周期只用原生 `finished`。
 - 重新开始转换：断开旧 `done` → `converter.cleanup()` 杀 ffmpeg → `requestInterruption()` → `wait(10000)` → `self._worker = None`。
 - **结束后必须把 worker 置 None**（`_on_convert_done` / `_on_cancel` / `cleanup`），别只依赖 `deleteLater`；但处置顺序是先挂到 `_pending_workers`、等原生 `finished` 再 `deleteLater`。
@@ -41,6 +42,33 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - 更新包缓存的 SHA256 复核走 `UpdateCacheWorker`（后台线程），不要在 `showEvent` 的 GUI 线程里哈希整包。
 
 - 无父控件的 `QWidget` 本身就是顶层窗口：构造期间先 `addWidget`/`setParent` 再 `setVisible`，否则 Windows 启动会连续闪窗（回归测试 `test_gui_no_flash_windows.py`）。
+
+## 导航 / 页面栈
+
+- 栈索引固定：`0-2` = 视频 / 图片 / 音频转换，`3` = **视频剪辑**（`_EDIT_INDEX`），`4` = 历史记录（`_HISTORY_INDEX`）。新增页面时同步 `main_window._connect_signals`（`status_message` / `conversion_done`）、`_apply_responsive`、`_toggle_theme`、`closeEvent` 清理与 `_any_conversion_running` / `_tray_output_dir` 的候选列表。
+- 侧栏 `NAV_ITEMS` 索引必须与栈索引一一对应（`SIDEBAR` 点击直接 `stack.setCurrentIndex`）；`_PAGE_ORDER` 只包含转换页，历史回放路由仍按 0-2。
+
+## 视频剪辑页（libmpv 预览 + 多段序列）
+
+- 预览用 libmpv 嵌入 `QWidget.winId()`；`python-mpv` 是**可选运行库**：`core/preview_pipeline` 懒加载，缺 DLL 时 `PreviewPipeline.available()` 为 False，页面显示中文原因并保持「可编辑 / 可导出」。
+- **offscreen 环境禁止建播放器**：`winId()` 返回 1（非 HWND）。`EditPage._ensure_preview()` 先判断 `QApplication.platformName()` 与 `win_id <= 1`；`tests/test_gui_edit_page.py` 全部走降级路径。
+- 多段序列：`EditPage._sequence`（`core.sequence.Sequence`）是唯一序列状态；导入视频只进视频池（`MediaPool`，Ctrl+O 多选 / 拖文件进池），双击池条目或拖到时间轴才上轨（`open_file()` 外部入口仍直接加一段，兼容历史回放/主窗口）；入 / 出点按「当前选中段」的源内时间，预览跨段自动切源；`Delete` /「移除片段」删段，空轨道或未选段时提示先拖入。
+- 多段导出：`core/sequence_export.build_sequence_plan()` 多输入 + `concat` 滤镜统一分辨率 / 帧率 / 音轨（无音轨段补 `anullsrc`）；**多段不支持高级处理与流复制**，页面禁用对应控件并提示；目标尺寸 / 帧率取参数或第一段。
+- 参数改动 150ms 防抖（`design.EDIT_PREVIEW_DEBOUNCE_MS`）后重建 mpv `vf`；播放游标用 QTimer 轮询 `time_pos`（`EDIT_PLAYHEAD_POLL_MS`），**不要**把 mpv `observe_property` 回调直接接到控件（它在 mpv 事件线程执行）。完整线程 / 预览契约见 `docs/agent-guides/video-editing.md`。
+- 时间轴 `TimelineView` 只发信号（`seek_requested` / `range_changed` / `clip_selected` / `clip_trim_changed` / `clip_dropped` / `scrub_started/finished` / `zoom_changed`），页面负责写 `Sequence` / `EditModel`；滚轮缩放、Shift 吸附关键帧、←/→ 逐帧、Alt+I/Alt+O 设入出点；**右下角缩放滑条**由模块级函数 `_zoom_from_slider()` / `_slider_from_zoom()`（对数刻度）双向同步，`fit_to_width()` 是「适应」按钮。
+- 时间轴渲染契约（多段：每段等比分格胶片条 + 2px 段间分隔、选中段描边 / 入出点手柄 / 段名 chip、总时长 = Σ 段时长、最小缩放 0.2px/s；帧宽 = 轨道高度 × 源宽高比）见 `docs/agent-guides/video-editing.md`，改前先读。
+- 「高级处理」卡在 `gui/widgets/edit_advanced.py`：速度/降噪/补帧/响度/静音切除、分析按钮（黑场/静音/场景/音量/响度/自动修剪）、关键帧列表、音轨/字幕轨、烧录字幕、文字/图片/视频水印与画中画、元数据/封面/分段。面板只发 `changed` / `analysis_requested` / `keyframe_jump_requested`，不直接碰子进程。
+- 导出分支：单段时 `EditModel.has_advanced_effects()` 为真用 `core/export_plan.build_export_plan()` + `EditExportWorker`，否则走 `ConvertWorker`；多段时走 `core/sequence_export.build_sequence_plan()` + `EditExportWorker`。两条路径共用 `ProgressPanel` / 取消 / GPU 回退 / 历史记录。
+- 导出前必须做 `EditModel.validate()`（单段按当前段时长）与流复制关键帧校验（`converter.get_keyframes()`，仅单段流复制）；轨道为空 / 未选段时先提示从视频池拖入。
+- `cleanup()` 顺序：停计时器与线程 → `PreviewPipeline.close()`（`terminate()`）→ `cleanup_sprites()` 删 `tmp/sprites/`；`mpv.terminate()` 不可在 mpv 事件线程内调用。
+
+## 参数面板响应式（剪辑页 / 转换页）
+
+- 通用件在 `gui/widgets/responsive.py`：`FieldRow`（标签在左；行窄于「标签 + 字段最小宽度」时标签移到字段上方，符合 Fluent 2 表单规范，`minimumSizeHint` 按堆叠态计算）、`ResponsiveRow`（整行放不下 → 纵向堆叠，`minimumSizeHint` 允许被压到堆叠宽度）、`ResponsiveGrid(items, max_columns=N)`（等宽按钮折行、固定高度）。
+- 数值来自 `design.EDIT_PARAMS_MIN_W = 320`（右栏最小宽度）与 `design.INPUT_MIN_W = 68`（紧凑输入控件最小宽度）；`EditPage.params_scroll` 的水平滚动条恒定关闭，参数卡内部不允许出现水平滚动条或控件裁切。
+- 剪辑页下半区布局：视频池默认宽度 `design.POOL_DEFAULT_W = 340`（最小 `design.POOL_MIN_W = 260`）、时间轴 `design.TIMELINE_MIN_W = 260`，水平 `QSplitter` 中池固定宽度、时间轴拉伸；池条目文件名中间省略（保留扩展名）、信息行右省略并带完整悬停提示，避免中文长文件名被硬裁；时间轴最小缩放 `design.TIMELINE_MIN_PX_PER_SEC = 0.2`（长序列「适应」也能整段可见）。
+- 视频池条目是 `QListWidget.setItemWidget` 的两行控件：QSS `QListWidget::item` 的 `padding` 会把条目控件上下各压掉 8px（文字被裁），`material.qss` 对 `#mediaPoolList::item` 显式 `padding: 0`；`_ClipItemWidget.polished_size_hint()` 另加 1px 抵消 QSS `border-bottom`。改池子样式或高度时先看 `tests/test_media_pool.py::TestItemVerticalLayout`。
+- 回归测试：`tests/test_gui_edit_page.py::TestResponsiveLayout`、`tests/test_responsive.py`。取舍与验收细节见 `docs/agent-guides/video-editing.md`。
 
 ## 动效规范（WinUI 3 / Fluent）
 

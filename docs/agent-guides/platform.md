@@ -9,22 +9,23 @@
 | `IS_WINDOWS` / `IS_MACOS` / `IS_LINUX`、`current_platform()` | 平台标志（测试用 `tests/platform_fixtures.py` patch） |
 | `EXE_SUFFIX` / `FFMPEG_EXE` / `FFPROBE_EXE` | `.exe` 后缀与可执行名，禁止手写 `ffmpeg.exe` |
 | `no_window_kwargs()` | `Popen(..., **pc.no_window_kwargs())`；Windows 加 `CREATE_NO_WINDOW`，POSIX 返回 `{}` |
-| `detached_kwargs()` | 分离进程（更新器、打开文件管理器）：Windows `DETACHED_PROCESS`，POSIX `start_new_session` |
+| `detached_kwargs()` | 分离进程（仅打开文件管理器 / 外部程序）：Windows `DETACHED_PROCESS`，POSIX `start_new_session` |
+| `updater_launch_kwargs()` | 拉起更新器（PowerShell）：Windows `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`，**禁用 `DETACHED_PROCESS`**（会启动即静默退出）；POSIX 返回 `{}` |
 | `open_path()` / `reveal_path()` | `os.startfile` / `open` / `xdg-open` / `explorer /select` |
 | `package_manager()` / `ffmpeg_install_command()` / `ffmpeg_install_hint(lang)` / `system_ffmpeg_dirs()` | 包管理器识别与 FFmpeg 安装指引 |
 | `auto_update_supported()` | 仅 Windows 支持应用内自动更新 |
+| `animations_enabled()` | 系统「动画效果」开关：Windows 读 `SPI_GETCLIENTAREAANIMATION`，POSIX 按允许处理（异常回退 True） |
 | `user_language()` | Win32 API / macOS `defaults` / `LANG` 环境变量 → `zh` / `en` |
 | `gui_font_family()` / `monospace_font_family()` | 注入 QSS 的字体栈 |
 | `app_executable(name)` / `path_sep()` | PyInstaller 产物名与 `--add-data` 分隔符（Windows `;`、POSIX `:`） |
 | `shell_join(cmd)` | 命令回显：Windows `list2cmdline`，POSIX `shlex.join` |
-| `escape_concat_path(path)` | concat demuxer 清单转义：Windows 转反斜杠，POSIX 保留 |
 | `decode_console_output(bytes)` | 子进程输出解码（优先 UTF-8，Windows 回退 GBK） |
 
 **禁止**在业务代码里写 `subprocess.CREATE_NO_WINDOW`（POSIX 上不存在，直接 AttributeError）、`os.startfile`、`xdg-open`、`where`、`ffmpeg.exe`。`sys.platform` / `os.name` 判断只允许出现在本模块（`core/constants.py` 的超时取值除外）。
 
 ## 产物落盘与只读安装
 
-- 默认全部落在程序目录：`history/`（历史、日志、更新设置、主题偏好、FFmpeg 指纹）、`tmp/`（concat 清单、缩略图、更新下载）。
+- 默认全部落在程序目录：`history/`（历史、日志、更新设置、主题偏好、FFmpeg 指纹）、`tmp/`（雪碧图、缩略图、字幕抽取临时文件、更新下载）。
 - `core/paths.py::data_root()` 用**写探针**检测：程序目录不可写（Linux 装 `/usr`、macOS `/Applications`、AppImage 只读挂载）→ 回落 `user_data_dir()`（Linux `~/.local/share/MediaConverter`、macOS `~/Library/Application Support/MediaConverter`、Windows `%LOCALAPPDATA%\MediaConverter`）→ 再不行才用系统临时目录。
 - **不要**在业务代码里自己拼 `%LOCALAPPDATA%` / `~` 路径；统一用 `history_dir()` / `tmp_dir()`。
 

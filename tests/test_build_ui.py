@@ -527,5 +527,43 @@ class TestMacosBundleVersion(unittest.TestCase):
         self.assertIn('写入 .app 版本号失败', out.getvalue())
 
 
+class TestLibMpvBundling(unittest.TestCase):
+    """视频剪辑预览运行库：``libmpv/`` 存在才内置，缺失不阻断打包。"""
+
+    def test_missing_dir_returns_empty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.object(build, 'LIBMPV_DIR', Path(tmp) / 'libmpv'):
+                self.assertEqual(build.collect_libmpv_binaries(), [])
+
+    def test_collects_only_runtime_libraries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            libmpv = Path(tmp) / 'libmpv'
+            libmpv.mkdir()
+            (libmpv / 'libmpv-2.dll').write_bytes(b'x')
+            (libmpv / 'opengl32sw.dll').write_bytes(b'y')
+            (libmpv / 'readme.txt').write_text('docs', encoding='utf-8')
+            with patch.object(build, 'LIBMPV_DIR', libmpv):
+                names = {Path(src).name
+                         for src, _dst in build.collect_libmpv_binaries()}
+        self.assertEqual(names, {'libmpv-2.dll', 'opengl32sw.dll'})
+
+    def test_full_gui_bundles_preview_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            libmpv = Path(tmp) / 'libmpv'
+            libmpv.mkdir()
+            library = libmpv / 'libmpv-2.dll'
+            library.write_bytes(b'x')
+            with patch.object(build, 'LIBMPV_DIR', libmpv), \
+                    fake_platform(windows=True):
+                full = _args('gui', 'full', [])
+                slim = _args('gui', 'slim', [])
+                tui = _args('tui', 'full', [])
+        self.assertTrue(any('libmpv-2.dll' in arg and arg.startswith('--add-binary')
+                            for arg in full), full)
+        self.assertFalse(any('libmpv' in arg for arg in slim), slim)
+        self.assertFalse(any('libmpv' in arg for arg in tui),
+                         'TUI 没有预览，不应内置 libmpv')
+
+
 if __name__ == '__main__':
     unittest.main()

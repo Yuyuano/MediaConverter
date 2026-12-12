@@ -3,17 +3,17 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
-![Version](https://img.shields.io/badge/version-5.6.7-green.svg)
+![Version](https://img.shields.io/badge/version-5.7.0-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.6.7** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.7.0** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
 MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体转换工具，基于 **FFmpeg**，支持视频 / 图片 / 音频格式互转。
-同时提供两套完全解耦的界面：**PyQt6 GUI**（拖拽、主题、拼接、智能压缩）与 **Textual TUI**（终端界面、中英双语，支持鼠标点击与键盘快捷键），
+同时提供两套完全解耦的界面：**PyQt6 GUI**（拖拽、主题、视频剪辑、智能压缩）与 **Textual TUI**（终端界面、中英双语，支持鼠标点击与键盘快捷键），
 两者共享同一套 `core/` 业务层，可分别打包为 **Slim**（不内置 FFmpeg）或 **Full**（内置 FFmpeg）版本。
 
 启动时会自动检测本机 FFmpeg；找不到时 **Windows** 可一键用 `winget` 安装，**Linux / macOS** 给出 `brew` / `apt` / `dnf` / `pacman` 安装命令（都只提示一次），最后回退到随包内置版本（Full 变体）。
@@ -29,6 +29,10 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 <sub>GUI 默认浅色（蓝白 WinUI 3），可在侧边栏底部切换深色主题：</sub>
 
 <img src="docs/screenshots/gui-dark.png" width="520" alt="GUI 深色主题">
+
+**视频剪辑**页（左侧视频池 + 多段时间轴 + libmpv 预览 + 高级处理，实现细节见 [video-editing 指南](docs/agent-guides/video-editing.md)）：
+
+<img src="docs/screenshots/gui-edit.png" width="560" alt="视频剪辑页">
 
 ### 📋 功能特性
 
@@ -47,7 +51,9 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 | 媒体信息 / 命令预览 | ✅ | ✅ | 转换前预览完整 FFmpeg 命令行 |
 | 历史记录 | ✅ | ✅ | GUI / TUI 均支持一键回放全部参数 |
 | 智能压缩（目标大小） | ✅ | — | 按目标 MB 自动计算码率（仅 GUI 有入口，算法在 `core/target_size.py`） |
-| 视频拼接（concat） | ✅ | ✅ | 多段视频按序合并 + 流复制无损 |
+| 视频池 / 多段剪辑 | ✅ | — | 导入多个视频进视频池，双击或拖到时间轴组成多段序列（池条目可拖到任意段之间插入）；可增删 / 逐段调整入出点；预览跨段自动切源；导出用 `concat` 滤镜合并成一条视频（多段必须重编码） |
+| 视频预览 / 实时剪辑 | ✅ | — | libmpv 嵌入预览 + 多段时间轴胶片条（关键帧雪碧图）、入/出点帧精确剪切、裁剪/旋转/缩放实时预览（预览需 libmpv 运行库；官方发布包未内置，缺库时自动降级为无预览但可编辑 / 导出，详见 [video-editing 指南](docs/agent-guides/video-editing.md)） |
+| 剪辑高级处理 | ✅ | — | 变速不变调、降噪（hqdn3d/nlmeans）、60fps 补帧、响度归一化、静音切除、黑场/静音自动修剪、场景检测、关键帧列表、字幕烧录/提取、多音轨选择、文字/图片/视频水印与画中画、元数据/封面、分段导出（多段序列暂不支持，见「已知限制」） |
 | 参数预设方案 | ✅ | ✅ | 保存 / 应用 / 导入 / 导出（`history/presets.json`） |
 | 亮 / 暗主题切换 | ✅ | ✅ | GUI WinUI 3 token / TUI 内置明暗主题 |
 | 中英双语 | — | ✅ | `MEDIACONVERTER_LANG=zh\|en`（GUI 保持中文界面） |
@@ -185,7 +191,6 @@ TUI 同时支持**鼠标点击**（按钮、下拉框、Tab 切换、滚动、�
 | `f` | 过滤结果表 |
 | `r` | 刷新转换历史 |
 | `Ctrl+R` | 回放结果表中选中的历史记录（还原全部参数） |
-| `j` | 视频拼接（多行路径 + 流复制） |
 | `t` | 切换 TUI 明 / 暗主题 |
 | `z` | 暂停 / 恢复批量队列 |
 | `F1` | 关于 / 检查更新 |
@@ -233,7 +238,7 @@ set MEDIACONVERTER_LANG=en   # English
 - **图片 / 进度 / 超时**：Lanczos 缩放与 GIF 调色板优化；解析 `ffmpeg stderr` 的 `time=` 与 `speed=` 算百分比与 ETA；stdout 读取线程 + 截止时间检查，FFmpeg 挂起时自动终止。
 - **安全**：extra_args 白名单 + 值黑名单、输出目录穿越校验、覆盖确认；**更新包强制 SHA256 校验**（fail-closed），解压覆盖带 zip-slip 防护。
 - **批量模板**：`{原名}` `{格式}` `{序号}` `{日期}` `{原路径}`，变量单独清洗保证文件名合法（Windows 额外过滤保留名 `CON/NUL/COM1` 等）。
-- **拼接**：`-f concat` demuxer + 项目内临时文件列表，支持 `-c copy` 无损（路径转义按平台区分）。
+- **视频剪辑**：`core/edit.EditModel` 是唯一剪辑状态；预览（libmpv `vf`）与导出（FFmpeg `-vf`）共用同一份滤镜纯函数，所见即所得；入/出点用输入侧 `-ss`/`-t`（转码时 FFmpeg `-accurate_seek` 帧精确）；多段序列用视频池（`gui/widgets/media_pool.py`）组织，`core/sequence.py` 维护顺序与总时长，`core/sequence_export.py` 以多输入 + `concat` 滤镜统一分辨率 / 帧率 / 音轨后合并（多段必须重编码，暂不支持高级处理与流复制）；时间轴雪碧图优先走关键帧快路径（`ffprobe -skip_frame nokey` + `select` 抽稀 + `tile`，逐 tile 记录实际时间），失败自动回退 `fps+scale+tile`；高级处理（变速 / 降噪 / 补帧 / 响度 / 静音切除 / 黑场静音分析 / 关键帧 / 字幕 / 水印 / 画中画 / 元数据 / 封面 / 分段）由 `core/export_plan.py` 编成单条 FFmpeg 命令执行，分段用 `-f segment` 一次编码直接切分。详见 [docs/agent-guides/video-editing.md](docs/agent-guides/video-editing.md)。
 - **产物约束**：日志 / 历史 / 临时文件默认全部落在程序目录内（`history/`、`tmp/`），不写系统 `%TEMP%`；
   程序目录不可写（只读安装、AppImage 只读挂载）时自动回落到用户数据目录。
 
@@ -242,12 +247,15 @@ set MEDIACONVERTER_LANG=en   # English
 - **Linux / macOS 发布包未做代码签名**：首次运行需手动放行（见上文 Gatekeeper / AppImage 说明）。
 - **程序内自动更新仅 Windows 实现**（依赖 PowerShell 更新器）；非 Windows 只提供「检查更新 / 打开 Release 页面」。
 - **智能压缩目前只有 GUI 入口**（算法已在 `core/target_size.py`，TUI 入口待补）。
+- **视频剪辑预览需要 libmpv 运行库**：运行库不随源码分发（`.gitignore` 忽略 `libmpv/*`）。源码运行请把 `libmpv-2.dll` 等放进仓库根 `libmpv/`（见 [libmpv/README.md](libmpv/README.md)）；本地 `--ui gui --variant full` 打包会内置。**官方 CI 发布包当前未内置 libmpv**（workflows 无下载步骤，待补），缺库时预览自动降级为「无预览但可编辑 / 导出」，不影响其它功能。
+- **多段剪辑序列暂不支持部分能力**：多段导出**不支持流复制**（必须重编码），也**不支持高级处理**（变速 / 降噪 / 补帧 / 响度 / 静音切除 / 字幕 / 水印 / 封面 / 音轨选择）；每段使用各自源分辨率应用裁剪参数，跨分辨率的裁剪坐标不做换算。
 - **GIF 输出的分辨率/帧率不可用「原图」绕过**：`gif` 的默认参数是 480 宽 + 15fps（与批量、TUI 一致），界面选「原图」仍会套用该下限；需要更高分辨率请直接填自定义尺寸。
 - Linux Wayland 下的文件拖拽与 HiDPI 分数缩放细节仍在打磨。
 
 ### 🙏 致谢
 
 - [FFmpeg](https://ffmpeg.org/) — 多媒体处理框架
+- [mpv / libmpv](https://mpv.io/) + [python-mpv](https://github.com/jaseg/python-mpv) — 视频预览与实时滤镜（GPLv2+/LGPLv2.1+）
 - [PyQt6](https://riverbankcomputing.com/software/pyqt/) — Qt Python 绑定
 - [Textual](https://textual.textualize.io/) / [Rich](https://github.com/Textualize/rich) — 终端 UI
 - [PyInstaller](https://pyinstaller.org/) — 打包工具

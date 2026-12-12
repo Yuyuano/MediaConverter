@@ -218,21 +218,23 @@ class TestMainWindowAssembly(_GuiTestBase):
         self.assertEqual(window._ver_label.text(), f'v{APP_VERSION}')
         self.assertEqual(list(window.pages), ['video', 'image', 'audio'])
         self.assertIsInstance(window.sidebar, Sidebar)
-        self.assertEqual(window.stack.count(), 4)
+        self.assertEqual(window.stack.count(), 5)
         self.assertEqual(window.stack.currentIndex(), 0)
         self.assertIs(window.stack.widget(0), window.pages['video'])
-        self.assertIs(window.stack.widget(3), window.history_table)
+        self.assertIs(window.stack.widget(3), window.edit_page)
+        self.assertIs(window.stack.widget(4), window.history_table)
         self.assertIsInstance(window.history_table, HistoryTable)
 
     def test_each_page_owns_its_converter(self):
         window = self._window()
-        self.assertEqual(len(window._converters), 3)
+        self.assertEqual(len(window._converters), 4)
         for media_type in ('video', 'image', 'audio'):
             self.assertIs(window.pages[media_type]._converter,
                           window._converters[media_type])
             self.assertEqual(window.pages[media_type]._media_type, media_type)
+        self.assertIs(window.edit_page._converter, window._converters['edit'])
         # 每页独立实例（MainWindow 不共用同一个 converter）
-        self.assertEqual(len({id(conv) for conv in window._converters.values()}), 3)
+        self.assertEqual(len({id(conv) for conv in window._converters.values()}), 4)
 
     def test_gpu_detect_worker_started_once(self):
         window = self._window()
@@ -530,8 +532,8 @@ class TestFfmpegInstallPrompt(_GuiTestBase):
         self.assertEqual(window._status_label.text(), '安装 FFmpeg: 正在下载 FFmpeg')
         video_log = window.pages['video'].progress_panel.log_view.toPlainText()
         self.assertIn('[FFmpeg 安装] 正在下载 FFmpeg', video_log)
-        # 当前页是历史记录（索引 3）时只更新状态栏，不写任何转换页
-        window.stack.setCurrentIndex(3)
+        # 当前页是历史记录（索引 4）时只更新状态栏，不写任何转换页
+        window.stack.setCurrentIndex(4)
         window._on_install_log('安装完成')
         self.assertEqual(window._status_label.text(), '安装 FFmpeg: 安装完成')
         self.assertNotIn('安装完成', window.pages['video'].progress_panel.log_view.toPlainText())
@@ -1102,7 +1104,8 @@ class TestShortcutsAndNavigation(_GuiTestBase):
         window = self._window()
         actual = {s.key().toString() for s in window.findChildren(QShortcut)}
         expected = set()
-        for sequence in ('Ctrl+1', 'Ctrl+2', 'Ctrl+3', 'Ctrl+4', 'F1'):
+        for sequence in ('Ctrl+1', 'Ctrl+2', 'Ctrl+3', 'Ctrl+4', 'Ctrl+5',
+                         'F1'):
             expected.update(D.shortcut_sequences(sequence))
         self.assertTrue(expected.issubset(actual), actual)
 
@@ -1113,6 +1116,9 @@ class TestShortcutsAndNavigation(_GuiTestBase):
         self.assertEqual(window._status_label.text(), '当前：图片转换')
         self._shortcut(window, 'Ctrl+4').activated.emit()
         self.assertEqual(window.stack.currentIndex(), 3)
+        self.assertEqual(window._status_label.text(), '当前：视频剪辑')
+        self._shortcut(window, 'Ctrl+5').activated.emit()
+        self.assertEqual(window.stack.currentIndex(), 4)
         self.assertEqual(window._status_label.text(), '历史记录')
 
     def test_f1_shortcut_opens_about(self):
@@ -1137,8 +1143,8 @@ class TestShortcutsAndNavigation(_GuiTestBase):
     def test_page_changed_history_refreshes_table(self):
         window = self._window()
         window.history_table.refresh = MagicMock()
-        window._on_page_changed(3)
-        self.assertEqual(window.stack.currentIndex(), 3)
+        window._on_page_changed(4)
+        self.assertEqual(window.stack.currentIndex(), 4)
         window.history_table.refresh.assert_called_once()
 
     def _record(self, filepath, fmt='mp4', options=None, output=''):

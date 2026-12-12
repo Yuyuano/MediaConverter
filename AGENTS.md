@@ -1,6 +1,6 @@
 # Project Overview
 
-MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与 Textual TUI 两套完全解耦的界面共享 `core/` 纯逻辑层，通过 FFmpeg / ffprobe 子进程完成视频、图片、音频互转（剪辑、裁剪、压缩、批量、拼接、硬件加速、自动更新），可打包为便携版 / 安装版，跨 **Windows / Linux / macOS**。技术栈：Python 3.12 · PyQt6 · Textual · FFmpeg · PyInstaller · GitHub Actions。
+MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与 Textual TUI 两套完全解耦的界面共享 `core/` 纯逻辑层，通过 FFmpeg / ffprobe 子进程完成视频、图片、音频互转（剪辑、裁剪、压缩、批量、硬件加速、自动更新），可打包为便携版 / 安装版，跨 **Windows / Linux / macOS**。技术栈：Python 3.12 · PyQt6 · Textual · FFmpeg · PyInstaller · GitHub Actions。
 
 ## Essential Commands
 
@@ -19,14 +19,14 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 # 静态检查（与 CI 同一配置：语法错误 + 未定义名称）
 .venv\Scripts\ruff check .
 
-# 打包（--ui gui|tui|both × --variant full|slim）
+# 打包（--ui gui|tui|both × --variant full|slim|both）
 .venv\Scripts\python build.py --ui both --variant slim
 .venv\Scripts\python build.py --ui tui --variant slim --dry-run
 .venv\Scripts\python pack_release.py          # -> dist-release/*.zip（Windows）/ *.tar.gz（POSIX）
 .venv\Scripts\python build_installer.py       # 仅 Windows：Inno Setup 安装包
 
 # 发版（版本号唯一来源：core/constants.py 的 APP_VERSION；tag 必须等于 v<APP_VERSION>，否则 release.yml 在构建前直接失败）
-git tag v5.6.7 && git push origin v5.6.7
+git tag v5.7.0 && git push origin v5.7.0
 ```
 
 POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS dmg 见打包指南。
@@ -53,6 +53,7 @@ POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS
 | FFmpeg 探测顺序、GPU 硬件编码（NVENC/AMF/QSV/VideoToolbox/VAAPI）、命令构建 | [`docs/agent-guides/ffmpeg-and-gpu.md`](docs/agent-guides/ffmpeg-and-gpu.md) |
 | 跨平台契约、只读安装回落、字体栈、非 Windows 安装/更新降级 | [`docs/agent-guides/platform.md`](docs/agent-guides/platform.md) |
 | GUI：主窗口 / 页面 / 控件 / 主题 QSS / design / 线程安全 | [`gui/Agent.md`](gui/Agent.md) |
+| 视频预览与实时剪辑（libmpv 嵌入、EditModel、时间轴、帧精确导出、打包运行库） | [`docs/agent-guides/video-editing.md`](docs/agent-guides/video-editing.md) |
 | TUI：分层、线程模型、i18n、日志闸门、布局回归 | [`tui/Agent.md`](tui/Agent.md) |
 | 打包（PyInstaller / AppImage / dmg）、Inno Setup 安装包、CI 与发版 | [`docs/agent-guides/build-and-release.md`](docs/agent-guides/build-and-release.md) |
 | 测试布局、平台夹具、CI 失败排查 | [`docs/agent-guides/testing.md`](docs/agent-guides/testing.md) |

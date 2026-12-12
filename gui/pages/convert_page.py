@@ -4,7 +4,7 @@
 ---------
 ::
 
-    ┌ 页头：标题 + 一句话流程说明 ────────────── [批量转换] [视频拼接] ┐
+    ┌ 页头：标题 + 一句话流程说明 ────────────────── [批量转换] ┐
     ├──────────────────── QSplitter（可拖拽，窄窗口自动上下堆叠）──────┤
     │ 左列（选什么）                          │ 右列（怎么转）          │
     │  ① 源文件  drop zone + 媒体信息          │  ③ 转换参数（内部滚动）  │
@@ -110,17 +110,6 @@ class ConvertPage(QWidget):
         self.btn_batch.setToolTip("一次转换多个文件（Ctrl+B）")
         self.btn_batch.clicked.connect(self._open_batch)
         self.header.add_action(self.btn_batch)
-
-        self.btn_concat = QPushButton("视频拼接")
-        self.btn_concat.setObjectName("ghostBtn")
-        D.apply_control_height(self.btn_concat, D.H_BUTTON)
-        self.btn_concat.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_concat.setToolTip("把多段视频按顺序合并成一个文件")
-        self.btn_concat.clicked.connect(self._open_concat)
-        # 必须挂到页头动作区，否则按钮没有父控件、界面上完全不显示（漏过一版）
-        self.header.add_action(self.btn_concat)
-        if self._media_type != 'video':
-            self.btn_concat.setVisible(False)
         body_layout.addWidget(self.header)
 
         # ── 左右分栏 ──
@@ -681,14 +670,6 @@ class ConvertPage(QWidget):
             return
         from gui.dialogs.batch_dialog import BatchDialog
         dlg = BatchDialog(self._converter, self)
-        dlg.exec()
-
-    def _open_concat(self):
-        if self.is_converting():
-            QMessageBox.warning(self, "提示", "当前有转换任务正在进行，请等待完成或取消后再进行拼接")
-            return
-        from gui.dialogs.concat_dialog import ConcatDialog
-        dlg = ConcatDialog(self._converter, self)
         dlg.exec()
 
     def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = ''):

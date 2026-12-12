@@ -6,7 +6,7 @@ import logging
 import threading
 from collections import OrderedDict
 from pathlib import Path
-from typing import Optional, Dict
+from typing import List, Optional, Dict
 
 from .options import ConvertOptions
 from .constants import FFMPEG_SUBPROCESS_TIMEOUT
@@ -17,6 +17,84 @@ logger = logging.getLogger('MediaConverter')
 _CROP_DETECT_RE = re.compile(r'crop=(\d+):(\d+):(\d+):(\d+)')
 
 _INFO_CACHE_MAX = 200
+_KEYFRAME_CACHE_MAX = 50
+
+# ffprobe JSON 里合法的 pts_time 行（解析失败时的兜底路径）
+_JSON_PTS_RE = re.compile(r'"pts_time"\s*:\s*"([\d.]+)"')
+
+
+def parse_keyframe_times(payload: str) -> List[float]:
+    """解析 ``ffprobe -show_entries frame=pts_time -of json`` 输出为时间戳列表
+
+    对 JSON 损坏的输入回退到正则提取，保证「拿不到列表」时返回空列表而不是
+    抛异常（关键帧吸附是可选增强，不能拖垮剪辑页）。
+
+    Args:
+        payload: ffprobe 的 stdout
+
+    Returns:
+        List[float]: 升序去重的关键帧时间戳（秒）
+    """
+    if not payload or not payload.strip():
+        return []
+    values: List[float] = []
+    try:
+        data = json.loads(payload)
+        frames = data.get('frames') or []
+        for frame in frames:
+            if not isinstance(frame, dict):
+                continue
+            raw = frame.get('pts_time')
+            try:
+                number = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if number >= 0:
+                values.append(number)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        for raw in _JSON_PTS_RE.findall(payload):
+            try:
+                number = float(raw)
+            except (TypeError, ValueError):
+                continue
+            if number >= 0:
+                values.append(number)
+    return sorted(set(round(value, 6) for value in values))
+
+
+
+def parse_streams(payload: str) -> List[Dict]:
+    """解析 ffprobe ``-show_entries stream=... -of json`` 输出为轨道列表
+
+    Returns:
+        List[Dict]: 每项含 ``index / type / codec / language / title``；
+            解析失败返回空列表
+    """
+    if not payload or not payload.strip():
+        return []
+    try:
+        data = json.loads(payload)
+    except (json.JSONDecodeError, ValueError, TypeError):
+        return []
+    streams = []
+    for stream in data.get('streams') or []:
+        if not isinstance(stream, dict):
+            continue
+        tags = stream.get('tags') or {}
+        if not isinstance(tags, dict):
+            tags = {}
+        try:
+            index = int(stream.get('index'))
+        except (TypeError, ValueError):
+            continue
+        streams.append({
+            'index': index,
+            'type': str(stream.get('codec_type') or ''),
+            'codec': str(stream.get('codec_name') or ''),
+            'language': str(tags.get('language') or ''),
+            'title': str(tags.get('title') or ''),
+        })
+    return streams
 
 
 class MediaProbe:
@@ -25,6 +103,7 @@ class MediaProbe:
     def __init__(self, ffmpeg_mgr, process_start=None, process_end=None):
         self._mgr = ffmpeg_mgr
         self._info_cache: OrderedDict[tuple, dict] = OrderedDict()
+        self._keyframe_cache: OrderedDict[tuple, List[float]] = OrderedDict()
         # ConversionQueue 会在线程池里共享同一个 MediaConverter / MediaProbe，
         # OrderedDict 的 get + move_to_end + popitem 组合不是原子的（会抛 KeyError）。
         self._cache_lock = threading.Lock()
@@ -141,6 +220,83 @@ class MediaProbe:
             return float(r.stdout.strip()) if r.stdout.strip() else 0.0
         except (OSError, subprocess.SubprocessError, ValueError):
             return 0.0
+
+    def _cache_get_cached(self, cache: OrderedDict, key: tuple):
+        """通用 LRU 读取（与 ``_cache_get`` 同锁，返回 None 表示未命中）"""
+        with self._cache_lock:
+            value = cache.get(key)
+            if value is not None:
+                cache.move_to_end(key)
+            return value
+
+    def _cache_put_cached(self, cache: OrderedDict, key: tuple, value,
+                          max_size: int):
+        with self._cache_lock:
+            cache[key] = value
+            cache.move_to_end(key)
+            while len(cache) > max_size:
+                cache.popitem(last=False)
+
+    def get_keyframes(self, filepath: str) -> List[float]:
+        """探测视频的关键帧时间戳（剪辑时间轴吸附 / 流复制校验用）
+
+        使用 ``ffprobe -skip_frame nokey`` 只读关键帧，不触发解码；结果按
+        「绝对路径 + 文件指纹」缓存 50 条，文件被替换后自动失效。探测失败
+        / 超时返回空列表（吸附是可选增强，不阻塞主流程）。
+
+        Args:
+            filepath: 视频路径
+
+        Returns:
+            List[float]: 升序关键帧时间戳（秒）；无结果时为空列表
+        """
+        if not self._ffprobe_path:
+            return []
+        key = self._cache_key(filepath)
+        cached = self._cache_get_cached(self._keyframe_cache, key)
+        if cached is not None:
+            return cached
+        cmd = [
+            self._ffprobe_path, '-v', 'error',
+            '-select_streams', 'v:0',
+            '-skip_frame', 'nokey',
+            '-show_entries', 'frame=pts_time',
+            '-of', 'json',
+            os.path.abspath(filepath),
+        ]
+        try:
+            _code, stdout, _err = self._run_capture(
+                cmd, FFMPEG_SUBPROCESS_TIMEOUT * 2)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        frames = parse_keyframe_times(stdout)
+        self._cache_put_cached(
+            self._keyframe_cache, key, frames, _KEYFRAME_CACHE_MAX)
+        return frames
+
+    def get_streams(self, filepath: str) -> List[Dict]:
+        """探测音轨 / 字幕轨列表（多轨选择 UI 用）
+
+        Args:
+            filepath: 媒体文件路径
+
+        Returns:
+            List[Dict]: 轨道摘要；探测失败返回空列表
+        """
+        if not self._ffprobe_path:
+            return []
+        cmd = [
+            self._ffprobe_path, '-v', 'error',
+            '-show_entries',
+            'stream=index,codec_type,codec_name:stream_tags=language,title',
+            '-of', 'json', os.path.abspath(filepath),
+        ]
+        try:
+            _code, stdout, _err = self._run_capture(
+                cmd, FFMPEG_SUBPROCESS_TIMEOUT)
+        except (OSError, subprocess.SubprocessError, ValueError):
+            return []
+        return parse_streams(stdout)
 
     def get_file_summary(self, filepath: str) -> Dict:
         info = self.get_info(filepath)

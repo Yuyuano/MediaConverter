@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""TUI 文件类弹窗：覆盖确认 / 单行输入 / 视频拼接 / 批量转换 / 命令预览
+"""TUI 文件类弹窗：覆盖确认 / 单行输入 / 批量转换 / 命令预览
 
 从 :mod:`tui.app` 拆出的 ``ModalScreen`` 子类（Tier 1 纯搬运，文案与交互
 原样保留）。弹窗只通过 ``self.app`` 的公开能力与主应用交互；不 import
 ``tui.app``（避免循环导入），由 :mod:`tui.app` re-export 这些类。
 """
 
-from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Optional
 
 from textual.app import ComposeResult
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, Static, Switch, TextArea
+from textual.widgets import Button, Input, Static, TextArea
 
 from .i18n import t
 
@@ -104,89 +103,6 @@ class TextPromptModal(ModalScreen[Optional[str]]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         if event.button.id == 'prompt-ok':
             self._submit()
-        else:
-            self.dismiss(None)
-
-
-class ConcatModal(ModalScreen[Optional[Tuple[List[str], str, bool]]]):
-    """视频拼接：每行一个路径，按行顺序合并。"""
-
-    CSS = """
-    ConcatModal { align: center middle; }
-    #concat-box { width: 90%; height: 80%; padding: 1 2;
-                  border: round $primary; background: $surface; }
-    #concat-box .title { text-style: bold; }
-    #concat-hint { color: $text-muted; margin-bottom: 1; }
-    #concat-inputs { height: 1fr; }
-    #concat-output { margin-top: 1; }
-    #concat-copy-row { height: auto; align-vertical: middle; margin-top: 1; }
-    #concat-copy-row Label { margin-left: 1; padding-top: 1; }
-    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
-    .button-row Button { margin: 0 1; }
-    """
-    BINDINGS = [('escape', 'cancel', t('取消', 'Cancel'))]
-
-    def __init__(self, initial_input: str = ''):
-        super().__init__()
-        self._initial_input = initial_input
-
-    def compose(self) -> ComposeResult:
-        with Vertical(id='concat-box'):
-            yield Static(t('视频拼接', 'Concatenate videos'), classes='title')
-            yield Static(
-                t('每行一个视频路径，按行顺序拼接；流复制最快且无损。',
-                  'One video path per line, joined in order; stream copy is fastest and lossless.'),
-                id='concat-hint',
-            )
-            yield TextArea(
-                text=self._initial_input,
-                id='concat-inputs',
-                placeholder=t('第一段视频路径\n第二段视频路径',
-                              'First video path\nSecond video path'),
-            )
-            yield Input(
-                value=self._default_output(),
-                placeholder=t('输出文件路径（如 merged.mp4）', 'Output path (e.g. merged.mp4)'),
-                id='concat-output',
-            )
-            with Horizontal(id='concat-copy-row'):
-                yield Switch(value=True, id='concat-copy')
-                yield Label(t('流复制（无损，推荐）', 'Stream copy (lossless, recommended)'))
-            with Horizontal(classes='button-row'):
-                yield Button(t('开始拼接', 'Start'), variant='primary', id='concat-go')
-                yield Button(t('取消', 'Cancel'), id='concat-cancel')
-
-    def _default_output(self) -> str:
-        first = self._initial_input.strip()
-        if not first:
-            return ''
-        source = Path(first)
-        return str(source.with_name(f'{source.stem}_concat.mp4'))
-
-    def action_cancel(self) -> None:
-        self.dismiss(None)
-
-    def _start(self) -> None:
-        lines = self.query_one('#concat-inputs', TextArea).text.splitlines()
-        inputs = [line.strip().strip('"').strip("'") for line in lines]
-        inputs = [line for line in inputs if line]
-        output = self.query_one('#concat-output', Input).value.strip()
-        if len(inputs) < 2:
-            self.app.notify(
-                t('请至少填写 2 个视频路径', 'Enter at least two video paths'),
-                severity='warning', title=t('视频拼接', 'Concatenate'))
-            return
-        if not output:
-            self.app.notify(
-                t('请填写输出文件路径', 'Enter an output path'),
-                severity='warning', title=t('视频拼接', 'Concatenate'))
-            return
-        stream_copy = bool(self.query_one('#concat-copy', Switch).value)
-        self.dismiss((inputs, output, stream_copy))
-
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        if event.button.id == 'concat-go':
-            self._start()
         else:
             self.dismiss(None)
 

@@ -155,7 +155,7 @@ def tearDownModule():
     _SESSION_TMP.cleanup()
 
 
-def _release(version='5.7.0', assets=True):
+def _release(version='9.9.9', assets=True):
     """构造一个 ReleaseInfo（默认带 TUI Full 便携版 zip 附件）"""
     asset_list = []
     if assets:
@@ -175,7 +175,7 @@ def _release(version='5.7.0', assets=True):
     })
 
 
-def _update_result(version='5.7.0', assets=True):
+def _update_result(version='9.9.9', assets=True):
     """发现新版本的检查结果"""
     return updater.UpdateCheckResult(True, APP_VERSION, latest=_release(version, assets))
 
@@ -352,7 +352,7 @@ class TestAboutModal(_UpdateCase):
             self.assertTrue(ready, f'检查更新后状态未刷新：{_about_status(modal)!r}')
             self.assertTrue(check.called)
             status = _about_status(modal)
-            self.assertIn('5.7.0', status)
+            self.assertIn('9.9.9', status)
             self.assertIn('新版本', status)
             self.assertTrue(modal.query_one('#about-view', Button).display)
             # 手动检查成功后记录检查时间
@@ -396,19 +396,19 @@ class TestAboutModal(_UpdateCase):
             await _press_button(modal, '#about-view')
             await wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
             self.assertIsInstance(app.screen, UpdateModal)
-            self.assertEqual(app.screen._version, '5.7.0')
+            self.assertEqual(app.screen._version, '9.9.9')
 
     async def test_ignored_version_row_and_restore(self):
         """已有忽略版本时显示提示与「恢复提醒」，点击后清空"""
         settings = _settings(self.tmp, auto_check=False)
-        settings.ignore_version('5.7.0')
+        settings.ignore_version('9.9.9')
         async with _app(settings) as (app, pilot):
             await _open_about(pilot, app)
             modal = app.screen
             row = modal.query_one('#about-ignored-row')
             self.assertTrue(row.display)
             ignored = str(modal.query_one('#about-ignored', Static).content)
-            self.assertIn('5.7.0', ignored)
+            self.assertIn('9.9.9', ignored)
             await _press_button(modal, '#about-restore')
             await wait_until(pilot, lambda: settings.ignored_version == '')
             self.assertEqual(settings.ignored_version, '')
@@ -426,7 +426,7 @@ class TestUpdateModalActions(_UpdateCase):
             modal = UpdateModal(_update_result(), settings, _source_build(self.tmp))
             app.push_screen(modal)
             await _wait_modal(pilot, app, UpdateModal, '#update-apply')
-            self.assertIn('5.7.0', str(modal.query_one('.title', Static).content))
+            self.assertIn('9.9.9', str(modal.query_one('.title', Static).content))
             subtitle = str(modal.query_one('#update-subtitle', Static).content)
             self.assertIn(APP_VERSION, subtitle)
             self.assertIn('2026-12-06', subtitle)
@@ -450,7 +450,7 @@ class TestUpdateModalActions(_UpdateCase):
             await _press_button(app.screen, '#update-later')
             await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
             self.assertNotIsInstance(app.screen, UpdateModal)
-            self.assertIn('5.7.0', app._notified_versions)
+            self.assertIn('9.9.9', app._notified_versions)
             self.assertEqual(settings.ignored_version, '')
 
     async def test_escape_equals_later_without_quitting(self):
@@ -463,7 +463,7 @@ class TestUpdateModalActions(_UpdateCase):
             await wait_until(
                 pilot, lambda: not isinstance(app.screen, (AboutModal, UpdateModal)))
             self.assertNotIsInstance(app.screen, UpdateModal)
-            self.assertIn('5.7.0', app._notified_versions)
+            self.assertIn('9.9.9', app._notified_versions)
             self.assertFalse(getattr(app, '_exit', False))
 
     async def test_never_remind_persists_ignored_version(self):
@@ -475,8 +475,8 @@ class TestUpdateModalActions(_UpdateCase):
             await _press_button(app.screen, '#update-never')
             await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
             self.assertNotIsInstance(app.screen, UpdateModal)
-            self.assertEqual(settings.ignored_version, '5.7.0')
-            self.assertEqual(self._settings_file().get('ignored_version'), '5.7.0')
+            self.assertEqual(settings.ignored_version, '9.9.9')
+            self.assertEqual(self._settings_file().get('ignored_version'), '9.9.9')
 
     async def test_apply_on_source_run_opens_download_page(self):
         """源码运行点「立即更新」→ 用浏览器打开 Release 页面，不下载不退出"""
@@ -513,7 +513,7 @@ class TestUpdateModalActions(_UpdateCase):
         """便携版点「立即更新」→ 下载 → apply_update → 退出 App"""
         # 应用内更新只支持 Windows，POSIX runner 上必须钉成 Windows
         settings = _settings(self.tmp, auto_check=False, auto_download=False)
-        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
         package.write_bytes(b'zip')
 
         def fake_download(asset, dest_dir=None, timeout=90.0, progress=None, cancel=None,
@@ -541,12 +541,12 @@ class TestUpdateModalActions(_UpdateCase):
                 self.assertEqual(args[1], modal._build_info)
                 self.assertEqual(args[2], os.getpid())
                 self.assertTrue(quit_mock.called)
-                self.assertEqual(settings.downloaded_version, '5.7.0')
+                self.assertEqual(settings.downloaded_version, '9.9.9')
 
     async def test_apply_blocked_while_conversion_running(self):
         """转换 / 安装任务进行中不得启动更新器：主进程被线程拖住会空等。"""
         settings = _settings(self.tmp, auto_check=False, auto_download=False)
-        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
         package.write_bytes(b'zip')
         with windows_platform():
             async with _app(settings) as (app, pilot):
@@ -573,9 +573,9 @@ class TestUpdateModalActions(_UpdateCase):
     async def test_auto_download_reuses_existing_package(self):
         """已有下载包时打开即复用，不再下载"""
         settings = _settings(self.tmp, auto_check=False, auto_download=True)
-        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
         package.write_bytes(b'zip')
-        settings.remember_download('5.7.0', package)
+        settings.remember_download('9.9.9', package)
         with windows_platform():
             async with _app(settings) as (app, pilot):
                 modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
@@ -602,7 +602,7 @@ class TestAutoUpdateCheck(_UpdateCase):
                 pushed = await wait_until(pilot, lambda: isinstance(app.screen, UpdateModal))
                 self.assertTrue(pushed, '自动检查发现新版本后应弹出 UpdateModal')
                 self.assertTrue(check.called)
-                self.assertIn('5.7.0', app._notified_versions)
+                self.assertIn('9.9.9', app._notified_versions)
         # 自动检查成功后写回检查时间（仅临时设置文件）
         self.assertGreater(settings.last_check, 0)
         self.assertIn('last_check', self._settings_file())
@@ -651,8 +651,8 @@ class TestAutoUpdateCheck(_UpdateCase):
                 await settle(pilot)
             self.assertNotIsInstance(app.screen, UpdateModal)
             self.assertTrue(notify.called)
-            self.assertIn('5.7.0', str(notify.call_args.args[0]))
-            self.assertIn('5.7.0', app._notified_versions)
+            self.assertIn('9.9.9', str(notify.call_args.args[0]))
+            self.assertIn('9.9.9', app._notified_versions)
             app._busy = False
 
     async def test_modal_open_degrades_to_notify(self):
@@ -688,7 +688,7 @@ class TestAutoUpdateCheck(_UpdateCase):
     async def test_auto_check_skips_ignored_version(self):
         """被忽略的版本不再自动提醒"""
         settings = _settings(self.tmp, auto_check=False)
-        settings.ignore_version('5.7.0')
+        settings.ignore_version('9.9.9')
         async with _app(settings) as (app, pilot):
             with patch.object(app, 'notify') as notify:
                 app._on_auto_update_result(_update_result())
@@ -718,7 +718,7 @@ class TestUpdatePlatformFallback(_UpdateCase):
     async def test_posix_apply_now_opens_page_without_applying(self):
         """_apply_now 在非 Windows 不调用 apply_update，只打开 Release 页面"""
         settings = _settings(self.tmp, auto_check=False, auto_download=False)
-        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
         package.write_bytes(b'zip')
         async with _app(settings) as (app, pilot):
             modal = self._modal(settings)
@@ -739,7 +739,7 @@ class TestUpdatePlatformFallback(_UpdateCase):
     async def test_posix_apply_now_open_failure_warns(self):
         """浏览器打不开时给出可复制地址，仍不调用 apply_update"""
         settings = _settings(self.tmp, auto_check=False, auto_download=False)
-        package = self.tmp / 'MediaConverterTUI-v5.7.0-full.zip'
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
         package.write_bytes(b'zip')
         async with _app(settings) as (app, pilot):
             modal = self._modal(settings)

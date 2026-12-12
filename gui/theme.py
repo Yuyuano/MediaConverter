@@ -413,6 +413,9 @@ _ICON_BODIES: Dict[str, str] = {
     'window':    '<rect x="3" y="4.5" width="18" height="15" rx="2.5"/><path d="M3 9h18"/>',
     'power':     '<path d="M12 4v8"/><path d="M7.8 6.2a7.5 7.5 0 1 0 8.4 0"/>',
     'play':      '<path d="M8 5.5l11 6.5-11 6.5z"/>',
+    'pause':     '<path d="M9 5.5v13"/><path d="M15 5.5v13"/>',
+    'scissors':  '<circle cx="6.5" cy="17.5" r="2.5"/><circle cx="17.5" cy="17.5" r="2.5"/>'
+                 '<path d="M8.5 15.7L19 4"/><path d="M15.5 15.7L5 4"/>',
     'log':       '<path d="M5 7.5l4 4-4 4"/><path d="M12 15.5h7"/>',
     'warning':   '<path d="M12 4.5l8.5 15h-17z"/><path d="M12 10v4"/>'
                  '<path d="M12 17.2v.3"/>',

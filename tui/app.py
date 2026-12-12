@@ -76,7 +76,6 @@ from .worker import (
     bootstrap,
     build_options,
     command_preview,
-    concat_videos,
     detect_crop,
     ffmpeg_source_label,
     gpu_advice_pairs,
@@ -108,7 +107,6 @@ from .worker import (
 from .modals_files import (  # noqa: F401
     BatchModal,
     CommandModal,
-    ConcatModal,
     OverwriteModal,
     TextPromptModal,
 )
@@ -216,7 +214,6 @@ class MediaConverterTUI(App):
         ('f', 'focus_filter', t('过滤结果', 'Filter results')),
         ('r', 'refresh_history', t('刷新历史', 'Refresh history')),
         ('ctrl+r', 'replay_history', t('回放选中历史', 'Replay selected history')),
-        ('j', 'concat', t('视频拼接', 'Concatenate')),
         ('t', 'toggle_theme', t('切换主题', 'Toggle theme')),
         ('z', 'toggle_pause', t('暂停/恢复队列', 'Pause/resume queue')),
         ('f1', 'about', t('关于', 'About')),
@@ -435,7 +432,6 @@ class MediaConverterTUI(App):
                     with Horizontal(classes='button-row'):
                         yield Button(t('暂停队列 (z)', 'Pause queue (z)'),
                                      id='btn-pause', disabled=True)
-                        yield Button(t('视频拼接 (j)', 'Concatenate (j)'), id='btn-concat')
                     with Horizontal(classes='button-row'):
                         yield Button(t('切换主题 (t)', 'Toggle theme (t)'), id='btn-theme')
 
@@ -1196,65 +1192,6 @@ class MediaConverterTUI(App):
                       name=Path(str(record.get('file') or '')).name),
                     title=t('历史记录', 'History'))
 
-    def action_concat(self) -> None:
-        """视频拼接（j）"""
-        if self._reject_when_modal():
-            return
-        if not self._ensure_idle():
-            return
-        initial = self._input_path()
-        self.push_screen(ConcatModal(initial), self._on_concat_result)
-
-    def _on_concat_result(self, result: Optional[Tuple[List[str], str, bool]]) -> None:
-        """拼接弹窗返回：启动后台任务。"""
-        if not result:
-            return
-        inputs, output, stream_copy = result
-        if not self._ensure_idle():
-            return
-        self._mode = 'single'
-        self._busy = True
-        self._cancel_requested = False
-        self._set_running(True)
-        self.query_one('#tabs', TabbedContent).active = 'pane-log'
-        self._progress_bar().update(total=100, progress=0)
-        self._set_text('#phase', phase_label('concat'))
-        self._set_text('#eta', '')
-        ensure_tui_log_handler(self._log_handler)
-        self._concat_job(inputs, output, stream_copy)
-
-    @work(thread=True, exit_on_error=False)
-    def _concat_job(self, inputs: List[str], output: str, stream_copy: bool) -> None:
-        """后台：执行视频拼接"""
-        try:
-            success = concat_videos(
-                self.converter, inputs, output, stream_copy, self._events())
-        except Exception:  # noqa: BLE001 - 工作线程必须回报结果
-            logger.error('拼接工作线程异常', exc_info=True)
-            success = False
-        self._deliver(self._on_concat_done, success, output)
-
-    def _on_concat_done(self, success: bool, output: str) -> None:
-        """拼接完成（UI 线程）"""
-        self._busy = False
-        self._mode = None
-        self._set_running(False)
-        if success:
-            self._progress_bar().update(progress=100)
-            self._set_text('#phase', phase_label('done'))
-            self._append_result(self._now(), Path(output).name, 'CONCAT',
-                                Path(output).name)
-            self.query_one('#tabs', TabbedContent).active = 'pane-result'
-            self.notify(t('拼接完成: {name}', 'Concatenated: {name}',
-                          name=Path(output).name), title=t('完成', 'Done'))
-        elif self._cancel_requested:
-            self._set_text('#phase', phase_label('cancelled'))
-        else:
-            self._set_text('#phase', phase_label('failed'))
-            self.notify(t('拼接失败，详见日志', 'Concatenation failed, see the log'),
-                        severity='error', title=t('失败', 'Failed'))
-        self._cancel_requested = False
-
     def action_toggle_theme(self) -> None:
         """在终端明 / 暗主题之间切换（t），并持久化偏好。"""
         self._theme_name = (
@@ -1729,7 +1666,6 @@ class MediaConverterTUI(App):
             'btn-preview': self.action_preview,
             'btn-crop': self.action_detect_crop,
             'btn-pause': self.action_toggle_pause,
-            'btn-concat': self.action_concat,
             'btn-theme': self.action_toggle_theme,
             'btn-replay': self.action_replay_history,
             'btn-preset-apply': self._apply_selected_preset,
@@ -1778,7 +1714,7 @@ class MediaConverterTUI(App):
             running: 是否有任务在跑
         """
         for button_id in ('#btn-convert', '#btn-batch', '#btn-crop',
-                          '#btn-preview', '#btn-concat'):
+                          '#btn-preview'):
             try:
                 self.query_one(button_id, Button).disabled = running
             except NoMatches:

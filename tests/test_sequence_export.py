@@ -1,0 +1,336 @@
+"""多段序列导出命令（core/sequence_export.py）测试：只校验命令形状，不执行 FFmpeg。"""
+import sys
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).parent.parent
+sys.path.insert(0, str(ROOT))
+
+from core.command_builder import CommandBuilder  # noqa: E402
+from core.edit import EditModel  # noqa: E402
+from core.sequence import SequenceClip  # noqa: E402
+from core.sequence_export import (  # noqa: E402
+    build_sequence_plan, sequence_notes,
+)
+
+
+class _Mgr:
+    gpu_type = None
+    gpu_status = None
+
+
+class _StubConverter:
+    ffmpeg_path = '/fake/ffmpeg'
+    gpu_type = ''
+
+    def __init__(self):
+        self.command_builder = CommandBuilder(_Mgr())
+
+
+class _NoFFmpegConverter(_StubConverter):
+    ffmpeg_path = ''
+
+
+class _VaapiStatus:
+    usable = True
+    encoder = 'h264_vaapi'
+
+
+class _VaapiMgr:
+    gpu_type = 'vaapi'
+    gpu_status = _VaapiStatus()
+
+
+class _VaapiConverter(_StubConverter):
+    gpu_type = 'vaapi'
+
+    def __init__(self):
+        self.command_builder = CommandBuilder(_VaapiMgr())
+
+
+def _clip(source='C:/tmp/a.mp4', duration=10.0, start=0.0, end=None,
+          width=1280, height=720, fps=30.0, has_audio=True):
+    return SequenceClip(source=source, duration=duration, start=start, end=end,
+                        width=width, height=height, fps=fps,
+                        has_audio=has_audio)
+
+
+def _two_clips():
+    return [
+        _clip('C:/tmp/a.mp4', 10.0),
+        _clip('C:/tmp/b.mp4', 5.0, width=1920, height=1080, fps=25.0),
+    ]
+
+
+def _model(**kwargs):
+    values = {'width': 1280, 'height': 720, 'fps': 30.0}
+    values.update(kwargs)
+    return EditModel(**values)
+
+
+def _build(model=None, clips=None, filename='out.mp4', converter=None, **kwargs):
+    return build_sequence_plan(
+        converter if converter is not None else _StubConverter(),
+        clips if clips is not None else _two_clips(),
+        str(Path('C:/tmp') / filename),
+        model if model is not None else _model(), **kwargs)
+
+
+def _plan(model=None, clips=None, filename='out.mp4', **kwargs):
+    plan = _build(model, clips, filename, **kwargs)
+    assert plan is not None
+    return plan
+
+
+def _value_after(cmd, flag):
+    try:
+        return cmd[cmd.index(flag) + 1]
+    except (ValueError, IndexError):
+        return ''
+
+
+def _contains_sequence(cmd, sequence):
+    size = len(sequence)
+    return any(cmd[index:index + size] == sequence
+               for index in range(len(cmd) - size + 1))
+
+
+class TestCommandShape(unittest.TestCase):
+
+    def test_two_inputs_with_input_side_trim(self):
+        clips = [_clip('C:/tmp/a.mp4', 10.0, start=1.5, end=4.5),
+                 _clip('C:/tmp/b.mp4', 5.0)]
+        plan = _plan(clips=clips)
+        cmd = plan.cmd
+        self.assertEqual(cmd.count('-i'), 2)
+        self.assertEqual(cmd.count('-ss'), 2)
+        self.assertEqual(cmd.count('-t'), 2)
+        self.assertTrue(_contains_sequence(
+            cmd, ['-ss', '00:00:01.500', '-t', '00:00:03.000',
+                  '-i', 'C:/tmp/a.mp4']))
+        self.assertTrue(_contains_sequence(
+            cmd, ['-ss', '00:00:00.000', '-t', '00:00:05.000',
+                  '-i', 'C:/tmp/b.mp4']))
+
+    def test_filter_complex_pipeline_and_maps(self):
+        graph = _value_after(_plan().cmd, '-filter_complex')
+        self.assertIn('[0:v]', graph)
+        self.assertIn('[1:v]', graph)
+        self.assertIn('scale=1280:720:force_original_aspect_ratio=decrease', graph)
+        self.assertIn('pad=1280:720:(ow-iw)/2:(oh-ih)/2', graph)
+        self.assertIn('setsar=1', graph)
+        self.assertIn('fps=30', graph)
+        self.assertIn('[0:a]aformat=sample_fmts=fltp:sample_rates=48000:'
+                      'channel_layouts=stereo,aresample=async=1:first_pts=0[a0]',
+                      graph)
+        self.assertIn('[1:a]', graph)
+        self.assertIn('[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]', graph)
+        self.assertEqual(_value_after(_plan().cmd, '-map'), '[outv]')
+        self.assertIn('[outa]', _plan().cmd)
+
+    def test_transform_filters_apply_to_every_segment(self):
+        model = _model(crop_w=800, crop_h=600, crop_x=10, crop_y=20,
+                       rotate=90, flip_h=True)
+        graph = _value_after(_plan(model=model).cmd, '-filter_complex')
+        self.assertEqual(graph.count('crop=800:600:10:20'), 2)
+        self.assertEqual(graph.count('transpose=1'), 2)
+        self.assertEqual(graph.count('hflip'), 2)
+        self.assertTrue(graph.startswith('[0:v]crop=800:600:10:20,'))
+
+    def test_model_frame_format_overrides_first_clip(self):
+        model = _model(width=640, height=360, fps=24.0)
+        graph = _value_after(_plan(model=model).cmd, '-filter_complex')
+        self.assertIn('scale=640:360:force_original_aspect_ratio=decrease', graph)
+        self.assertIn('fps=24', graph)
+
+    def test_frame_format_falls_back_to_first_clip(self):
+        clips = [_clip('C:/tmp/a.mp4', 10.0, width=1920, height=1080, fps=25.0),
+                 _clip('C:/tmp/b.mp4', 5.0, width=1280, height=720, fps=30.0)]
+        plan = _plan(model=EditModel(), clips=clips)
+        graph = _value_after(plan.cmd, '-filter_complex')
+        self.assertIn('scale=1920:1080:force_original_aspect_ratio=decrease', graph)
+        self.assertIn('fps=25', graph)
+        self.assertTrue(any('取自第一段素材' in note for note in plan.notes))
+
+    def test_quality_passed_to_encoder(self):
+        plan = _plan(quality=23)
+        self.assertEqual(_value_after(plan.cmd, '-crf'), '23')
+
+    def test_single_clip_is_supported(self):
+        plan = _plan(clips=[_clip('C:/tmp/only.mp4', 4.0)])
+        graph = _value_after(plan.cmd, '-filter_complex')
+        self.assertIn('concat=n=1:v=1:a=1', graph)
+
+    def test_vaapi_upload_only_when_gpu_enabled(self):
+        model = _model()
+        clips = [_clip('C:/tmp/a.mp4', 4.0)]
+        gpu_plan = _plan(model=model, clips=clips,
+                         converter=_VaapiConverter(), use_gpu=True)
+        self.assertIn('format=nv12,hwupload',
+                      _value_after(gpu_plan.cmd, '-filter_complex'))
+        self.assertEqual(_value_after(gpu_plan.cmd, '-c:v'), 'h264_vaapi')
+        cpu_plan = _plan(model=model, clips=clips,
+                         converter=_VaapiConverter(), use_gpu=False)
+        self.assertNotIn('hwupload', _value_after(cpu_plan.cmd, '-filter_complex'))
+
+
+class TestAudio(unittest.TestCase):
+
+    def test_silent_clip_gets_anullsrc_input(self):
+        clips = [_clip('C:/tmp/a.mp4', 10.0, has_audio=True),
+                 _clip('C:/tmp/b.mp4', 5.0, has_audio=False)]
+        plan = _plan(clips=clips)
+        cmd = plan.cmd
+        self.assertEqual(cmd.count('-i'), 3)
+        self.assertIn('lavfi', cmd)
+        self.assertIn('anullsrc=r=48000:cl=stereo', cmd)
+        graph = _value_after(cmd, '-filter_complex')
+        # 第三个输入（索引 2）就是这一段的 anullsrc
+        self.assertIn('[0:a]aformat=', graph)
+        self.assertIn('[2:a]aformat=', graph)
+        self.assertIn('[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]', graph)
+
+    def test_all_silent_clips_get_separate_inputs(self):
+        clips = [_clip('C:/tmp/a.mp4', 4.0, has_audio=False),
+                 _clip('C:/tmp/b.mp4', 6.0, has_audio=False)]
+        plan = _plan(clips=clips)
+        cmd = plan.cmd
+        self.assertEqual(cmd.count('-i'), 4)
+        graph = _value_after(cmd, '-filter_complex')
+        self.assertIn('[2:a]aformat=', graph)
+        self.assertIn('[3:a]aformat=', graph)
+        self.assertTrue(any('静音音轨' in note for note in plan.notes))
+
+    def test_remove_audio_skips_audio_inputs_and_concat(self):
+        model = _model()
+        model.remove_audio = True
+        clips = [_clip('C:/tmp/a.mp4', 10.0, has_audio=True),
+                 _clip('C:/tmp/b.mp4', 5.0, has_audio=False)]
+        plan = _plan(model=model, clips=clips)
+        cmd = plan.cmd
+        self.assertEqual(cmd.count('-i'), 2)
+        self.assertNotIn('anullsrc=r=48000:cl=stereo', cmd)
+        self.assertEqual(cmd.count('-an'), 1)
+        graph = _value_after(cmd, '-filter_complex')
+        self.assertIn('concat=n=2:v=1:a=0[outv]', graph)
+        self.assertNotIn('[outa]', cmd)
+        self.assertNotIn('[outa]', graph)
+        self.assertEqual(cmd.count('-map'), 1)
+        self.assertTrue(any('已移除音频' in note for note in plan.notes))
+
+
+class TestMetadataAndSegment(unittest.TestCase):
+
+    def test_metadata_written_after_map_metadata(self):
+        plan = _plan(model=_model(metadata_title='标题', metadata_artist='作者'))
+        cmd = plan.cmd
+        self.assertIn('title=标题', cmd)
+        self.assertIn('artist=作者', cmd)
+        self.assertLess(cmd.index('-map_metadata'), cmd.index('title=标题'))
+        self.assertFalse(any('暂不支持高级处理' in note for note in plan.notes),
+                         '元数据是多段导出支持的功能，不应进「已忽略」提示')
+
+    def test_segment_uses_segment_muxer(self):
+        plan = _plan(model=_model(segment_seconds=60))
+        cmd = plan.cmd
+        self.assertEqual(_value_after(cmd, '-f'), 'segment')
+        self.assertEqual(_value_after(cmd, '-segment_time'), '60')
+        self.assertIn('expr:gte(t,n_forced*60)', cmd)
+        self.assertIsNotNone(plan.segment_pattern)
+        self.assertTrue(plan.segment_pattern.endswith('_part_%03d.mp4'))
+        self.assertTrue(plan.produce_check_path.endswith('_part_000.mp4'))
+        self.assertNotIn(plan.output_file, cmd)
+
+    def test_segment_seconds_kept_on_plan(self):
+        plan = _plan(model=_model(segment_seconds=30))
+        self.assertEqual(plan.segment_seconds, 30)
+        self.assertEqual(plan.cleanup_files, [])
+
+
+class TestAdvancedIgnored(unittest.TestCase):
+
+    def test_unsupported_advanced_params_noted_and_not_applied(self):
+        model = _model(speed=2.0, denoise='hqdn3d', loudnorm=True,
+                       watermark_text='水印', subtitle_file='C:/tmp/a.srt',
+                       audio_track=1)
+        plan = _plan(model=model)
+        note = ' '.join(plan.notes)
+        self.assertIn('多段序列暂不支持高级处理参数，已忽略：', note)
+        for fragment in ('speed', 'denoise', 'loudnorm', 'watermark_text',
+                         'subtitle_file', 'audio_track'):
+            self.assertIn(fragment, note)
+        graph = _value_after(plan.cmd, '-filter_complex')
+        self.assertNotIn('setpts', graph)
+        self.assertNotIn('hqdn3d', graph)
+        self.assertNotIn('loudnorm', graph)
+        self.assertNotIn('drawtext', graph)
+        self.assertNotIn('-af', plan.cmd)
+
+    def test_speed_only_still_builds_plan(self):
+        plan = _plan(model=_model(speed=1.5))
+        note = ' '.join(plan.notes)
+        self.assertIn('变速(speed)', note)
+        self.assertIn('concat=n=2:v=1:a=1', _value_after(plan.cmd, '-filter_complex'))
+
+
+class TestInvalidInputs(unittest.TestCase):
+
+    def test_empty_clips_returns_none(self):
+        self.assertIsNone(_build(clips=[]))
+
+    def test_non_clip_item_returns_none(self):
+        self.assertIsNone(_build(clips=[{'source': 'a.mp4'}]))
+
+    def test_zero_span_clip_returns_none(self):
+        self.assertIsNone(_build(clips=[_clip('C:/tmp/a.mp4', 10.0, start=4.0,
+                                             end=4.0)]))
+        self.assertIsNone(_build(clips=[_clip('C:/tmp/a.mp4', 0.0)]))
+
+    def test_empty_source_returns_none(self):
+        self.assertIsNone(_build(clips=[_clip('', 10.0)]))
+
+    def test_missing_frame_size_returns_none(self):
+        clips = [_clip('C:/tmp/a.mp4', 10.0, width=0, height=0)]
+        self.assertIsNone(_build(model=EditModel(fps=30), clips=clips))
+        # 只给单边尺寸不算「都有」，仍回退第一段；第一段也没有 → None
+        self.assertIsNone(_build(model=EditModel(width=1280, fps=30),
+                                 clips=clips))
+
+    def test_missing_fps_returns_none(self):
+        clips = [_clip('C:/tmp/a.mp4', 10.0, fps=0.0)]
+        self.assertIsNone(_build(model=EditModel(width=1280, height=720),
+                                 clips=clips))
+
+    def test_non_video_output_returns_none(self):
+        self.assertIsNone(_build(filename='out.mp3'))
+        self.assertIsNone(_build(filename='out.xyz'))
+        self.assertIsNone(_build(filename=''))
+
+    def test_missing_ffmpeg_returns_none(self):
+        self.assertIsNone(_build(converter=_NoFFmpegConverter()))
+
+
+class TestSequenceNotes(unittest.TestCase):
+
+    def test_empty(self):
+        self.assertEqual(sequence_notes([]), ['序列为空'])
+
+    def test_count_and_mixed_metadata(self):
+        notes = sequence_notes(_two_clips())
+        self.assertIn('共 2 段', notes)
+        self.assertTrue(any('分辨率不一致' in note for note in notes))
+        self.assertTrue(any('帧率不一致' in note for note in notes))
+
+    def test_silent_clip_note(self):
+        notes = sequence_notes([_clip(has_audio=True),
+                                 _clip(has_audio=False)])
+        self.assertTrue(any('静音音轨' in note for note in notes))
+
+    def test_remove_audio_note(self):
+        notes = sequence_notes([_clip(has_audio=True)], remove_audio=True)
+        self.assertTrue(any('已移除音频' in note for note in notes))
+        self.assertFalse(any('静音音轨' in note for note in notes))
+
+
+if __name__ == '__main__':
+    unittest.main()

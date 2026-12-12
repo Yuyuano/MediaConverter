@@ -33,6 +33,7 @@ MODULE_DOCS = (
     ROOT / 'docs' / 'agent-guides' / 'ffmpeg-and-gpu.md',
     ROOT / 'docs' / 'agent-guides' / 'build-and-release.md',
     ROOT / 'docs' / 'agent-guides' / 'testing.md',
+    ROOT / 'docs' / 'agent-guides' / 'video-editing.md',
 )
 
 _LINK_RE = re.compile(r'\]\(([^)]+)\)')

@@ -27,18 +27,18 @@ from gui.workers.update_worker import UpdateCacheWorker, UpdateCheckWorker, Upda
 from platform_fixtures import windows_platform  # noqa: E402
 
 
-def _asset(name='MediaConverter-v5.7.0-full.zip', size=1024):
+def _asset(name='MediaConverter-v9.9.9-full.zip', size=1024):
     return updater.ReleaseAsset(
         name=name, url=f'https://example.com/{name}', size=size)
 
 
-def _result(version='5.7.0', assets=None, current=APP_VERSION):
+def _result(version='9.9.9', assets=None, current=APP_VERSION):
     latest = updater.ReleaseInfo(
         version=version,
         tag=f'v{version}',
         title=f'MediaConverter v{version}',
         notes='## 更新内容\n- 新增自动更新\n- 修复若干问题',
-        page_url='https://github.com/Yuyuano/MediaConverter/releases/tag/v5.7.0',
+        page_url='https://github.com/Yuyuano/MediaConverter/releases/tag/v9.9.9',
         published_at='2026-12-06T10:00:00Z',
         assets=tuple(assets) if assets is not None else (_asset(),),
     )
@@ -103,7 +103,7 @@ class TestAboutDialog(_GuiTestBase):
     def test_manual_check_result_shown(self):
         dialog = self._dialog()
         dialog._on_checked(_result())
-        self.assertIn('发现新版本 v5.7.0', dialog.status_label.text())
+        self.assertIn('发现新版本 v9.9.9', dialog.status_label.text())
         self.assertFalse(dialog.btn_view_update.isHidden())
         self.assertGreater(updater.UpdateSettings.load(
             self.dir / 'update.json').last_check, 0.0)
@@ -125,9 +125,9 @@ class TestAboutDialog(_GuiTestBase):
             self.dir / 'update.json').last_check, 0.0)
 
     def test_ignored_version_row_and_restore(self):
-        self.settings.ignore_version('5.7.0')
+        self.settings.ignore_version('9.9.9')
         dialog = self._dialog()
-        self.assertIn('已忽略 v5.7.0', dialog.ignored_label.text())
+        self.assertIn('已忽略 v9.9.9', dialog.ignored_label.text())
         self.assertFalse(dialog.ignored_row.isHidden())
         dialog.btn_restore.click()
         self.assertEqual(self.settings.ignored_version, '')
@@ -174,7 +174,7 @@ class TestUpdateDialog(_GuiTestBase):
         # 更新包选择 / 按钮文案按 Windows 行为断言
         with windows_platform():
             dialog = self._dialog()
-            self.assertIn('发现新版本 v5.7.0', dialog.title_label.text())
+            self.assertIn('发现新版本 v9.9.9', dialog.title_label.text())
             self.assertIn('自动更新', dialog.notes_edit.toPlainText())
             self.assertEqual(dialog.btn_apply.text(), '下载并更新')
 
@@ -191,10 +191,10 @@ class TestUpdateDialog(_GuiTestBase):
         captured = []
         dialog.never_requested.connect(captured.append)
         dialog._on_never()
-        self.assertEqual(captured, ['5.7.0'])
-        self.assertEqual(self.settings.ignored_version, '5.7.0')
+        self.assertEqual(captured, ['9.9.9'])
+        self.assertEqual(self.settings.ignored_version, '9.9.9')
         loaded = updater.UpdateSettings.load(self.dir / 'update.json')
-        self.assertTrue(loaded.is_ignored('5.7.0'))
+        self.assertTrue(loaded.is_ignored('9.9.9'))
 
     def test_browser_mode_opens_release_page(self):
         with windows_platform():
@@ -217,7 +217,7 @@ class TestUpdateDialog(_GuiTestBase):
 
     def test_no_matching_asset_opens_page(self):
         # 便携版 + 只有 setup.exe → 没有匹配的更新包
-        result = _result(assets=[_asset('MediaConverter-v5.7.0-full-setup.exe')])
+        result = _result(assets=[_asset('MediaConverter-v9.9.9-full-setup.exe')])
         dialog = self._dialog(result=result)
         with patch.object(updater, 'open_url', return_value=True) as mocked:
             dialog._on_apply()
@@ -226,7 +226,7 @@ class TestUpdateDialog(_GuiTestBase):
     def test_apply_emits_package(self):
         with windows_platform():
             dialog = self._dialog()
-            package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+            package = self.dir / 'MediaConverter-v9.9.9-full.zip'
             package.write_bytes(b'zip')
             dialog._package_path = package
             dialog._refresh_actions()
@@ -244,7 +244,7 @@ class TestUpdateDialog(_GuiTestBase):
             self.assertEqual(dialog.progress.value(), 512)
             self.assertIn('50%', dialog.status_label.text())
 
-            package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+            package = self.dir / 'MediaConverter-v9.9.9-full.zip'
             package.write_bytes(b'zip')
             dialog._on_downloaded(str(package))
             self.assertIn('更新包已就绪', dialog.status_label.text())
@@ -260,9 +260,9 @@ class TestUpdateDialog(_GuiTestBase):
 
     def test_existing_download_reused(self):
         with windows_platform():
-            package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+            package = self.dir / 'MediaConverter-v9.9.9-full.zip'
             package.write_bytes(b'zip')
-            self.settings.remember_download('5.7.0', package)
+            self.settings.remember_download('9.9.9', package)
             dialog = self._dialog()
             dialog._maybe_auto_download()
             cache_worker = dialog._cache_worker
@@ -341,7 +341,7 @@ class TestNonWindowsDialogs(_GuiTestBase):
         with self._unsupported():
             dialog = self._about()
         dialog._on_checked(_result())
-        self.assertIn('发现新版本 v5.7.0', dialog.status_label.text())
+        self.assertIn('发现新版本 v9.9.9', dialog.status_label.text())
         self.assertFalse(dialog.btn_view_update.isHidden())
         captured = []
         dialog.update_details_requested.connect(captured.append)
@@ -381,7 +381,7 @@ class TestUpdateWorkers(unittest.TestCase):
     def test_cache_worker_reports_miss(self):
         with tempfile.TemporaryDirectory() as tmp:
             settings = updater.UpdateSettings.load(Path(tmp) / 'update.json')
-            worker = UpdateCacheWorker(settings, '5.7.0')
+            worker = UpdateCacheWorker(settings, '9.9.9')
             missed = []
             worker.missed.connect(lambda: missed.append(True))
             worker.run()

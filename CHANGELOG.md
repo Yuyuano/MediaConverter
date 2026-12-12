@@ -4,6 +4,39 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.0（2026-12-12）
+
+### 新增
+
+- **视频剪辑页（GUI）**：新增「视频剪辑」导航页（`gui/pages/edit_page.py`）——libmpv 嵌入预览 + 时间轴（雪碧图缩略图、播放游标、入 / 出点手柄、滚轮缩放、Shift 吸附关键帧、←/→ 逐帧、Alt+I / Alt+O 设入出点）+ 画面参数（裁剪 / 旋转 / 翻转 / 缩放 / 帧率）实时预览；入 / 出点用输入侧 `-ss`/`-t`（转码时帧精确），流复制切割校验关键帧；普通导出走 `ConvertWorker`，与转换页共享进度 / 取消 / GPU 回退 / 历史记录。
+- **剪辑高级处理**：变速不变调、降噪（hqdn3d / nlmeans）、60fps 补帧、响度归一化、静音切除、黑场 / 静音 / 场景 / 音量分析、自动修剪建议、关键帧列表、内嵌字幕提取与烧录、多音轨 / 字幕轨选择、文字 / 图片 / 视频水印与画中画、元数据、专辑封面、分段导出；由 `core/export_plan.build_export_plan()` 编成单条 FFmpeg 命令执行。
+- **剪辑 core 模块**：`core/edit.py`（`EditModel` 唯一剪辑状态，`to_options()` / `to_mpv_vf()`）、`core/export_plan.py`（高级导出编排，含 `atempo_chain()`）、`core/analysis.py`（blackdetect / silencedetect / scdet / volumedetect / loudnorm 解析与中文报告）、`core/preview_pipeline.py`（`python-mpv` 懒加载、缺运行库抛 `PreviewUnavailable`）、`core/sprites.py`（时间轴雪碧图：默认关键帧快路径 + `fps+scale+tile` 回退）；对应 worker：`gui/workers/{edit_workers,analysis_worker,edit_export_worker}.py`。
+- **预览运行库（可选）**：`requirements.txt` 新增 `python-mpv==1.0.8`。把 libmpv 运行库放进仓库根 `libmpv/` 后，`build.py --ui gui --variant full` 会自动 `--add-binary` 内置；源码运行与本地打包可用，官方 CI 发布包暂未内置（见 README「已知限制」）。
+- **视频池 + 多段序列剪辑**：新增 `gui/widgets/media_pool.py`（视频池：添加 / 移除 / 清空、两行条目与空状态、双击加入时间轴、拖拽 MIME `application/x-mediaconverter-clip`）、`core/sequence.py`（`SequenceClip` / `Sequence`，段边界归后一段的 `locate()`）与 `core/sequence_export.py`（`build_sequence_plan()`：多输入 `-ss`/`-t` + 逐段 `scale/pad/setsar/fps/format=yuv420p` + 音频统一重采样 + `concat=n=N:v=1:a=1`，无音轨段补 `anullsrc`，支持元数据与 `-f segment` 分段；多段不应用高级处理、不支持流复制；CUDA / NVENC / AMF / QSV 可用，VAAPI 链尾 `format=nv12,hwupload`）。
+- **剪辑页支持多段**：导入视频（Ctrl+O 多选 / 拖文件）进视频池，双击池条目或拖到时间轴才上轨；入 / 出点按当前选中段的源内时间，预览跨段自动切源；单段仍走原 `ConvertWorker` / `build_export_plan` 路径，多段走 `build_sequence_plan` + `EditExportWorker`；Delete /「移除片段」删段，轨道为空或未选段时提示；多段时禁用「流复制」与「高级处理」并给出原因。
+
+### 修复
+
+- **剪辑页右侧参数栏响应式**：新增 `FieldRow` / `ResponsiveRow` / `ResponsiveGrid`（`gui/widgets/responsive.py`）——窄容器下标签移到控件上方、整行自动堆叠、等宽按钮折行；右栏最小宽度 `EDIT_PARAMS_MIN_W = 320`、紧凑输入 `INPUT_MIN_W = 68`，水平滚动条恒定关闭，不再出现控件裁切或水平滚动。
+- **时间轴缩略图重做 + 提速**：每帧显示宽度 = 轨道高度 × 源宽高比（下限 `TIMELINE_MIN_FRAME_W`），多段序列按段等比分格胶片条、段间 2px 分隔（不再每帧套边框 / 细条），取样时间为格子中心、帧数随缩放变化（同 DaVinci Resolve Filmstrip 语义）。生成默认走关键帧快路径（`ffprobe -skip_frame nokey` + `select` 抽稀 + `tile`，`-fps_mode passthrough` 防止 CFR 复制帧），`SpriteIndex.times` 记录每个 tile 实际时间并用 bisect 查找；关键帧 < 8 个 / 探测失败 / 无 ffprobe 时自动回退 `fps+scale+tile`。真实 694s 样片实测 47.6s → 8.1s（约 5.9×），`SpriteWorker` 与 `KeyframeWorker` 共用 `converter.get_keyframes()` 缓存。
+- **长序列时间轴**：`TimelineView` 改为多段序列 + 单段兼容（选中段描边 / 入出点手柄 / 段名 chip、拖放视频池条目按鼠标 x 计算插入序号、空轨道引导文案「从左侧视频池把视频拖到这里」），总时长 = Σ 段时长；最小缩放从 2px/s 降到 0.2px/s（`design.TIMELINE_MIN_PX_PER_SEC`），长序列「适应」也能整段可见。
+- **剪辑页双窗口布局**：下半区改为「视频池（左）+ 时间轴（右）」并排（视频池默认宽度 `POOL_DEFAULT_W = 340` / 最小 `POOL_MIN_W = 260`，`TIMELINE_MIN_W = 260`），预览控制条与动作条在窄窗口自动换行，不再溢出。
+- **视频池文件名 / 信息被截断**：分栏从 220px 提到 340px（`POOL_MIN_W` 260）；条目文件名改为**中间省略**（开头与 `.mkv` 等扩展名保留），信息行改用 `ElidedLabel` 右省略（不再是 QLabel 硬裁）；信息行补充分辨率 `1920×1080`（未知不写），完整文件名 / 绝对路径 / 完整信息放进悬停提示。同时修复**文字上下被裁**：QSS `QListWidget::item` 的 padding 会压扁 `setItemWidget` 条目，`material.qss` 对 `#mediaPoolList::item` 显式 `padding: 0`，行高再由条目控件按字号测量并补 1px 给底部分隔线（`TestItemTextDisplay` / `TestItemVerticalLayout` 回归）。
+
+### 移除
+
+- **视频拼接（concat）下线**：由剪辑页取代，移除 GUI「视频拼接」按钮与对话框、TUI `j` 快捷键与 `ConcatModal`、`core.converter.concat_videos()`、`platform_compat.escape_concat_path()` 及相关测试与 e2e 冒烟步骤。
+
+### 文档
+
+- 新增 `docs/agent-guides/video-editing.md`（预览 / 时间轴 / 高级导出 / 打包契约），根 `AGENTS.md` Context Routing 挂链接；删除 `docs/reviews/*` 历史审查文档；README、模块 `Agent.md` 与各指南同步更新并去重。
+
+### 测试
+
+- 新增剪辑相关回归：`test_edit_model` / `test_export_plan` / `test_analysis` / `test_preview_pipeline` / `test_sprites`（含关键帧采样与 `SpriteIndex.times` 用例）/ `test_timeline`（`TestTimelineFilmstrip` / `TestTimelineSequence`）/ `test_responsive` / `test_gui_edit_page`（`TestResponsiveLayout` / `TestMultiClip`）/ `test_edit_workers_extra` / `test_mpv_smoke_script` / `test_review_2026_12_12`。
+- 新增多段 / 视频池 / 序列导出回归：`test_media_pool` / `test_sequence` / `test_sequence_export`。
+- 全量 `unittest discover tests` **1,562 个用例全部通过**，`ruff check .` 通过；新增用例覆盖剪辑模型 / 高级导出 / 分析 / 预览 / 雪碧图（含关键帧采样与 `SpriteIndex.times`）/ 时间轴（单段胶片条 + 多段序列）/ 响应式布局 / 剪辑页（含视频池多段流程）/ 视频池（含文件名省略与垂直裁切回归）/ 序列模型 / 序列导出 / 更新器版本用例等。
+
 ## v5.6.7（2026-12-09）
 
 ### 修复
@@ -37,7 +70,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 ### 待定
 
-- 详见 [`docs/reviews/2026-12-09-pending-items.md`](docs/reviews/2026-12-09-pending-items.md)：Windows 代码签名 / macOS notarization、FFmpeg 哈希强制、`MediaConverter` 与 TUI 结构拆分、GUI 退出异步收尾、安装版 Full↔Slim 语义等。
+- 待定项：Windows 代码签名 / macOS notarization、FFmpeg 哈希强制、`MediaConverter` 与 TUI 结构拆分、GUI 退出异步收尾、安装版 Full↔Slim 语义等。
 
 ## v5.6.6（2026-12-08）
 

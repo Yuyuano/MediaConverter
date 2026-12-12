@@ -41,7 +41,7 @@ class _FakeResponse:
         return False
 
 
-def _release_payload(version='5.7.0', assets=None):
+def _release_payload(version='9.9.9', assets=None):
     return {
         'tag_name': f'v{version}',
         'name': f'MediaConverter v{version}',
@@ -76,7 +76,7 @@ def _feed_xml(entries=None) -> str:
         entries = [
             ('v5.6.4', '2026-12-01T08:00:00Z'),
             ('v5.8.0-beta.1', '2026-12-09T08:00:00Z'),
-            ('v5.7.0', '2026-12-08T08:39:46Z'),
+            ('v9.9.9', '2026-12-08T08:39:46Z'),
         ]
     body = []
     for tag, updated in entries:
@@ -131,8 +131,8 @@ class TestVersionParsing(unittest.TestCase):
         self.assertEqual(updater.normalize_version(''), '')
 
     def test_compare_versions(self):
-        self.assertGreater(updater.compare_versions('5.7.0', '5.6.1'), 0)
-        self.assertLess(updater.compare_versions('5.6.1', '5.7.0'), 0)
+        self.assertGreater(updater.compare_versions('9.9.9', '5.6.1'), 0)
+        self.assertLess(updater.compare_versions('5.6.1', '9.9.9'), 0)
         self.assertEqual(updater.compare_versions('v5.6.1', '5.6.1'), 0)
         self.assertEqual(updater.compare_versions('5.6', '5.6.0'), 0)
         self.assertGreater(updater.compare_versions('5.10.0', '5.9.9'), 0)
@@ -140,17 +140,17 @@ class TestVersionParsing(unittest.TestCase):
             updater.compare_versions('abc', '5.6.1')
 
     def test_is_newer(self):
-        self.assertTrue(updater.is_newer('5.7.0', APP_VERSION))
+        self.assertTrue(updater.is_newer('9.9.9', APP_VERSION))
         self.assertFalse(updater.is_newer('5.6.1', '5.6.1'))
         self.assertFalse(updater.is_newer('bad', APP_VERSION))
 
     def test_release_result_properties(self):
         latest = updater.ReleaseInfo(
-            version='5.7.0', tag='v5.7.0', title='', notes='', page_url='',
+            version='9.9.9', tag='v9.9.9', title='', notes='', page_url='',
             published_at='')
         available = updater.UpdateCheckResult(True, '5.6.1', latest=latest)
         self.assertTrue(available.update_available)
-        self.assertEqual(available.latest_version, '5.7.0')
+        self.assertEqual(available.latest_version, '9.9.9')
         # 空 page_url 回退到 releases 列表页
         self.assertEqual(available.page_url, updater.APP_RELEASES_URL)
         failed = updater.UpdateCheckResult(False, '5.6.1', error='网络错误')
@@ -161,8 +161,8 @@ class TestVersionParsing(unittest.TestCase):
 class TestReleaseParsing(unittest.TestCase):
     def test_parse_release(self):
         info = updater.parse_release(_release_payload())
-        self.assertEqual(info.version, '5.7.0')
-        self.assertEqual(info.tag, 'v5.7.0')
+        self.assertEqual(info.version, '9.9.9')
+        self.assertEqual(info.tag, 'v9.9.9')
         self.assertIn('新功能', info.notes)
         self.assertEqual(len(info.assets), 2)
         self.assertEqual(info.assets[0].size, 1234)
@@ -179,7 +179,7 @@ class TestReleaseParsing(unittest.TestCase):
             result = updater.check_for_update('5.6.1', timeout=3.0)
         self.assertTrue(result.ok)
         self.assertTrue(result.update_available)
-        self.assertEqual(result.latest_version, '5.7.0')
+        self.assertEqual(result.latest_version, '9.9.9')
         mocked.assert_called_once()
 
     def test_check_for_update_already_latest(self):
@@ -220,7 +220,7 @@ class TestReleaseParsing(unittest.TestCase):
         feed.assert_called_once_with(updater.RELEASES_FEED_URL, 15.0)
         self.assertTrue(result.ok)
         self.assertTrue(result.update_available)
-        self.assertEqual(result.latest_version, '5.7.0')
+        self.assertEqual(result.latest_version, '9.9.9')
         # Atom 源没有附件列表：Windows 端会退化为「打开下载页」手动下载
         self.assertEqual(result.latest.assets, ())
 
@@ -231,7 +231,7 @@ class TestReleaseParsing(unittest.TestCase):
                 patch.object(updater, '_http_get_text', return_value=_feed_xml()):
             result = updater.check_for_update('5.6.1')
         self.assertTrue(result.ok)
-        self.assertEqual(result.latest_version, '5.7.0')
+        self.assertEqual(result.latest_version, '9.9.9')
 
     def test_rate_limited_when_feed_also_fails(self):
         error = urllib.error.HTTPError('https://x', 429, 'Too Many Requests', {}, None)
@@ -254,12 +254,12 @@ class TestReleaseFeedParsing(unittest.TestCase):
 
     def test_parse_feed_picks_highest_stable_version(self):
         info = updater.parse_release_feed(_feed_xml())
-        self.assertEqual(info.version, '5.7.0')
-        self.assertEqual(info.tag, 'v5.7.0')
+        self.assertEqual(info.version, '9.9.9')
+        self.assertEqual(info.tag, 'v9.9.9')
         self.assertEqual(info.published_at, '2026-12-08T08:39:46Z')
         self.assertEqual(
             info.page_url,
-            'https://github.com/Yuyuano/MediaConverter/releases/tag/v5.7.0')
+            'https://github.com/Yuyuano/MediaConverter/releases/tag/v9.9.9')
         self.assertIn('修复若干问题', info.notes)
         self.assertNotIn('<li>', info.notes)
         # Atom 源没有附件列表，下载动作由 UI 退化为「打开下载页」
@@ -347,9 +347,9 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
         settings.auto_check = False
         settings.auto_download = False
         settings.browser_on_update = True
-        settings.ignored_version = '5.7.0'
+        settings.ignored_version = '9.9.9'
         settings.last_check = 123.0
-        settings.downloaded_version = '5.7.0'
+        settings.downloaded_version = '9.9.9'
         settings.downloaded_path = str(self.dir / 'x.zip')
         settings.save()
 
@@ -360,7 +360,7 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
         self.assertFalse(loaded.auto_check)
         self.assertFalse(loaded.auto_download)
         self.assertTrue(loaded.browser_on_update)
-        self.assertEqual(loaded.ignored_version, '5.7.0')
+        self.assertEqual(loaded.ignored_version, '9.9.9')
 
     def test_corrupt_file_falls_back_to_defaults(self):
         self.path.write_text('{ not json', encoding='utf-8')
@@ -408,22 +408,22 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
 
     def test_ignore_and_clear(self):
         settings = updater.UpdateSettings.load(self.path)
-        settings.ignore_version('v5.7.0')
-        self.assertTrue(settings.is_ignored('5.7.0'))
-        self.assertEqual(settings.ignored_version, '5.7.0')
-        self.assertTrue(updater.UpdateSettings.load(self.path).is_ignored('5.7.0'))
+        settings.ignore_version('v9.9.9')
+        self.assertTrue(settings.is_ignored('9.9.9'))
+        self.assertEqual(settings.ignored_version, '9.9.9')
+        self.assertTrue(updater.UpdateSettings.load(self.path).is_ignored('9.9.9'))
         settings.clear_ignored_version()
-        self.assertFalse(settings.is_ignored('5.7.0'))
+        self.assertFalse(settings.is_ignored('9.9.9'))
 
     def test_download_memory(self):
         package = self.dir / 'update.zip'
         package.write_bytes(b'x')
         settings = updater.UpdateSettings.load(self.path)
-        settings.remember_download('5.7.0', package)
-        self.assertEqual(settings.existing_download('v5.7.0'), package)
+        settings.remember_download('9.9.9', package)
+        self.assertEqual(settings.existing_download('v9.9.9'), package)
         self.assertIsNone(settings.existing_download('5.8.0'))
         package.unlink()
-        self.assertIsNone(settings.existing_download('5.7.0'))
+        self.assertIsNone(settings.existing_download('9.9.9'))
 
     def test_should_auto_check_env_gate(self):
         settings = updater.UpdateSettings.load(self.path)
@@ -458,59 +458,59 @@ class TestUpdateSettings(WindowsBehaviorMixin, unittest.TestCase):
 class TestAssetSelection(WindowsBehaviorMixin, unittest.TestCase):
     def test_expected_names(self):
         self.assertEqual(
-            updater.expected_asset_name('5.7.0', _build(installed=True)),
-            'MediaConverter-v5.7.0-full-setup.exe')
+            updater.expected_asset_name('9.9.9', _build(installed=True)),
+            'MediaConverter-v9.9.9-full-setup.exe')
         self.assertEqual(
-            updater.expected_asset_name('5.7.0', _build(variant='slim')),
-            'MediaConverter-v5.7.0-slim.zip')
+            updater.expected_asset_name('9.9.9', _build(variant='slim')),
+            'MediaConverter-v9.9.9-slim.zip')
         self.assertEqual(
-            updater.expected_asset_name('5.7.0', _build(ui='tui')),
-            'MediaConverterTUI-v5.7.0-full.zip')
+            updater.expected_asset_name('9.9.9', _build(ui='tui')),
+            'MediaConverterTUI-v9.9.9-full.zip')
         self.assertEqual(
-            updater.expected_asset_name('5.7.0', _build(variant='source')), '')
+            updater.expected_asset_name('9.9.9', _build(variant='source')), '')
 
     def test_find_update_asset_installed(self):
         assets = (
-            _asset('MediaConverter-v5.7.0-full.zip'),
-            _asset('MediaConverter-v5.7.0-full-setup.exe'),
+            _asset('MediaConverter-v9.9.9-full.zip'),
+            _asset('MediaConverter-v9.9.9-full-setup.exe'),
         )
-        found = updater.find_update_asset(assets, '5.7.0', _build(installed=True))
-        self.assertEqual(found.name, 'MediaConverter-v5.7.0-full-setup.exe')
+        found = updater.find_update_asset(assets, '9.9.9', _build(installed=True))
+        self.assertEqual(found.name, 'MediaConverter-v9.9.9-full-setup.exe')
 
     def test_find_update_asset_portable_fallback(self):
         assets = (
-            _asset('MediaConverter-v5.7.0-full.zip'),
-            _asset('MediaConverter-v5.7.0-full-setup.exe'),
+            _asset('MediaConverter-v9.9.9-full.zip'),
+            _asset('MediaConverter-v9.9.9-full-setup.exe'),
         )
         # 版本号必须严格等于 latest：容错匹配不能把旧版本包当成更新包
         self.assertIsNone(updater.find_update_asset(assets, '5.7.1', _build()))
-        found = updater.find_update_asset(assets, '5.7.0', _build())
+        found = updater.find_update_asset(assets, '9.9.9', _build())
         self.assertIsNotNone(found)
         self.assertTrue(found.name.endswith('.zip'))
 
     def test_find_update_asset_tui_not_confused_with_gui(self):
         assets = (
-            _asset('MediaConverter-v5.7.0-full.zip'),
-            _asset('MediaConverterTUI-v5.7.0-full.zip'),
+            _asset('MediaConverter-v9.9.9-full.zip'),
+            _asset('MediaConverterTUI-v9.9.9-full.zip'),
         )
-        found = updater.find_update_asset(assets, '5.7.0', _build(ui='tui'))
-        self.assertEqual(found.name, 'MediaConverterTUI-v5.7.0-full.zip')
+        found = updater.find_update_asset(assets, '9.9.9', _build(ui='tui'))
+        self.assertEqual(found.name, 'MediaConverterTUI-v9.9.9-full.zip')
 
     def test_find_update_asset_no_match(self):
         self.assertIsNone(updater.find_update_asset(
-            (_asset('something.zip'),), '5.7.0', _build()))
+            (_asset('something.zip'),), '9.9.9', _build()))
         self.assertIsNone(updater.find_update_asset(
-            (_asset('MediaConverter-v5.7.0-full.zip'),), '5.7.0',
+            (_asset('MediaConverter-v9.9.9-full.zip'),), '9.9.9',
             _build(variant='source')))
 
     def test_update_asset_for(self):
         latest = updater.ReleaseInfo(
-            version='5.7.0', tag='v5.7.0', title='', notes='', page_url='',
-            published_at='', assets=(_asset('MediaConverter-v5.7.0-full.zip'),))
+            version='9.9.9', tag='v9.9.9', title='', notes='', page_url='',
+            published_at='', assets=(_asset('MediaConverter-v9.9.9-full.zip'),))
         result = updater.UpdateCheckResult(True, '5.6.1', latest=latest)
         self.assertIsNotNone(updater.update_asset_for(result, _build()))
         self.assertIsNone(updater.update_asset_for(
-            updater.UpdateCheckResult(True, '5.7.0', latest=latest), _build()))
+            updater.UpdateCheckResult(True, '9.9.9', latest=latest), _build()))
 
 
 class TestDownload(unittest.TestCase):
@@ -609,13 +609,13 @@ class TestDownloadIntegrity(unittest.TestCase):
 
     def test_parse_sums_variants(self):
         text = (
-            f'{self.digest}  MediaConverter-v5.7.0-full.zip\n'
+            f'{self.digest}  MediaConverter-v9.9.9-full.zip\n'
             f'{self.digest} *TUI.zip\n'
             '# 注释行\n'
             'badline\n'
         )
         table = updater.parse_sums(text)
-        self.assertEqual(table['mediaconverter-v5.7.0-full.zip'], self.digest)
+        self.assertEqual(table['mediaconverter-v9.9.9-full.zip'], self.digest)
         self.assertEqual(table['tui.zip'], self.digest)
         self.assertEqual(len(table), 2)
 
@@ -678,11 +678,11 @@ class TestDownloadIntegrity(unittest.TestCase):
         package = self.dir / 'pkg.zip'
         package.write_bytes(b'good')
         settings = updater.UpdateSettings.load(self.dir / 'update.json')
-        settings.remember_download('5.7.0', package)
-        self.assertIsNotNone(settings.existing_download('5.7.0'))
+        settings.remember_download('9.9.9', package)
+        self.assertIsNotNone(settings.existing_download('9.9.9'))
         package.write_bytes(b'evil')
         with patch.object(updater, 'updates_dir', return_value=self.dir):
-            self.assertIsNone(settings.existing_download('5.7.0'))
+            self.assertIsNone(settings.existing_download('9.9.9'))
         self.assertFalse(package.exists())
 
     def test_existing_download_does_not_delete_outside_cache(self):
@@ -690,9 +690,9 @@ class TestDownloadIntegrity(unittest.TestCase):
         package = self.dir / 'important.zip'
         package.write_bytes(b'good')
         settings = updater.UpdateSettings.load(self.dir / 'update.json')
-        settings.remember_download('5.7.0', package)
+        settings.remember_download('9.9.9', package)
         package.write_bytes(b'evil')
-        self.assertIsNone(settings.existing_download('5.7.0'))
+        self.assertIsNone(settings.existing_download('9.9.9'))
         self.assertTrue(package.exists())
 
     def test_existing_download_rejects_missing_hash_record(self):
@@ -700,10 +700,10 @@ class TestDownloadIntegrity(unittest.TestCase):
         package = self.dir / 'pkg.zip'
         package.write_bytes(b'good')
         settings = updater.UpdateSettings.load(self.dir / 'update.json')
-        settings.downloaded_version = '5.7.0'
+        settings.downloaded_version = '9.9.9'
         settings.downloaded_path = str(package)
         settings.downloaded_sha256 = ''
-        self.assertIsNone(settings.existing_download('5.7.0'))
+        self.assertIsNone(settings.existing_download('9.9.9'))
 
 
 class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
@@ -712,7 +712,7 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.dir = Path(self._tmp.name)
         self.build = _build(program_dir=self.dir / 'MediaConverter')
-        self.package = self.dir / 'MediaConverter-v5.7.0-full.zip'
+        self.package = self.dir / 'MediaConverter-v9.9.9-full.zip'
         self.package.write_bytes(b'zip')
 
     def tearDown(self):
@@ -775,7 +775,7 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
 
     def test_installer_script(self):
         build = _build(installed=True, program_dir=self.dir / 'MediaConverter')
-        package = self.dir / 'MediaConverter-v5.7.0-full-setup.exe'
+        package = self.dir / 'MediaConverter-v9.9.9-full-setup.exe'
         package.write_bytes(b'exe')
         with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
             script = updater.build_update_script(package, build, wait_pid=42)
@@ -791,7 +791,7 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
     def test_installer_script_pins_dir_and_verifies_install(self):
         """安装版：/DIR 钉住当前目录 + 装完校验主程序确实被替换 + 取消要重启旧版。"""
         build = _build(installed=True, program_dir=self.dir / 'MediaConverter')
-        package = self.dir / 'MediaConverter-v5.7.0-full-setup.exe'
+        package = self.dir / 'MediaConverter-v9.9.9-full-setup.exe'
         package.write_bytes(b'exe')
         with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
             script = updater.build_update_script(package, build, wait_pid=42)
@@ -1054,22 +1054,22 @@ class TestNonWindowsDegradation(unittest.TestCase):
     def test_expected_asset_name_empty_on_non_windows(self):
         with self._unsupported():
             self.assertEqual(
-                updater.expected_asset_name('5.7.0', _build(installed=True)), '')
-            self.assertEqual(updater.expected_asset_name('5.7.0', _build()), '')
+                updater.expected_asset_name('9.9.9', _build(installed=True)), '')
+            self.assertEqual(updater.expected_asset_name('9.9.9', _build()), '')
 
     def test_never_selects_windows_installer(self):
         assets = (
-            _asset('MediaConverter-v5.7.0-full-setup.exe'),
-            _asset('MediaConverter-v5.7.0-full.zip'),
+            _asset('MediaConverter-v9.9.9-full-setup.exe'),
+            _asset('MediaConverter-v9.9.9-full.zip'),
         )
         latest = updater.ReleaseInfo(
-            version='5.7.0', tag='v5.7.0', title='', notes='', page_url='',
+            version='9.9.9', tag='v9.9.9', title='', notes='', page_url='',
             published_at='', assets=assets)
         result = updater.UpdateCheckResult(True, '5.6.1', latest=latest)
         with self._unsupported():
             self.assertIsNone(updater.find_update_asset(
-                assets, '5.7.0', _build(installed=True)))
-            self.assertIsNone(updater.find_update_asset(assets, '5.7.0', _build()))
+                assets, '9.9.9', _build(installed=True)))
+            self.assertIsNone(updater.find_update_asset(assets, '9.9.9', _build()))
             self.assertIsNone(updater.update_asset_for(result, _build()))
 
     def test_build_update_script_raises_without_writing_ps1(self):

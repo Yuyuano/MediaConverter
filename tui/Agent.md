@@ -8,11 +8,11 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 |---|---|
 | `tui.py` | 入口：关控制台日志闸门 → 装日志 → 定语言 → **再** `import tui.app`；`_prepare_stdio()` 三平台统一 UTF-8 重配置 |
 | `tui/app.py` | 只做 UI：`MediaConverterTUI`（CSS / `BINDINGS` / `compose` / `@work(thread=True)` 启动器 / `call_from_thread` 落点 / 主题偏好）。弹窗与辅助函数已拆分到下面几行，并在本文件 re-export |
-| `tui/modals_files.py` | 文件相关弹窗：`OverwriteModal` / `TextPromptModal` / `ConcatModal` / `BatchModal` / `CommandModal` |
+| `tui/modals_files.py` | 文件相关弹窗：`OverwriteModal` / `TextPromptModal` / `BatchModal` / `CommandModal` |
 | `tui/modals_install.py` | `InstallFFmpegModal`（winget 自动安装询问 / 手动命令提示） |
 | `tui/modals_update.py` | `AboutModal` + `UpdateModal`（检查 / 下载 / 应用更新的全部交互） |
 | `tui/ui_helpers.py` | 模块级辅助：ASCII 符号开关、日志级别前缀、选项表、构建类型文案。**不得 import `tui.app`** |
-| `tui/worker.py` | 只做业务：初始化、探测、单文件与批量转换、拼接、命令预览、输出路径与选项构建；**零 textual 依赖** |
+| `tui/worker.py` | 只做业务：初始化、探测、单文件与批量转换、命令预览、输出路径与选项构建；**零 textual 依赖** |
 | `tui/log_bridge.py` | 控制台日志闸门 + logging → 日志面板桥接；不依赖 textual，入口在 import App 之前就要能用 |
 | `tui/i18n.py` | `t('中文','English')` 成对文案、语言解析（`MEDIACONVERTER_LANG` → 系统语言 → `en`） |
 
@@ -24,7 +24,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 
 - **入口顺序**：`log_bridge.set_console_enabled(False)` 必须先于 `from tui.app import ...`；`configure_language()` 也要先，因为 `BINDINGS` 文案在类定义时生成，且启动空窗期的日志会糊掉终端界面。
 - **线程模型**：bootstrap / probe / convert / batch / crop detect 全部 `@work(thread=True)`；后台线程只能经 `call_from_thread`（统一走 `App._post()`）改 UI。
-- **模态互斥**：启动任务的 `action_*`（convert / batch / concat / preview / probe / detect_crop）先查 `_reject_when_modal()`；`_on_overwrite_decided` / `_on_batch_text` 回调里再查一次 `_ensure_idle()`。Textual 的按键会冒泡到 App，不拦就会在覆盖确认窗上再叠一层。
+- **模态互斥**：启动任务的 `action_*`（convert / batch / preview / probe / detect_crop）先查 `_reject_when_modal()`；`_on_overwrite_decided` / `_on_batch_text` 回调里再查一次 `_ensure_idle()`。Textual 的按键会冒泡到 App，不拦就会在覆盖确认窗上再叠一层。
 - **批量不覆盖**：`run_batch()` 对每个输出先 `unique_path()`（与 GUI 批量一致）；`batch_requests_from_text()` 会校验输入媒体类型，混入的图片 / 音频进 `invalid` 而不是硬转。
 - **英文界面日志**：`localize_core_log()` 翻译高频 core 中文日志（成功 / 失败 / 取消 / 超时 / 错误…），无法翻译的中文在英文界面丢弃（`history/converter.log` 保留原文）。
 - **进度节流**：`_post()` 对 `progress/pct/eta` 做 100ms 节流（100% 放行）；结果表插入走 `DataTable.add_row(index=0)`，不要每行全表重绘。
@@ -36,7 +36,6 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 ## 与 GUI 对齐的进阶功能
 
 - **主题切换**（`t` / `#btn-theme`）：在 Textual 内置 `textual-dark` / `textual-light` 间切换，偏好写 `history/.tui_theme_pref`；CSS 全部使用 `$panel` / `$accent` 等主题变量，不要新增硬编码颜色。
-- **视频拼接**（`j` / `#btn-concat`）：`ConcatModal` 收集多行路径 + 输出路径 + 流复制开关，`tui.worker.concat_videos()` 调 `converter.concat_videos`，进度沿用主进度条与日志面板。
 - **历史回放**（`ctrl+r` / `#btn-replay`）：结果表选中行 → `_apply_record()` 还原输入文件、媒体类型、格式、输出目录与全部参数；`_visible_records` 必须与过滤后的表格行一一对应。
 - **参数预设**：左栏「参数预设」组（应用 / 保存 / 导入 / 导出）走 `core.presets`；保存用 `build_options()` 生成 `ConvertOptions`，应用同样经 `_apply_record()`。
 - **批量队列**（`z` / `#btn-pause`）：`run_batch(..., on_queue=...)` 回填 `ConversionQueue`，暂停只阻止未开始任务；`BatchModal` 的「上移行 / 下移行」在开始前重排任务，行序即提交顺序。

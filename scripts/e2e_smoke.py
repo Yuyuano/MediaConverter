@@ -34,7 +34,7 @@ from core.options import ConvertOptions                      # noqa: E402
 from core.options_builder import merge_options               # noqa: E402
 from core.target_size import target_size_to_bitrate          # noqa: E402
 
-# 冒烟产物与运行期数据全部钉在项目的 tmp/e2e-data 下：否则 concat_videos()
+# 冒烟产物与运行期数据全部钉在项目的 tmp/e2e-data 下：否则转换链路
 # 会往仓库 history/history.json 写真实记录，污染开发者本机状态。
 paths.override_data_root(paths.program_dir() / 'tmp' / 'e2e-data')
 
@@ -76,7 +76,6 @@ def _make_inputs(out_dir: Path):
     """用 ffmpeg 自己生成测试素材，避免依赖仓库内二进制文件。"""
     out_dir.mkdir(parents=True, exist_ok=True)
     video = out_dir / 'input.mp4'
-    video2 = out_dir / 'input2.mp4'
     audio = out_dir / 'input.wav'
     image = out_dir / 'input.png'
 
@@ -87,18 +86,13 @@ def _make_inputs(out_dir: Path):
                      '-shortest', str(video))
     check('生成测试视频 (libx264)', result.returncode == 0, result.stderr.strip()[:200])
 
-    result = _ffmpeg('-y', '-f', 'lavfi',
-                     '-i', 'testsrc=size=320x240:rate=25:duration=1',
-                     '-c:v', 'libx264', '-pix_fmt', 'yuv420p', str(video2))
-    check('生成第二段测试视频（拼接用）', result.returncode == 0, result.stderr.strip()[:200])
-
     result = _ffmpeg('-y', '-f', 'lavfi', '-i', 'sine=frequency=440:duration=1', str(audio))
     check('生成测试音频', result.returncode == 0, result.stderr.strip()[:200])
 
     result = _ffmpeg('-y', '-f', 'lavfi', '-i', 'testsrc=size=800x600:rate=1',
                      '-frames:v', '1', str(image))
     check('生成测试图片', result.returncode == 0, result.stderr.strip()[:200])
-    return video, video2, audio, image
+    return video, audio, image
 
 
 def _convert(converter: MediaConverter, src: Path, dst: Path,
@@ -123,7 +117,7 @@ def main() -> int:
         return 1
 
     out_dir = paths.tmp_dir() / 'e2e'
-    video, video2, audio, image = _make_inputs(out_dir)
+    video, audio, image = _make_inputs(out_dir)
 
     # ── 1. 视频 → mp4（格式基线 quality=23 / preset=medium）──
     out_mp4 = out_dir / 'out.mp4'
@@ -156,19 +150,13 @@ def main() -> int:
           _convert(converter, image, out_jpg, 'jpg', 'image', ConvertOptions(quality=85)),
           f'{out_jpg.stat().st_size if out_jpg.exists() else 0} B')
 
-    # ── 5. 视频拼接（concat demuxer + 流复制）──
-    out_concat = out_dir / 'concat.mp4'
-    check('视频拼接（concat + 流复制）',
-          converter.concat_videos([str(video), str(video2)], str(out_concat), stream_copy=True),
-          f'{out_concat.stat().st_size if out_concat.exists() else 0} B')
-
-    # ── 6. 智能压缩反推码率 ──
+    # ── 5. 智能压缩反推码率 ──
     duration = converter.get_duration(str(video))
     kbps = target_size_to_bitrate(duration, 1.0)
     check('智能压缩反推码率', kbps > 0,
           f'duration={duration:.2f}s target=1MB -> {kbps}kbps')
 
-    # ── 7. 更新包 SHA256 校验（真实文件哈希 + SHA256SUMS 解析 + 篡改检测）──
+    # ── 6. 更新包 SHA256 校验（真实文件哈希 + SHA256SUMS 解析 + 篡改检测）──
     if out_mp4.exists():
         digest = updater.file_sha256(out_mp4)
         sums_file = out_dir / 'SHA256SUMS.txt'
@@ -181,7 +169,7 @@ def main() -> int:
         check('篡改后的文件哈希不同（校验能抓到）',
               updater.file_sha256(tampered) != digest)
 
-    # ── 8. 命令构建（能落到真实 FFmpeg 参数）──
+    # ── 7. 命令构建（能落到真实 FFmpeg 参数）──
     cmd = converter.build_command(str(video), str(out_dir / 'preview.mp4'),
                                   converter.get_default_opts('gif', 'video'))
     check('命令构建可用', isinstance(cmd, list) and len(cmd) > 3,

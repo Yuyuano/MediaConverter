@@ -78,10 +78,8 @@ class TestImports(unittest.TestCase):
 
     def test_import_gui_dialogs(self):
         from gui.dialogs.batch_dialog import BatchDialog
-        from gui.dialogs.concat_dialog import ConcatDialog
         from gui.dialogs.info_dialog import InfoDialog
         self.assertIsNotNone(BatchDialog)
-        self.assertIsNotNone(ConcatDialog)
         self.assertIsNotNone(InfoDialog)
 
     def test_import_gui_theme(self):
@@ -144,15 +142,58 @@ class TestImports(unittest.TestCase):
         from gui.workers.detect_worker import DetectWorker
         from gui.workers.crop_worker import CropWorker
         from gui.workers.info_worker import InfoWorker
-        from gui.workers.concat_worker import ConcatWorker
         from gui.workers.thumbnail_worker import ThumbnailWorker
+        from gui.workers.edit_workers import SpriteWorker, KeyframeWorker
         self.assertIsNotNone(ConvertWorker)
         self.assertIsNotNone(BatchWorker)
         self.assertIsNotNone(DetectWorker)
         self.assertIsNotNone(CropWorker)
         self.assertIsNotNone(InfoWorker)
-        self.assertIsNotNone(ConcatWorker)
         self.assertIsNotNone(ThumbnailWorker)
+        self.assertIsNotNone(SpriteWorker)
+        self.assertIsNotNone(KeyframeWorker)
+
+    def test_import_core_edit_modules(self):
+        """视频剪辑的 core 模块：零 Qt 依赖、import 期不加载 mpv。"""
+        from core.analysis import build_analysis_command, summarize
+        from core.edit import EditModel, format_timecode, parse_timecode
+        from core.export_plan import atempo_chain, build_export_plan
+        from core.preview_pipeline import PreviewPipeline, mpv_available
+        from core.sprites import SpriteGenerator, plan_sprites
+        self.assertIsNotNone(EditModel)
+        self.assertIsNotNone(format_timecode)
+        self.assertIsNotNone(parse_timecode)
+        self.assertIsNotNone(PreviewPipeline)
+        self.assertIsInstance(mpv_available(), bool)
+        self.assertIsNotNone(SpriteGenerator)
+        self.assertIsNotNone(plan_sprites)
+        self.assertIsNotNone(build_analysis_command)
+        self.assertIsNotNone(summarize)
+        self.assertIsNotNone(build_export_plan)
+        self.assertEqual(atempo_chain(4.0), ['atempo=2', 'atempo=2'])
+
+    def test_import_gui_edit_page(self):
+        from gui.pages.edit_page import EditPage
+        from gui.widgets.edit_advanced import AdvancedPanel
+        from gui.widgets.media_pool import MediaPool
+        from gui.widgets.timeline import TimelineView
+        from gui.workers.analysis_worker import AnalysisWorker, StreamsWorker
+        from gui.workers.edit_export_worker import EditExportWorker
+        self.assertIsNotNone(EditPage)
+        self.assertIsNotNone(TimelineView)
+        self.assertIsNotNone(MediaPool)
+        self.assertIsNotNone(AdvancedPanel)
+        self.assertIsNotNone(AnalysisWorker)
+        self.assertIsNotNone(StreamsWorker)
+        self.assertIsNotNone(EditExportWorker)
+
+    def test_import_core_sequence_modules(self):
+        """多段序列：纯逻辑 + 多输入 concat 导出命令构建"""
+        from core.sequence import Sequence, SequenceClip
+        from core.sequence_export import build_sequence_plan
+        self.assertIsNotNone(Sequence)
+        self.assertIsNotNone(SequenceClip)
+        self.assertIsNotNone(build_sequence_plan)
 
 
 if __name__ == '__main__':

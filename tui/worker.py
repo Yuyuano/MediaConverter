@@ -125,7 +125,6 @@ _PHASE_LABELS: Dict[str, Tuple[str, str]] = {
     'convert': ('正在转换…', 'Converting…'),
     'batch': ('批量转换中…', 'Batch converting…'),
     'crop': ('正在检测黑边…', 'Detecting crop area…'),
-    'concat': ('正在拼接视频…', 'Concatenating videos…'),
     'done': ('完成', 'Done'),
     'cancelled': ('已取消', 'Cancelled'),
     'failed': ('失败', 'Failed'),
@@ -468,7 +467,7 @@ def gpu_advice_pairs(status: Optional[Dict]) -> List[Tuple[str, str]]:
     vendor = _GPU_VENDORS.get(hardware_type)
     if vendor is not None:
         family, vendor_name_zh, vendor_name_en = vendor
-        # 带前导空格：与中文/英文句子拼接时自然分隔（'请安装或重装 NVIDIA 驱动'）
+        # 带前导空格：与中文/英文句子连写时自然分隔（'请安装或重装 NVIDIA 驱动'）
         zh_driver_phrase = f' {vendor_name_zh} 驱动'
         en_driver_phrase = f' {vendor_name_en} driver'
         zh_hw_phrase = f' {vendor_name_zh} 显卡驱动'
@@ -1382,60 +1381,6 @@ def run_batch(
 
     success_count = sum(1 for result in results if result)
     return (success_count, len(results))
-
-
-def concat_videos(
-    converter,
-    input_files: Sequence[str],
-    output_file: str,
-    stream_copy: bool = True,
-    events: Optional[Events] = None,
-) -> bool:
-    """拼接多个视频（阻塞，需在工作线程调用）。
-
-    Args:
-        converter: MediaConverter 实例
-        input_files: 视频路径（按拼接顺序）
-        output_file: 输出路径
-        stream_copy: True 时使用 ``-c copy``（无损，推荐）
-        events: 事件集合（进度 / 日志 / 阶段）
-
-    Returns:
-        bool: 是否拼接成功
-    """
-    inputs = [str(path) for path in input_files if str(path).strip()]
-    if len(inputs) < 2 or not str(output_file).strip():
-        return False
-    for path in inputs:
-        if not os.path.isfile(path):
-            if events is not None:
-                events.emit_log('error', t(f'文件不存在: {path}',
-                                           f'File not found: {path}'))
-            return False
-    if events is not None:
-        events.emit_phase('concat')
-    if not _ensure_ffmpeg(converter, events):
-        return False
-    try:
-        _set_callbacks(converter, events)
-        converter.reset_cancellation()
-        success = bool(converter.concat_videos(
-            inputs, str(output_file), stream_copy))
-        if events is not None:
-            events.emit_log(
-                'info' if success else 'error',
-                t('拼接完成: {out}', 'Concatenation finished: {out}', out=output_file)
-                if success else t('拼接失败', 'Concatenation failed'),
-            )
-        return success
-    except (OSError, ValueError, RuntimeError, TypeError) as exc:
-        logger.error('视频拼接异常: %s', exc, exc_info=True)
-        if events is not None:
-            events.emit_log('error', t(f'拼接异常: {exc}',
-                                       f'Concatenation failed: {exc}'))
-        return False
-    finally:
-        converter.reset_callbacks()
 
 
 def command_preview(converter, request: ConvertRequest) -> Optional[List[str]]:

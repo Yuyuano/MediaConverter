@@ -84,6 +84,42 @@ PROGRESS_HEIGHT = 4      # WinUI ProgressBar 细条
 ICON_SIZE = 16           # Fluent 图标 16epx
 ICON_SIZE_SM = 14
 
+# ── 视频剪辑时间轴（gui/widgets/timeline.py）─────────────
+TIMELINE_RULER_H = 24        # 顶部时间刻度高度
+TIMELINE_TRACK_H = 72        # 缩略图轨道高度
+TIMELINE_HANDLE_W = 10       # 入/出点手柄宽度
+TIMELINE_PLAYHEAD_W = 2      # 播放游标线宽
+TIMELINE_HIT_SLOP = 6        # 手柄命中容差（px）
+TIMELINE_MIN_TICK_PX = 72    # 刻度标签最小间距（px），据此选刻度步长
+#: 最小缩放（px/秒）。多段序列合计可能超过 20 分钟，2px/s 时「适应」按钮
+#: 也铺不满轨道；降到 0.2px/s 让长序列仍能整段可见（缩略图自动抽帧）。
+TIMELINE_MIN_PX_PER_SEC = 0.2
+TIMELINE_MAX_PX_PER_SEC = 400.0
+TIMELINE_ZOOM_STEP = 1.25    # 滚轮缩放倍率
+TIMELINE_MARGIN = SPACE_SM   # 轨道左右留白（px）
+#: 缩略图轨道每帧的显示宽度下限（px）。帧宽按轨道高度 × 源宽高比计算，
+#: 比例异常（超宽 / 竖屏）时才用该下限兜底，避免出现 4px 宽的细条。
+TIMELINE_MIN_FRAME_W = 32
+
+# ── 视频剪辑页（gui/pages/edit_page.py）──────────────────
+EDIT_PREVIEW_DEBOUNCE_MS = 150   # 画面参数防抖：停止改动 150ms 后重建 mpv 滤镜链
+EDIT_PLAYHEAD_POLL_MS = 60       # 播放游标轮询 mpv time-pos 的间隔
+#: 右侧参数栏最小宽度（px）：低于该值时顶部左右分栏改由页面整体堆叠（set_stacked）。
+#: 参数卡内部所有行都必须能收缩到「卡片内边距 + 该宽度」，不允许出现水平滚动条。
+EDIT_PARAMS_MIN_W = 320
+#: 视频池面板最小宽度（px）：放在时间轴左侧；再窄时文件名中间省略、悬停看全名。
+POOL_MIN_W = 260
+#: 视频池面板初始宽度（px）。用户实测报告「文件名和信息被截断」：220px 只够显示
+#: 十几个字符，中文长文件名 + 时长/分辨率必然省略；340px 连
+#: `演示视频_converted_converted.MP4` 这类长中文名也能完整显示，时间轴仍保留
+#: 足够宽度（1280 默认窗口下约 660px）。用户可拖分割条调整。
+POOL_DEFAULT_W = 340
+#: 时间轴视频池拖拽与多段序列的最小轨道宽度（px）
+TIMELINE_MIN_W = 260
+#: 紧凑输入控件（SpinBox / 下拉框 / 单行输入）的最小宽度（px）：
+#: 放得下 4 位数字 + 箭头 / 箭头图标即可，让右侧参数栏在窄分栏下不被撑爆。
+INPUT_MIN_W = 68
+
 # ── 控件高度 / 快捷键的平台适配 ──────────────────────────
 CONTROL_VPAD = 12        # 控件上下留白：字体行高 + 12 ≈ WinUI 32epx（14px 字体行高约 20）
 

@@ -32,58 +32,26 @@ python -m venv .venv
 
 ```
 MediaConverter/
-├── AGENTS.md                     # Agent 入口文档（概览 / 命令 / 护栏 / 上下文路由，≤200 行）
+├── AGENTS.md                     # Agent 入口（概览 / 命令 / 护栏 / 上下文路由）
 ├── README.md                     # 用户向文档（安装、功能、下载、快捷键）
-├── main.py                       # GUI 入口（PyQt6）
-├── tui.py                        # TUI 入口（先关日志闸门、定语言，再 import App）
-├── build.py                      # 打包脚本（--ui gui|tui|both × --variant slim|full）
-├── build_installer.py            # Inno Setup 安装包构建（仅 Windows）
-├── pack_release.py               # 发布包打包（Windows zip / POSIX tar.gz，CI 发版同款）
-├── packaging/                    # 跨平台打包辅助（gen_icon / AppImage / dmg 脚本）
+├── main.py / tui.py              # GUI / TUI 入口
+├── build.py / build_installer.py / pack_release.py   # 打包 / 安装包 / 发布包
+├── core/                         # 业务逻辑层（无 Qt / Textual 依赖）→ core/Agent.md
+├── gui/                          # PyQt6 GUI 层 → gui/Agent.md
+├── tui/                          # Textual TUI 层 → tui/Agent.md
+├── libmpv/                       # 可选的视频预览运行库（仅 README 入库，二进制被 .gitignore）
+├── packaging/                    # gen_icon / AppImage / dmg 脚本
 ├── installer/                    # Inno Setup 脚本（common.iss + 四个变体，仅 Windows）
-├── core/                         # 业务逻辑层（无 Qt / Textual 依赖）
-│   ├── platform_compat.py        # 跨平台唯一出口（子进程标志/文件管理器/包管理器/语言/字体）
-│   ├── converter.py              # 转换引擎（组合 Probe / CommandBuilder / ProgressParser）
-│   ├── options.py                # ConvertOptions 字段校验与归一化
-│   ├── options_builder.py        # 格式默认参数基线合并（单文件 / 批量 / TUI 共用）
-│   ├── command_builder.py        # FFmpeg 命令行构建（含 GPU 码率控制 / lookahead 映射）
-│   ├── target_size.py            # 智能压缩：按目标大小反推码率（GUI / TUI 共用纯逻辑）
-│   ├── ffmpeg.py                 # FFmpeg 路径查找 + 版本 + GPU 检测与实测
-│   ├── ffmpeg_setup.py           # FFmpeg 来源探测 + winget 自动安装（Windows）+ 安装提示
-│   ├── probe.py                  # ffprobe 探测（JSON 解析 + 缓存）
-│   ├── progress_parser.py        # 进度解析 + ETA
-│   ├── queue.py                  # 批量队列（暂停 / 恢复、任务重排）
-│   ├── history.py                # 历史记录（原子写入）
-│   ├── presets.py                # 参数预设（保存 / 导入导出，非参数收集层）
-│   ├── updater.py                # 更新检查 / 下载 / 校验编排
-│   ├── updater_script.py         # 更新器 PowerShell 脚本模板与执行
-│   ├── validators.py             # 参数白名单 + 路径校验 + 尺寸解析
-│   └── paths.py                  # 运行时路径（frozen 适配；只读安装回落用户数据目录）
-├── gui/                          # PyQt6 GUI 层
-│   ├── main_window.py            # 主窗口（侧边栏 + QStackedWidget + 状态栏）
-│   ├── pages/convert_page.py     # 自包含转换页（实例化 3 次：视频/图片/音频）
-│   ├── widgets/                  # param_panel / form_helpers / file_drop / 格式选择 / 进度日志 / 历史表
-│   ├── dialogs/                  # 批量 / 拼接 / 媒体信息 / 关于 / 更新提醒
-│   ├── workers/                  # QThread：转换、批量、检测、裁剪、信息、拼接、安装、更新检查
-│   ├── theme.py                  # WinUI 3 双主题 token 管理器
-│   └── styles/material.qss       # QSS 模板（{token} 占位符）
-├── tui/                          # Textual TUI 层（与 gui/ 互不 import，只共享 core/）
-│   ├── app.py                    # UI：主类（布局 / 快捷键 / @work / 主题偏好）
-│   ├── modals_files.py           # 弹窗：覆盖确认 / 文本输入 / 拼接 / 批量 / 命令预览
-│   ├── modals_install.py         # 弹窗：FFmpeg 安装询问
-│   ├── modals_update.py          # 弹窗：关于 + 更新
-│   ├── ui_helpers.py             # TUI 模块级辅助函数
-│   ├── worker.py                 # 业务：探测 / 转换 / 批量 / 拼接 / 命令预览
-│   ├── log_bridge.py             # 控制台日志闸门 + logging → 日志面板桥接
-│   └── i18n.py                   # t('中文','English') 成对文案
+├── scripts/                      # release_notes / e2e_smoke / mpv_smoke
 ├── tests/                        # unittest（GUI 用例需 QT_QPA_PLATFORM=offscreen）
-├── docs/agent-guides/            # Agent 主题指南：platform / ffmpeg-and-gpu / build-and-release / testing
-├── scripts/release_notes.py      # 从 CHANGELOG 生成 Release 说明
-├── .github/workflows/            # CI（ci.yml）+ 发布（release.yml），三平台矩阵
-├── ruff.toml                     # 静态检查配置（本地与 CI 一致）
+├── docs/agent-guides/            # platform / ffmpeg-and-gpu / build-and-release / testing / video-editing
+├── .github/workflows/            # CI（ci.yml）、文档契约（docs.yml）、发布（release.yml）
+├── ruff.toml / pyproject.toml    # 静态检查与 mypy / coverage 配置
 ├── requirements.txt              # 运行期依赖（精确版本）
 └── requirements-dev.txt          # 开发期依赖（ruff / pyinstaller，精确版本）
 ```
+
+> 各模块的文件清单与职责以 `core/Agent.md`、`gui/Agent.md`、`tui/Agent.md` 为准，**不要在本文件重复维护**（容易漂移）。
 
 ## 测试与静态检查
 
@@ -111,7 +79,7 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 3. 新增/修改的行为有对应用例（纯文档改动除外）；
 4. TUI 改动保持分层约束与 `t()` 成对，GUI 改动不引入内联样式与硬编码颜色；
 5. 平台专有调用只经 `core/platform_compat.py`（详见 [AGENTS.md](../AGENTS.md) 的 Global Guardrails）；
-6. 改了用户可见功能时同步 `CHANGELOG.md` 的「未发布」段落；改版本号只动 `core/constants.py` 的 `APP_VERSION`。
+6. 改了用户可见功能时在 `CHANGELOG.md` 顶部新增/更新该版本段落（发版流水线用 `--strict`，缺段落会直接失败）；改版本号只动 `core/constants.py` 的 `APP_VERSION`。
 
 提交 PR 后 GitHub Actions 会跑同一套检查（`lint` + 三平台 `test` + 打包自检）；
 `main` 上的检查与打包自检通过后再合并更稳妥。
@@ -127,8 +95,8 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 ```
 
 它会用 ffmpeg 自己生成测试素材，然后真实跑通：视频→mp4、视频→gif（并断言基线 **480 宽 / 15fps** 生效）、
-音频→mp3、图片→jpg、视频拼接、智能压缩反推码率、更新包 SHA256 解析与篡改检测、命令构建。
-产物落在 `tmp/e2e/`（gitignore 覆盖），退出码 0 表示全部通过。
+音频→mp3、图片→jpg、智能压缩反推码率、更新包 SHA256 解析与篡改检测、命令构建。
+运行期数据钉在 `tmp/e2e-data/`（产物在其 `tmp/e2e/` 子目录，gitignore 覆盖），退出码 0 表示全部通过。
 
 ## 打包与发版
 

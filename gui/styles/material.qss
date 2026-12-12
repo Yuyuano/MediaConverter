@@ -863,6 +863,12 @@ QListWidget::item:selected {{
 QListWidget::item:hover:!selected {{
     background-color: {list_hover};
 }}
+/* 视频池条目用 setItemWidget 自绘两行：QListWidget::item 的 padding 会把
+   条目控件上下各吃掉 8px（文字被裁断）；池子的内边距与行距由
+   _ClipItemWidget 自己控制，这里只取消 padding，保留底部分隔线。 */
+QListWidget#mediaPoolList::item {{
+    padding: 0;
+}}
 
 /* ── 状态栏 ── */
 QStatusBar {{
