@@ -633,7 +633,7 @@ class TestLibMpvBundling(unittest.TestCase):
         text = out.getvalue()
         self.assertEqual(code, 0)
         self.assertIn('将内置 libmpv', text)
-        self.assertIn(f'--add-binary={library};.', text)
+        self.assertIn(f'--add-binary={library}{pc.path_sep()}.', text)
 
     def test_dry_run_tui_never_prints_libmpv(self):
         out = io.StringIO()

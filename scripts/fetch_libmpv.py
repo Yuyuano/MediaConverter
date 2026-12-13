@@ -251,9 +251,9 @@ def find_7z() -> Optional[str]:
             if not root:
                 continue
             for name in ('7z.exe', '7zr.exe'):
-                candidate = Path(root) / '7-Zip' / name
-                if candidate.is_file():
-                    return str(candidate)
+                candidate = os.path.join(root, '7-Zip', name)
+                if os.path.isfile(candidate):
+                    return candidate
     return None
 
 
