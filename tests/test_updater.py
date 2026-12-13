@@ -787,6 +787,12 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         self.assertIn('MediaConverter.exe', script)
         self.assertIn('安装程序返回码', script)
         self.assertIn('Remove-Item -LiteralPath $Package', script)
+        # 更新器窗口不能置顶，且拉起安装向导前必须先隐藏，避免挡住 Inno Setup
+        self.assertIn('$form.TopMost = $false', script)
+        self.assertIn('$Window.Form.Hide()', script)
+        self.assertLess(script.index('$Window.Form.Hide()'),
+                        script.index('Start-Process -FilePath $Package'))
+        self.assertIn('$Window.Form.Show()', script)
 
     def test_installer_script_pins_dir_and_verifies_install(self):
         """安装版：/DIR 钉住当前目录 + 装完校验主程序确实被替换 + 取消要重启旧版。"""

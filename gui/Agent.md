@@ -72,6 +72,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - 数值来自 `design.EDIT_PARAMS_MIN_W = 320`（右栏最小宽度）与 `design.INPUT_MIN_W = 68`（紧凑输入控件最小宽度）；`EditPage.params_scroll` 的水平滚动条恒定关闭，参数卡内部不允许出现水平滚动条或控件裁切。
 - 剪辑页下半区布局：视频池默认宽度 `design.POOL_DEFAULT_W = 340`（最小 `design.POOL_MIN_W = 260`）、时间轴 `design.TIMELINE_MIN_W = 260`，水平 `QSplitter` 中池固定宽度、时间轴拉伸；池条目文件名中间省略（保留扩展名）、信息行右省略并带完整悬停提示，避免中文长文件名被硬裁；时间轴最小缩放 `design.TIMELINE_MIN_PX_PER_SEC = 0.2`（长序列「适应」也能整段可见）。
 - 视频池条目是 `QListWidget.setItemWidget` 的两行控件：QSS `QListWidget::item` 的 `padding` 会把条目控件上下各压掉 8px（文字被裁），`material.qss` 对 `#mediaPoolList::item` 显式 `padding: 0`；`_ClipItemWidget.polished_size_hint()` 另加 1px 抵消 QSS `border-bottom`。改池子样式或高度时先看 `tests/test_media_pool.py::TestItemVerticalLayout`。
+- **视频池空状态用 `QStackedWidget`，不要用裸 `QStackedLayout`**：对一个还没有父容器的 layout 调用 `addWidget()` 会立刻显示第一个子控件，而子控件此时也没有父控件，Windows 会先映射出一个独立小窗口，表现为启动闪窗；回归测试 `tests/test_gui_no_flash_windows.py::test_media_pool_does_not_show_orphan_label`。
 - 回归测试：`tests/test_gui_edit_page.py::TestResponsiveLayout`、`tests/test_responsive.py`。取舍与验收细节见 `docs/agent-guides/video-editing.md`。
 
 ## 动效规范（WinUI 3 / Fluent）

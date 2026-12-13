@@ -1,7 +1,7 @@
 name: Release
 
 # 触发条件：
-#   - 推送 v* 标签（例如 v5.7.1）→ 三平台打包并创建 GitHub Release
+#   - 推送 v* 标签（例如 v5.7.2）→ 三平台打包并创建 GitHub Release
 #   - 手动运行 → 只打包并上传 Actions 产物；勾选 make_release 才会创建 Release
 # 产物按平台分 job 生成，最后由 release-assets job 合并后一次性提交给 gh：
 #   - Windows：4 个便携版 zip（GUI/TUI × Full/Slim）+ Inno Setup 安装包 setup.exe

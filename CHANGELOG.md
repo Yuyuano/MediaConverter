@@ -4,6 +4,17 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.2（2026-12-13）
+
+### 修复
+
+- **启动闪窗回归**：视频池空状态改用有父容器的 `QStackedWidget`，不再对无父 `QStackedLayout` 调用 `addWidget()`；后者会让空状态 `QLabel` 在挂父级前被显示，Windows 上先映射出一个独立小窗口。新增 `tests/test_gui_no_flash_windows.py::test_media_pool_does_not_show_orphan_label` 回归。
+- **安装版更新器遮挡安装向导**：更新器 WinForms 进度窗口不再置顶；拉起 Inno Setup 前先 `Hide()` 自己，把前台让给安装向导；安装失败 / 用户取消时 catch 会重新显示窗口说明原因。`tests/test_updater.py::TestUpdateScript::test_installer_script` 已锁定脚本形状。
+
+### 测试
+
+- 全量 **1744 个用例通过**（`QT_QPA_PLATFORM=offscreen`），`ruff check .` 通过。
+
 ## v5.7.1（2026-12-13）
 
 ### 新增

@@ -18,6 +18,7 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 from PyQt6.QtWidgets import QApplication, QWidget
 
 from gui.widgets.card import Card, PageHeader
+from gui.widgets.media_pool import MediaPool
 from gui.widgets.param_panel import CollapsibleSection
 
 
@@ -81,3 +82,11 @@ class TestNoOrphanWindowShown(unittest.TestCase):
         self.assertFalse(section.content.isHidden())
         self.assertTrue(collapsed.content.isHidden())
         self.assertIsNotNone(section.content.parent())
+
+    def test_media_pool_does_not_show_orphan_label(self):
+        """视频池空状态不能用无父 QStackedLayout，否则启动会闪出独立小窗。"""
+        pool = MediaPool()
+        self.addCleanup(pool.deleteLater)
+        self.assertEqual(self.shown_without_parent, [])
+        self.assertIs(pool.empty_label.parent(), pool._stack)
+        self.assertIs(pool.list_widget.parent(), pool._stack)

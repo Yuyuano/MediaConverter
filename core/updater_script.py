@@ -113,7 +113,8 @@ function New-UpdateWindow {
     $form.FormBorderStyle = 'FixedDialog'
     $form.MaximizeBox = $false
     $form.MinimizeBox = $false
-    $form.TopMost = $true
+    # 不要置顶：安装版随后会拉起 Inno Setup 向导，置顶的更新器会挡住向导。
+    $form.TopMost = $false
     $label = New-Object System.Windows.Forms.Label
     $label.AutoSize = $false
     $label.Location = New-Object System.Drawing.Point(16, 18)
@@ -203,6 +204,12 @@ try {
 } catch {
     Write-UpdateLog ('更新失败: ' + $_.Exception.Message)
     try {
+        # 安装版把窗口隐藏后失败（用户取消 / 安装器报错）时要重新显示，
+        # 否则用户看不到失败原因，只会看到旧版本突然重新启动。
+        if (-not $Window.Form.Visible) {
+            $Window.Form.Show()
+            $Window.Form.Activate()
+        }
         Set-UpdateStatus $Window ('更新失败: ' + $_.Exception.Message) 0
         $Window.Label.ForeColor = [System.Drawing.Color]::DarkRed
         Start-Sleep -Milliseconds 300
@@ -230,6 +237,10 @@ _INSTALLER_BODY = r"""    $before = $null
     }
     Set-UpdateStatus $Window '正在启动安装程序，请按向导完成安装…' 0
     Write-UpdateLog ('启动安装程序，目标目录: ' + $AppDir)
+    # 先隐藏更新器窗口，把前台让给 Inno Setup 安装向导；否则即使不置顶，
+    # 同尺寸的进度窗口也可能盖在向导上，用户会以为安装器“点不动”。
+    $Window.Form.Hide()
+    [System.Windows.Forms.Application]::DoEvents()
     $proc = Start-Process -FilePath $Package `
         -ArgumentList @('/CLOSEAPPLICATIONS', '/NORESTART', ('/DIR="' + $AppDir + '"')) -PassThru
     Set-UpdateStatus $Window '安装程序已启动，请在弹出的向导中完成安装…' -1

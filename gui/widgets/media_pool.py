@@ -42,7 +42,7 @@ from PyQt6.QtCore import QMimeData, QSize, Qt, QUrl, pyqtSignal
 from PyQt6.QtGui import QDragEnterEvent, QDragMoveEvent, QDropEvent
 from PyQt6.QtWidgets import (
     QAbstractItemView, QFileDialog, QLabel, QListWidget, QListWidgetItem,
-    QPushButton, QSizePolicy, QStackedLayout, QVBoxLayout, QWidget,
+    QPushButton, QSizePolicy, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from core.constants import VIDEO_EXTS
@@ -351,10 +351,15 @@ class MediaPool(QWidget):
         self.empty_label.setSizePolicy(QSizePolicy.Policy.Expanding,
                                        QSizePolicy.Policy.Expanding)
 
-        self._stack = QStackedLayout()
+        # 用 QStackedWidget（有父容器）而不是裸 QStackedLayout：直接 addWidget
+        # 到无父 layout 时，Qt 会立即显示第一个子控件，而它当时还没有父控件，
+        # Windows 上会先映射出一个独立小窗口（启动闪窗的老 bug）。
+        self._stack = QStackedWidget()
+        self._stack.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                  QSizePolicy.Policy.Expanding)
         self._stack.addWidget(self.empty_label)
         self._stack.addWidget(self.list_widget)
-        self.card.add_layout(self._stack)
+        self.card.add(self._stack)
 
     @staticmethod
     def _tool_button(text: str, tooltip: str) -> QPushButton:
