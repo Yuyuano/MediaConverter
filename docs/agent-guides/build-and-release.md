@@ -20,16 +20,17 @@ python build.py --ui tui --variant slim --dry-run    # 只打印参数
 - PyInstaller 成功时抛 `SystemExit(0)`，`build.py` 同时捕获 `RuntimeError` 与 `SystemExit`；`FFMPEG_SKIP_CONFIRM=true` 跳过交互确认。
 - 内置 FFmpeg 在 onedir 里位于 `_internal/`，`FFmpegManager.base_dir = sys._MEIPASS` 已指向它。
 
-### 预览运行库（可选，libmpv）
+### 预览运行库（libmpv）
 
-- 把运行库放进仓库根 `libmpv/`（Windows `libmpv-2.dll`，POSIX `libmpv.so*` / `libmpv.dylib`，可选 `opengl32sw.dll`）后，`build.py` 的 **`--ui gui --variant full`** 会自动 `--add-binary` 到包根（`python-mpv` 在 `mpv.py` 同目录找 DLL，冻结后即 `_MEIPASS`）。目录为空或不存在**不阻断打包**，运行时剪辑页自动降级为「无预览但可编辑 / 导出」。
-- 运行库**不随源码分发**（`.gitignore` 忽略 `libmpv/*`，只提交 `libmpv/README.md`）。当前 `.github/workflows/ci.yml` / `release.yml` **没有下载 libmpv 的步骤**，因此 CI 产出的发布包不内置 libmpv；如需官方包带预览，后续要在 workflow 增加下载 / 校验步骤（待定）。
-- 获取方式、许可与版本兼容见 `libmpv/README.md` 与 `docs/agent-guides/video-editing.md`。
+- 把运行库放进仓库根 `libmpv/`（Windows `libmpv-2.dll`，POSIX `libmpv.so*` / `libmpv.dylib`，可选 `opengl32sw.dll`）后，`build.py` 会给 **GUI 的 Slim 与 Full 都** `--add-binary` 到包根（`python-mpv` 在 `mpv.py` 同目录找 DLL，冻结后即 `_MEIPASS`）；TUI 永远不加。目录为空或不存在**不阻断打包**，运行时剪辑页自动降级为「无预览但可编辑 / 导出」。
+- 运行库**不随源码分发**（`.gitignore` 忽略 `libmpv/*`，只提交 `libmpv/README.md`）。
+- **Windows GUI 官方 CI 发布包（Slim / Full）已内置 libmpv**：`scripts/fetch_libmpv.py` 在 Windows build job 的打包步骤之前下载**固定版本**（SourceForge shinchiro `mpv-dev-x86_64-*.7z`）、校验 `LIBMPV_SHA256`、用 `7z` 解压出 `libmpv-2.dll`，并下载 / 校验 `LICENSE.GPL` / `Copyright` 随包；任一步失败 job 直接失败（不会产出没有预览的 Windows GUI 包）。升级流程：改 `LIBMPV_*` / `LICENSE_FILES` 常量 → `--sha256` 算新哈希 → 更新 `libmpv/README.md` 版本表。
+- Linux / macOS 发布包当前不内置 libmpv（AppImage / dmg 未做运行库打包），缺库时自动降级；获取方式、许可与版本兼容见 `libmpv/README.md` 与 `docs/agent-guides/video-editing.md`。
 
 ## pack_release.py（发布包）
 
 ```bash
-python pack_release.py [--dist dist-release] [--version 5.7.0]
+python pack_release.py [--dist dist-release] [--version 5.7.1]
 ```
 
 - Windows → `*.zip`；Linux / macOS → `*.tar.gz`（tar 能保留可执行位）。

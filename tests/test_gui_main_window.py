@@ -218,11 +218,12 @@ class TestMainWindowAssembly(_GuiTestBase):
         self.assertEqual(window._ver_label.text(), f'v{APP_VERSION}')
         self.assertEqual(list(window.pages), ['video', 'image', 'audio'])
         self.assertIsInstance(window.sidebar, Sidebar)
-        self.assertEqual(window.stack.count(), 5)
+        self.assertEqual(window.stack.count(), 6)
         self.assertEqual(window.stack.currentIndex(), 0)
         self.assertIs(window.stack.widget(0), window.pages['video'])
         self.assertIs(window.stack.widget(3), window.edit_page)
         self.assertIs(window.stack.widget(4), window.history_table)
+        self.assertIs(window.stack.widget(5), window.settings_page)
         self.assertIsInstance(window.history_table, HistoryTable)
 
     def test_each_page_owns_its_converter(self):
@@ -276,6 +277,50 @@ class TestMainWindowAssembly(_GuiTestBase):
         window = self._window()
         window.sidebar._on_click(3)
         self.assertEqual(window.stack.currentIndex(), 3)
+
+    def test_settings_entry_opens_independent_page(self):
+        window = self._window()
+        window.sidebar.btn_settings.click()
+        self.assertIs(window.stack.currentWidget(), window.settings_page)
+        self.assertEqual(window.sidebar._current, -1)
+        # 从设置页点任意导航项能回到普通页面
+        window.sidebar._on_click(0)
+        self.assertEqual(window.stack.currentIndex(), 0)
+        self.assertEqual(window.sidebar._current, 0)
+
+    def test_settings_page_applies_to_edit_and_convert_pages(self):
+        window = self._window()
+        settings_page = window.settings_page
+        # 预览画质 → 编辑页
+        index = settings_page.combo_quality.findData('smooth')
+        settings_page.combo_quality.setCurrentIndex(index)
+        self.assertEqual(window.edit_page._preview_quality, 'smooth')
+        # 默认输出目录 → 转换页 / 剪辑页（仍只是默认值）
+        output_dir = str(self.dir / 'outputs')
+        settings_page.input_output_dir.setText(output_dir)
+        settings_page.input_output_dir.editingFinished.emit()
+        for page in window.pages.values():
+            self.assertEqual(page.combo_output.currentText(), output_dir)
+        self.assertEqual(window.edit_page.combo_output.currentText(), output_dir)
+        # 历史上限 → 历史管理器
+        settings_page.spin_history_limit.setValue(10)
+        window._converters['video'].history.set_max_records.assert_called_with(10)
+
+    def test_settings_hardware_switch_applies_globally(self):
+        window = self._window()
+        for page in window.pages.values():
+            page.set_gpu_available(True, 'RTX 4090', 'nvidia')
+        window.edit_page.set_gpu_available(True, 'RTX 4090', 'nvidia')
+        settings_page = window.settings_page
+        settings_page.chk_hardware.setChecked(False)
+        for page in window.pages.values():
+            self.assertFalse(page.param_panel.check_gpu.isChecked())
+            self.assertFalse(page.param_panel.get_options().use_gpu)
+        self.assertFalse(window.edit_page.check_gpu.isChecked())
+        settings_page.chk_hardware.setChecked(True)
+        for page in window.pages.values():
+            self.assertTrue(page.param_panel.check_gpu.isChecked())
+        self.assertTrue(window.edit_page.check_gpu.isChecked())
 
     def test_window_is_not_shown_during_construction(self):
         window = self._window()
@@ -583,11 +628,11 @@ class TestAboutDialogFlow(_GuiTestBase):
         self.assertEqual(dialog_cls.call_args.kwargs['current_version'], APP_VERSION)
         self.assertIs(dialog_cls.call_args.kwargs['build_info'], self.build_info)
         self.assertIs(dialog_cls.call_args.kwargs['settings'], self.settings)
-        self.assertIs(dialog_cls.call_args.kwargs['app_settings'], self.app_settings)
+        # 「关闭到托盘」已挪到设置页，关于窗口不再接 app_settings
+        self.assertNotIn('app_settings', dialog_cls.call_args.kwargs)
         dialog.show.assert_called_once()
         dialog.raise_.assert_called_once()
         dialog.activateWindow.assert_called_once()
-        dialog.tray_setting_changed.connect.assert_called_once()
         self.assertIs(window._about_dialog, dialog)
 
     def test_open_about_raises_existing_dialog(self):
@@ -853,7 +898,7 @@ class TestTray(_GuiTestBase):
         ask.assert_not_called()
         self.assertIsNone(window._tray)
 
-    def test_toggle_off_from_about_removes_tray(self):
+    def test_toggle_off_from_settings_removes_tray(self):
         window = self._tray_window(close_tray_asked=True)
         tray = window._tray
         window._set_close_to_tray(False)
@@ -862,7 +907,7 @@ class TestTray(_GuiTestBase):
         self.assertFalse(self.app_settings.close_to_tray)
         self.assertIn('已关闭', window._status_label.text())
 
-    def test_toggle_on_from_about_creates_tray(self):
+    def test_toggle_on_from_settings_creates_tray(self):
         window = self._tray_window(close_tray_asked=True, close_to_tray=False)
         self.assertIsNone(window._tray)
         window._set_close_to_tray(True)

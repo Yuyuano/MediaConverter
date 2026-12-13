@@ -1,0 +1,524 @@
+"""设置页（外观 / 窗口 / 性能 / 预览 / 文件与历史）。
+
+独立设置页面（侧边栏左下角「设置」入口），集中管理原本散落在
+「关于」对话框、侧边栏主题按钮与 ``history/settings.json`` 里的偏好：
+
+* 外观：主题（浅色 / 深色，和左下角快捷按钮双向同步）、动画效果；
+* 窗口：关闭到系统托盘；
+* 性能：GPU 硬件加速总开关（各转换页 / 剪辑导出 / 批量统一生效）；
+* 预览：画质档位（原画 / 标准 / 流畅 / 智能代理）、代理缓存策略与清理、
+  libmpv 运行库状态；
+* 文件与历史：默认输出目录、历史记录保留上限、清空历史。
+
+页面只负责读写 :class:`core.app_settings.AppSettings` 并发信号；真正把设置
+应用到转换页 / 剪辑页 / 主窗口的工作由 ``MainWindow`` 完成，避免页面之间
+互相引用。
+"""
+import logging
+from pathlib import Path
+
+from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtWidgets import (
+    QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
+    QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+)
+
+from core import preview_quality
+from core import proxy_cache
+from core.app_settings import (
+    MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, AppSettings,
+)
+from core.preview_pipeline import PreviewPipeline
+from gui import design as D
+from gui.theme import get_theme
+from gui.widgets.card import Card, PageHeader, field_label
+from gui.widgets.responsive import FieldRow
+
+logger = logging.getLogger('MediaConverter')
+
+#: 动画效果档位（值 → 中文标签）
+_MOTION_ITEMS = (
+    ('system', '跟随系统'),
+    ('on', '始终开启'),
+    ('off', '始终关闭'),
+)
+#: 代理缓存策略（值 → 中文标签）
+_CACHE_ITEMS = (
+    ('lru', '持久缓存（LRU，默认，最多 2GB）'),
+    ('off', '不缓存（离开片段后删除）'),
+)
+#: 主题（值 → 中文标签）
+_THEME_ITEMS = (
+    ('light', '浅色'),
+    ('dark', '深色'),
+)
+
+
+def _format_bytes(size: int) -> str:
+    """把字节数转成人类可读（B / KB / MB / GB）。"""
+    value = max(0.0, float(size or 0))
+    for unit in ('B', 'KB', 'MB', 'GB'):
+        if value < 1024 or unit == 'GB':
+            if unit == 'B':
+                return f"{int(value)} B"
+            return f"{value:.1f} {unit}"
+        value /= 1024.0
+    return f"{value:.1f} GB"
+
+
+class SettingsPage(QWidget):
+    """设置页（独立 QWidget，由主窗口 stack 持有）。"""
+
+    status_message = pyqtSignal(str)
+    theme_selected = pyqtSignal(str)
+    motion_changed = pyqtSignal(str)
+    tray_setting_changed = pyqtSignal(bool)
+    hardware_acceleration_changed = pyqtSignal(bool)
+    preview_quality_changed = pyqtSignal(str)
+    proxy_cache_mode_changed = pyqtSignal(str)
+    default_output_dir_changed = pyqtSignal(str)
+    history_limit_changed = pyqtSignal(int)
+    history_cleared = pyqtSignal()
+
+    def __init__(self, app_settings: AppSettings, theme_mgr=None,
+                 history_manager=None, parent=None):
+        super().__init__(parent)
+        self.setObjectName("settingsPage")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        self._settings = app_settings or AppSettings.load()
+        self._theme_mgr = theme_mgr
+        self._history = history_manager
+        self._syncing = False
+        self._gpu_available = False
+        self._gpu_name = ''
+        self._gpu_status = None
+        self._init_ui()
+        self.refresh()
+
+    # ══════════════════════════════════════════════════════
+    #  UI
+    # ══════════════════════════════════════════════════════
+    def _init_ui(self):
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QFrame.Shape.NoFrame)
+        scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        outer.addWidget(scroll, 1)
+
+        body = QWidget()
+        body_layout = QVBoxLayout(body)
+        body_layout.setContentsMargins(D.PAGE_MARGIN, D.PAGE_MARGIN,
+                                       D.PAGE_MARGIN, D.SPACE_LG)
+        body_layout.setSpacing(D.CARD_SPACING)
+
+        self.header = PageHeader(
+            "设置", "外观 / 窗口 / 性能 / 预览 / 文件与历史；修改立即生效")
+        body_layout.addWidget(self.header)
+
+        body_layout.addWidget(self._build_appearance_card())
+        body_layout.addWidget(self._build_window_card())
+        body_layout.addWidget(self._build_performance_card())
+        body_layout.addWidget(self._build_preview_card())
+        body_layout.addWidget(self._build_file_history_card())
+        body_layout.addStretch()
+        scroll.setWidget(body)
+        self._scroll = scroll
+
+    # ── 外观 ──
+    def _build_appearance_card(self) -> Card:
+        card = Card("外观", "主题与动画")
+        self.combo_theme = QComboBox()
+        for value, label in _THEME_ITEMS:
+            self.combo_theme.addItem(label, value)
+        self.combo_theme.setMinimumWidth(D.INPUT_MIN_W * 2)
+        self.combo_theme.currentIndexChanged.connect(self._on_theme_changed)
+        card.add(FieldRow(field_label("主题"), self.combo_theme))
+
+        self.combo_motion = QComboBox()
+        for value, label in _MOTION_ITEMS:
+            self.combo_motion.addItem(label, value)
+        self.combo_motion.setMinimumWidth(D.INPUT_MIN_W * 2)
+        self.combo_motion.setToolTip(
+            "控制页面切换 / 折叠等界面动画；「跟随系统」读取 Windows 的"
+            "「设置 → 辅助功能 → 动画效果」")
+        self.combo_motion.currentIndexChanged.connect(self._on_motion_changed)
+        card.add(FieldRow(field_label("动画效果"), self.combo_motion))
+
+        hint = QLabel("左下角的主题快捷按钮与本设置双向同步。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        card.add(hint)
+        return card
+
+    # ── 窗口 ──
+    def _build_window_card(self) -> Card:
+        card = Card("窗口", "系统托盘")
+        self.chk_close_to_tray = QCheckBox("关闭窗口时缩小到系统托盘")
+        self.chk_close_to_tray.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_close_to_tray.setToolTip(
+            "默认开启：点窗口关闭按钮后程序收进托盘继续运行，双击托盘图标恢复；"
+            "取消勾选则关闭即退出。部分 Linux 桌面没有托盘时会直接退出。")
+        self.chk_close_to_tray.toggled.connect(self._on_tray_changed)
+        card.add(self.chk_close_to_tray)
+
+        hint = QLabel(
+            "首次关闭时若尚未选择，会先询问「缩小到托盘 / 直接关闭」并记住选择。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        card.add(hint)
+        return card
+
+    # ── 性能 ──
+    def _build_performance_card(self) -> Card:
+        card = Card("性能", "GPU 硬件加速")
+
+        self.chk_hardware = QCheckBox("启用硬件加速（GPU 编码）")
+        self.chk_hardware.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_hardware.setToolTip(
+            "检测到可用显卡时使用 GPU 编码，显著提升转换速度；"
+            "关闭后所有转换 / 剪辑导出统一使用 CPU。"
+            "未检测到可用 GPU 时会自动回退 CPU。")
+        self.chk_hardware.toggled.connect(self._on_hardware_changed)
+        card.add(self.chk_hardware)
+
+        self.label_hardware = QLabel("硬件加速：检测中…")
+        self.label_hardware.setObjectName("dialogHint")
+        self.label_hardware.setWordWrap(True)
+        card.add(self.label_hardware)
+
+        hint = QLabel(
+            "该开关统一控制转换页、批量转换与剪辑导出的 GPU 编码；"
+            "码率控制 / lookahead 等编码器细节仍在各页参数中调整。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        card.add(hint)
+        return card
+
+    # ── 预览 ──
+    def _build_preview_card(self) -> Card:
+        card = Card("预览", "画质 / 代理缓存 / 运行库")
+
+        self.combo_quality = QComboBox()
+        for value in preview_quality.QUALITY_VALUES:
+            self.combo_quality.addItem(
+                preview_quality.QUALITY_LABELS.get(value, value), value)
+        self.combo_quality.setMinimumWidth(D.INPUT_MIN_W * 3)
+        self.combo_quality.setToolTip(
+            "原画：源画质优先；标准：降低 GPU 缩放与后处理；"
+            "流畅：实时降到 720p；智能代理：≤1080p 走流畅，"
+            ">1080p 在后台生成 720p 代理（导出始终用原片）。")
+        self.combo_quality.currentIndexChanged.connect(
+            self._on_preview_quality_changed)
+        card.add(FieldRow(field_label("画质档位"), self.combo_quality))
+
+        self.combo_cache = QComboBox()
+        for value, label in _CACHE_ITEMS:
+            self.combo_cache.addItem(label, value)
+        self.combo_cache.setMinimumWidth(D.INPUT_MIN_W * 3)
+        self.combo_cache.currentIndexChanged.connect(
+            self._on_cache_mode_changed)
+        card.add(FieldRow(field_label("代理缓存"), self.combo_cache))
+
+        self.label_cache = QLabel("代理缓存：—")
+        self.label_cache.setObjectName("dialogHint")
+        self.label_cache.setWordWrap(True)
+        card.add(self.label_cache)
+
+        self.label_libmpv = QLabel("预览运行库：—")
+        self.label_libmpv.setObjectName("dialogHint")
+        self.label_libmpv.setWordWrap(True)
+        card.add(self.label_libmpv)
+
+        action_row = QWidget()
+        row = QHBoxLayout(action_row)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(D.SPACE_SM)
+        self.btn_clear_cache = QPushButton("清理预览缓存")
+        self.btn_clear_cache.setObjectName("ghostBtn")
+        D.apply_control_height(self.btn_clear_cache, D.H_BUTTON)
+        self.btn_clear_cache.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_cache.clicked.connect(self._on_clear_cache)
+        row.addWidget(self.btn_clear_cache)
+        row.addStretch()
+        card.add(action_row)
+        return card
+
+    # ── 文件与历史 ──
+    def _build_file_history_card(self) -> Card:
+        card = Card("文件与历史", "默认输出目录 / 历史记录")
+
+        self.input_output_dir = QLineEdit()
+        self.input_output_dir.setPlaceholderText("留空 = 与源文件同目录")
+        self.input_output_dir.setMinimumWidth(D.INPUT_MIN_W * 4)
+        self.input_output_dir.setToolTip(
+            "仅作为转换页 / 剪辑导出的初始目录，单次任务仍可修改；"
+            "留空表示与源文件同目录。")
+        self.input_output_dir.editingFinished.connect(
+            self._on_output_dir_edited)
+        self.btn_browse_dir = QPushButton("浏览")
+        D.apply_control_height(self.btn_browse_dir, D.H_BUTTON)
+        self.btn_browse_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_browse_dir.clicked.connect(self._on_browse_output_dir)
+        self.btn_reset_dir = QPushButton("恢复默认")
+        D.apply_control_height(self.btn_reset_dir, D.H_BUTTON)
+        self.btn_reset_dir.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_reset_dir.clicked.connect(self._on_reset_output_dir)
+        card.add(FieldRow(field_label("默认输出目录"),
+                          self.input_output_dir, self.btn_browse_dir,
+                          self.btn_reset_dir, stretches=[1, 0, 0]))
+
+        self.spin_history_limit = QSpinBox()
+        self.spin_history_limit.setRange(MIN_HISTORY_LIMIT, MAX_HISTORY_LIMIT)
+        self.spin_history_limit.setMinimumWidth(D.INPUT_MIN_W)
+        self.spin_history_limit.setToolTip(
+            "只保留最近 N 条历史记录；调小后会立即裁剪。")
+        self.spin_history_limit.valueChanged.connect(
+            self._on_history_limit_changed)
+        self.label_history_count = QLabel("当前记录：—")
+        self.label_history_count.setObjectName("dialogHint")
+        card.add(FieldRow(field_label("历史保留"), self.spin_history_limit,
+                          self.label_history_count, stretches=[0, 1]))
+
+        self.btn_clear_history = QPushButton("清空历史记录")
+        self.btn_clear_history.setObjectName("ghostBtn")
+        D.apply_control_height(self.btn_clear_history, D.H_BUTTON)
+        self.btn_clear_history.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_clear_history.clicked.connect(self._on_clear_history)
+        clear_row = QWidget()
+        clear_layout = QHBoxLayout(clear_row)
+        clear_layout.setContentsMargins(0, 0, 0, 0)
+        clear_layout.setSpacing(D.SPACE_SM)
+        clear_layout.addWidget(self.btn_clear_history)
+        clear_layout.addStretch()
+        card.add(clear_row)
+        return card
+
+    # ══════════════════════════════════════════════════════
+    #  刷新 / 应用
+    # ══════════════════════════════════════════════════════
+    def refresh(self):
+        """从当前设置 / 主题 / 历史 / 缓存重新填充控件（不触发保存）。"""
+        self._syncing = True
+        try:
+            current_theme = (getattr(self._theme_mgr, 'current', 'light')
+                             if self._theme_mgr is not None else 'light')
+            self._select_data(self.combo_theme, current_theme)
+            self._select_data(self.combo_motion, self._settings.motion_mode)
+            self.chk_close_to_tray.setChecked(bool(self._settings.close_to_tray))
+            self.chk_hardware.setChecked(
+                bool(self._settings.hardware_acceleration))
+            self._refresh_hardware_label()
+            self._select_data(self.combo_quality,
+                              preview_quality.normalize_quality(
+                                  self._settings.preview_quality))
+            self._select_data(self.combo_cache,
+                              self._settings.proxy_cache_mode)
+            self.input_output_dir.setText(self._settings.default_output_dir)
+            self.spin_history_limit.setValue(int(self._settings.history_limit))
+            self._refresh_cache_label()
+            self._refresh_history_label()
+        finally:
+            self._syncing = False
+
+    def set_theme(self, name: str):
+        """外部切换主题后同步下拉框（不发信号，避免环回）。"""
+        self._syncing = True
+        try:
+            self._select_data(self.combo_theme, name)
+        finally:
+            self._syncing = False
+
+    @staticmethod
+    def _select_data(combo: QComboBox, value: str):
+        index = combo.findData(value)
+        if index >= 0:
+            combo.setCurrentIndex(index)
+
+    def _refresh_cache_label(self):
+        try:
+            used = proxy_cache.total_bytes()
+            self.label_cache.setText(
+                f"代理缓存：{_format_bytes(used)}（上限 2GB）")
+        except OSError as exc:
+            self.label_cache.setText("代理缓存：无法读取")
+            logger.debug("读取代理缓存大小失败: %s", exc)
+
+    def _refresh_history_label(self):
+        if self._history is None:
+            self.label_history_count.setText("当前记录：—")
+            return
+        try:
+            count = len(self._history.load_history())
+        except (OSError, ValueError):
+            count = 0
+        self.label_history_count.setText(f"当前记录：{count} 条")
+
+    def _refresh_libmpv_label(self):
+        if PreviewPipeline.available():
+            self.label_libmpv.setText("预览运行库：libmpv 可用（原生解码预览）")
+        else:
+            self.label_libmpv.setText(
+                "预览运行库：未找到 libmpv，剪辑预览将自动降级"
+                "（编辑 / 导出不受影响）")
+
+    # ── 硬件加速状态 ──
+    def set_gpu_available(self, available: bool, gpu_name: str = '',
+                          gpu_type: str = ''):
+        """主窗口显卡检测结果 → 刷新「性能」卡说明。"""
+        self._gpu_available = bool(available)
+        self._gpu_name = gpu_name or gpu_type or ''
+        self._refresh_hardware_label()
+
+    def set_gpu_status(self, status):
+        """接收 ``core.ffmpeg.GPUStatus``（可能为 None），展示型号 / 原因。"""
+        if status is None:
+            return
+        usable = getattr(status, 'usable', False)
+        if not isinstance(usable, bool):
+            return
+        self._gpu_status = status
+        self._gpu_available = usable
+        self._gpu_name = (getattr(status, 'hardware_name', '')
+                          or getattr(status, 'hardware_type', '') or '')
+        self._refresh_hardware_label()
+
+    def _refresh_hardware_label(self):
+        if not self._settings.hardware_acceleration:
+            text = "硬件加速：已关闭（转换 / 剪辑导出统一使用 CPU 编码）"
+        elif self._gpu_available:
+            text = f"硬件加速：已启用（{self._gpu_name or 'GPU 编码'}）"
+        else:
+            status = self._gpu_status
+            detail = ''
+            if status is not None:
+                detail = (str(getattr(status, 'message', '') or '').splitlines()[0]
+                          if getattr(status, 'message', None) else '')
+                if not detail:
+                    detail = str(getattr(status, 'reason', '') or '')
+            text = ("硬件加速：未启用（" + detail + "，使用 CPU）"
+                    if detail else
+                    "硬件加速：未检测到可用 GPU，使用 CPU；检测到后会自动启用")
+        self.label_hardware.setText(text)
+
+    def _on_hardware_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._settings.set_hardware_acceleration(bool(checked))
+        self._refresh_hardware_label()
+        self.hardware_acceleration_changed.emit(bool(checked))
+        self.status_message.emit(
+            "硬件加速：已开启" if checked else "硬件加速：已关闭（CPU 编码）")
+
+    def showEvent(self, event):  # noqa: N802 - Qt 接口
+        super().showEvent(event)
+        self.refresh()
+        self._refresh_libmpv_label()
+
+    # ══════════════════════════════════════════════════════
+    #  信号处理
+    # ══════════════════════════════════════════════════════
+    def _on_theme_changed(self, _index: int):
+        if self._syncing:
+            return
+        name = self.combo_theme.currentData()
+        if not name:
+            return
+        self.theme_selected.emit(str(name))
+
+    def _on_motion_changed(self, _index: int):
+        if self._syncing:
+            return
+        mode = self.combo_motion.currentData() or 'system'
+        self._settings.set_motion_mode(str(mode))
+        self.motion_changed.emit(str(mode))
+
+    def _on_tray_changed(self, checked: bool):
+        if self._syncing:
+            return
+        self._settings.set_close_to_tray(bool(checked))
+        self.tray_setting_changed.emit(bool(checked))
+
+    def _on_preview_quality_changed(self, _index: int):
+        if self._syncing:
+            return
+        quality = self.combo_quality.currentData() or preview_quality.DEFAULT_QUALITY
+        self._settings.set_preview_quality(str(quality))
+        self.preview_quality_changed.emit(str(quality))
+        self.status_message.emit(
+            f"预览画质已切换：{self.combo_quality.currentText()}")
+
+    def _on_cache_mode_changed(self, _index: int):
+        if self._syncing:
+            return
+        mode = self.combo_cache.currentData() or 'lru'
+        self._settings.set_proxy_cache_mode(str(mode))
+        self.proxy_cache_mode_changed.emit(str(mode))
+        self._refresh_cache_label()
+
+    def _on_clear_cache(self):
+        try:
+            freed = proxy_cache.clear()
+        except OSError as exc:
+            self.status_message.emit(f"清理预览缓存失败：{exc}")
+            return
+        self._refresh_cache_label()
+        self.status_message.emit(f"已清理预览缓存（{_format_bytes(freed)}）")
+
+    def _on_output_dir_edited(self):
+        if self._syncing:
+            return
+        self._apply_output_dir(self.input_output_dir.text().strip())
+
+    def _on_browse_output_dir(self):
+        directory = QFileDialog.getExistingDirectory(
+            self, "选择默认输出目录",
+            self.input_output_dir.text().strip() or str(Path.home()))
+        if directory:
+            self.input_output_dir.setText(directory)
+            self._apply_output_dir(directory)
+
+    def _on_reset_output_dir(self):
+        self.input_output_dir.clear()
+        self._apply_output_dir('')
+
+    def _apply_output_dir(self, directory: str):
+        self._settings.set_default_output_dir(directory)
+        self.default_output_dir_changed.emit(directory)
+        self.status_message.emit(
+            "默认输出目录已更新" if directory else "默认输出目录已恢复为「与源文件同目录」")
+
+    def _on_history_limit_changed(self, value: int):
+        if self._syncing:
+            return
+        self._settings.set_history_limit(int(value))
+        self.history_limit_changed.emit(int(self._settings.history_limit))
+        self._refresh_history_label()
+
+    def _on_clear_history(self):
+        if self._history is None:
+            return
+        answer = QMessageBox.question(
+            self, "清空历史记录",
+            "确定清空所有转换历史记录吗？此操作不可撤销。",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No)
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self._history.clear_history()
+        except OSError as exc:
+            self.status_message.emit(f"清空历史失败：{exc}")
+            return
+        self._refresh_history_label()
+        self.history_cleared.emit()
+        self.status_message.emit("历史记录已清空")
+
+    # ── 测试 / 主窗口用 ──
+    def settings(self) -> AppSettings:
+        """返回底层设置对象（测试用）。"""
+        return self._settings

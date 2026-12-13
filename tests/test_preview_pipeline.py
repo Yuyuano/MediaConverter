@@ -7,6 +7,10 @@ from core.preview_pipeline import (
     MISSING_LIBRARY_HINT, PreviewPipeline, PreviewUnavailable,
     mpv_available,
 )
+from core.preview_quality import (
+    QUALITY_ORIGINAL, QUALITY_SMART, QUALITY_SMOOTH,
+    mpv_render_options, preview_downscale_filter,
+)
 
 
 class _FakePlayer:
@@ -20,6 +24,7 @@ class _FakePlayer:
         object.__setattr__(self, 'terminated', False)
         object.__setattr__(self, 'raise_on_get', None)
         object.__setattr__(self, 'raise_on_set', None)
+        object.__setattr__(self, 'writes', [])
 
     def __getattr__(self, name):
         attrs = object.__getattribute__(self, '_attrs')
@@ -31,14 +36,19 @@ class _FakePlayer:
         raise AttributeError(name)
 
     def __setattr__(self, name, value):
+        if name in ('raise_on_set', 'raise_on_get'):
+            # 故障注入开关本身永远可写，否则无法在用例中途恢复
+            object.__setattr__(self, name, value)
+            return
         error = object.__getattribute__(self, 'raise_on_set')
         if error is not None:
             raise error
         attrs = object.__getattribute__(self, '_attrs')
         if name in attrs:
             attrs[name] = value
-            return
-        object.__setattr__(self, name, value)
+        else:
+            object.__setattr__(self, name, value)
+        object.__getattribute__(self, 'writes').append((name, value))
 
     def command(self, *args):
         self.commands.append(args)
@@ -135,6 +145,133 @@ class TestPreviewPipeline(unittest.TestCase):
         self.assertFalse(self.pipeline.seek(1.0))
         self.assertFalse(self.pipeline.frame_step(1))
         self.assertEqual(self.pipeline.time_pos, 0.0)
+
+
+class TestApplyQuality(unittest.TestCase):
+    """预览画质档位 → mpv 渲染属性（假 player，不依赖 libmpv）。"""
+
+    def setUp(self):
+        self.player = _FakePlayer()
+        self.pipeline = PreviewPipeline(self.player)
+
+    @staticmethod
+    def _attr(name: str) -> str:
+        """mpv 属性名（连字符）→ python-mpv 属性名（下划线）"""
+        return name.replace('-', '_')
+
+    def test_apply_quality_sets_every_render_option(self):
+        self.assertTrue(self.pipeline.apply_quality(QUALITY_ORIGINAL))
+        for name, value in mpv_render_options(QUALITY_ORIGINAL).items():
+            self.assertEqual(getattr(self.player, self._attr(name)), value)
+
+    def test_apply_quality_switches_tier(self):
+        self.assertTrue(self.pipeline.apply_quality(QUALITY_ORIGINAL))
+        self.assertEqual(self.player.scale, 'lanczos')
+        self.assertTrue(self.pipeline.apply_quality(QUALITY_SMOOTH))
+        self.assertEqual(self.player.scale, 'bilinear')
+        self.assertEqual(self.player.vd_lavc_fast, 'yes')
+        self.assertEqual(self.player.framedrop, 'decoder+vo')
+
+    def test_apply_quality_is_idempotent(self):
+        self.assertTrue(self.pipeline.apply_quality(QUALITY_SMOOTH))
+        writes = len(self.player.writes)
+        self.assertTrue(self.pipeline.apply_quality(QUALITY_SMOOTH),
+                        '重复相同档位应直接返回 True')
+        self.assertEqual(len(self.player.writes), writes, '重复档位不应重复写属性')
+
+    def test_apply_quality_normalizes_input(self):
+        self.assertTrue(self.pipeline.apply_quality('  SMOOTH '))
+        self.assertEqual(self.player.scale, 'bilinear')
+        self.assertEqual(self.pipeline._quality, QUALITY_SMOOTH)
+
+    def test_apply_quality_invalid_falls_back_to_smooth_options(self):
+        self.assertTrue(self.pipeline.apply_quality('ultra'))
+        smooth = mpv_render_options(QUALITY_SMOOTH)
+        for name, value in smooth.items():
+            self.assertEqual(getattr(self.player, self._attr(name)), value)
+
+    def test_apply_quality_failure_returns_false_without_raising(self):
+        self.player.raise_on_set = RuntimeError('property not writable')
+        self.assertFalse(self.pipeline.apply_quality(QUALITY_SMOOTH))
+        self.assertIsNone(self.pipeline._quality, '失败时不能缓存档位')
+
+    def test_apply_quality_retries_after_failure(self):
+        self.player.raise_on_set = RuntimeError('property not writable')
+        self.assertFalse(self.pipeline.apply_quality(QUALITY_SMOOTH))
+        self.player.raise_on_set = None
+        self.assertTrue(self.pipeline.apply_quality(QUALITY_SMOOTH))
+        self.assertEqual(self.player.scale, 'bilinear')
+
+    def test_apply_quality_without_player_returns_false(self):
+        self.assertFalse(PreviewPipeline().apply_quality(QUALITY_ORIGINAL))
+
+    def test_apply_quality_after_close_returns_false(self):
+        self.pipeline.close()
+        self.assertFalse(self.pipeline.apply_quality(QUALITY_ORIGINAL))
+
+
+class TestApplyModelQuality(unittest.TestCase):
+    """apply_model 的 quality 参数：流畅 / 智能档位在 vf 末尾追加降采样。"""
+
+    def setUp(self):
+        self.player = _FakePlayer()
+        self.pipeline = PreviewPipeline(self.player)
+
+    def test_default_quality_keeps_legacy_vf(self):
+        model = EditModel(crop_w=400, crop_h=200, rotate=90)
+        self.assertTrue(self.pipeline.apply_model(model))
+        self.assertEqual(self.player.vf, 'crop=400:200:0:0,transpose=1')
+
+    def test_original_quality_has_no_downscale(self):
+        model = EditModel(crop_w=400, crop_h=200)
+        self.assertTrue(self.pipeline.apply_model(
+            model, quality=QUALITY_ORIGINAL))
+        self.assertNotIn('scale=w=', self.player.vf)
+        self.assertEqual(self.player.vf, 'crop=400:200:0:0')
+
+    def test_smooth_appends_downscale_at_end(self):
+        model = EditModel(crop_w=400, crop_h=200, rotate=90)
+        self.assertTrue(self.pipeline.apply_model(model, quality=QUALITY_SMOOTH))
+        downscale = preview_downscale_filter()
+        self.assertEqual(
+            self.player.vf,
+            f'crop=400:200:0:0,transpose=1,{downscale}')
+        self.assertTrue(self.player.vf.endswith(downscale))
+
+    def test_smart_falls_back_to_smooth_downscale(self):
+        self.assertTrue(self.pipeline.apply_model(
+            EditModel(crop_w=400, crop_h=200), quality=QUALITY_SMART))
+        self.assertTrue(
+            self.player.vf.endswith(preview_downscale_filter()))
+
+    def test_empty_model_smooth_vf_is_single_filter(self):
+        self.assertTrue(self.pipeline.apply_model(
+            EditModel(), quality=QUALITY_SMOOTH))
+        self.assertEqual(self.player.vf, preview_downscale_filter(),
+                         '无其它滤镜时不能有前导逗号')
+
+    def test_cache_hit_skips_rewrite(self):
+        model = EditModel(crop_w=400, crop_h=200)
+        self.assertTrue(self.pipeline.apply_model(model, quality=QUALITY_SMOOTH))
+        writes = len(self.player.writes)
+        self.assertTrue(self.pipeline.apply_model(
+            model, quality=QUALITY_SMOOTH))
+        self.assertEqual(len(self.player.writes), writes)
+
+    def test_cache_key_includes_quality(self):
+        model = EditModel(crop_w=400, crop_h=200)
+        self.assertTrue(self.pipeline.apply_model(
+            model, quality=QUALITY_ORIGINAL))
+        self.assertNotIn('scale=w=', self.player.vf)
+        self.assertTrue(self.pipeline.apply_model(model, quality=QUALITY_SMOOTH))
+        self.assertTrue(
+            self.player.vf.endswith(preview_downscale_filter()))
+
+    def test_apply_model_failure_returns_false(self):
+        self.player.raise_on_set = RuntimeError('vf not writable')
+        self.assertFalse(self.pipeline.apply_model(
+            EditModel(crop_w=10, crop_h=10), quality=QUALITY_SMOOTH))
+        self.assertFalse(self.pipeline.apply_model(EditModel(crop_w=10, crop_h=10)))
 
 
 class TestCreate(unittest.TestCase):

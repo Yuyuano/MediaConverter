@@ -66,6 +66,23 @@ class TestHistoryManager(unittest.TestCase):
         recent = self.history_mgr.get_recent(3)
         self.assertEqual(len(recent), 3)
 
+    def test_set_max_records_trims_immediately(self):
+        self.history_mgr.max_history = 10
+        for i in range(8):
+            self.history_mgr.add_record(f"file_{i}.mp4", "mp4",
+                                        ConvertOptions(quality=i))
+        removed = self.history_mgr.set_max_records(3)
+        self.assertEqual(removed, 5)
+        history = self.history_mgr.load_history()
+        self.assertEqual(len(history), 3)
+        self.assertEqual(history[0]['file'], 'file_7.mp4')   # 保留最新
+        self.assertEqual(self.history_mgr.max_history, 3)
+
+    def test_trim_is_noop_when_within_limit(self):
+        self.history_mgr.add_record("only.mp4", "mp4", ConvertOptions())
+        self.assertEqual(self.history_mgr.trim(10), 0)
+        self.assertEqual(len(self.history_mgr.load_history()), 1)
+
     def test_save_load_corrupted_json(self):
         self.history_dir.mkdir(parents=True, exist_ok=True)
         with open(self.history_mgr.history_file, 'w', encoding='utf-8') as f:

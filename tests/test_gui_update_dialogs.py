@@ -18,7 +18,6 @@ sys.path.insert(0, str(Path(__file__).parent))
 from PyQt6.QtWidgets import QApplication
 
 from core import updater
-from core.app_settings import AppSettings
 from core.constants import APP_REPO_URL, APP_VERSION
 from gui.dialogs.about_dialog import AboutDialog
 from gui.dialogs.update_dialog import UpdateDialog
@@ -55,7 +54,6 @@ class _GuiTestBase(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
         self.settings = updater.UpdateSettings.load(self.dir / 'update.json')
-        self.app_settings = AppSettings.load(self.dir / 'settings.json')
         self.build = updater.BuildInfo(
             ui='gui', variant='full', frozen=True, installed=False,
             program_dir=self.dir / 'MediaConverter',
@@ -66,7 +64,6 @@ class TestAboutDialog(_GuiTestBase):
     def _dialog(self, **kwargs):
         kwargs.setdefault('settings', self.settings)
         kwargs.setdefault('build_info', self.build)
-        kwargs.setdefault('app_settings', self.app_settings)
         dialog = AboutDialog(**kwargs)
         self.addCleanup(dialog.deleteLater)
         return dialog
@@ -142,23 +139,11 @@ class TestAboutDialog(_GuiTestBase):
         self.assertEqual(len(captured), 1)
         self.assertTrue(captured[0].update_available)
 
-    def test_close_to_tray_setting_default_on_and_persists(self):
-        """「关闭到托盘」默认开启；在「关于」里关掉会落盘并通知主窗口。"""
+    def test_tray_setting_moved_out_of_about(self):
+        """「关闭到托盘」已挪到独立设置页，关于窗口不再重复提供。"""
         dialog = self._dialog()
-        self.assertTrue(dialog.chk_close_to_tray.isChecked())
-        self.assertIn('关闭窗口', dialog.chk_close_to_tray.text())
-        emitted = []
-        dialog.tray_setting_changed.connect(emitted.append)
-        dialog.chk_close_to_tray.setChecked(False)
-        self.assertEqual(emitted, [False])
-        self.assertFalse(self.app_settings.close_to_tray)
-        self.assertTrue(self.app_settings.close_tray_asked)
-        loaded = AppSettings.load(self.dir / 'settings.json')
-        self.assertFalse(loaded.close_to_tray)
-        self.assertTrue(loaded.close_tray_asked)
-        dialog.chk_close_to_tray.setChecked(True)
-        self.assertEqual(emitted, [False, True])
-        self.assertTrue(AppSettings.load(self.dir / 'settings.json').close_to_tray)
+        self.assertFalse(hasattr(dialog, 'chk_close_to_tray'))
+        self.assertFalse(hasattr(dialog, 'tray_setting_changed'))
 
 
 class TestUpdateDialog(_GuiTestBase):
@@ -294,8 +279,7 @@ class TestNonWindowsDialogs(_GuiTestBase):
         return patch.object(updater, 'auto_update_supported', return_value=False)
 
     def _about(self):
-        dialog = AboutDialog(settings=self.settings, build_info=self.build,
-                             app_settings=self.app_settings)
+        dialog = AboutDialog(settings=self.settings, build_info=self.build)
         self.addCleanup(dialog.deleteLater)
         return dialog
 
@@ -453,8 +437,7 @@ class TestDialogCloseLifecycle(_GuiTestBase):
     """
 
     def test_about_close_by_window_button_emits_finished(self):
-        dialog = AboutDialog(settings=self.settings, build_info=self.build,
-                             app_settings=self.app_settings)
+        dialog = AboutDialog(settings=self.settings, build_info=self.build)
         self.addCleanup(dialog.deleteLater)
         finished = []
         dialog.finished.connect(finished.append)
@@ -500,6 +483,18 @@ class TestSidebarAboutEntry(_GuiTestBase):
         sidebar.set_collapsed(False)
         self.assertFalse(sidebar.collapsed)
         self.assertEqual(sidebar.btn_about.text(), '关于')
+
+    def test_settings_button_emits_signal_and_collapses(self):
+        sidebar = Sidebar()
+        self.addCleanup(sidebar.deleteLater)
+        captured = []
+        sidebar.settings_requested.connect(lambda: captured.append(True))
+        sidebar.btn_settings.click()
+        self.assertEqual(captured, [True])
+        self.assertEqual(sidebar.btn_settings.text(), '设置')
+        sidebar.set_collapsed(True)
+        self.assertEqual(sidebar.btn_settings.text(), '')
+        self.assertEqual(sidebar.btn_settings.toolTip(), '设置（Ctrl+,）')
 
 
 if __name__ == '__main__':

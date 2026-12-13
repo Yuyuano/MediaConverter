@@ -18,7 +18,6 @@ from PyQt6.QtWidgets import (
 )
 
 from core import updater
-from core.app_settings import AppSettings
 from core.constants import (
     APP_AUTHOR, APP_LICENSE, APP_RELEASES_URL, APP_REPO_URL, APP_VERSION,
 )
@@ -39,20 +38,18 @@ class AboutDialog(QDialog):
     """
 
     update_details_requested = pyqtSignal(object)   # updater.UpdateCheckResult
-    tray_setting_changed = pyqtSignal(bool)         # 最小化到托盘开关
 
     def __init__(self, parent=None, current_version: str = APP_VERSION,
-                 build_info=None, settings=None, app_settings=None):
+                 build_info=None, settings=None):
         super().__init__(parent)
         self.setWindowTitle("关于 MediaConverter")
         self.setMinimumWidth(580)
-        self.resize(620, 700)
+        self.resize(620, 600)
         self.setWindowModality(Qt.WindowModality.ApplicationModal)
 
         self._current_version = current_version
         self._build_info = build_info or updater.detect_build_info('gui')
         self._settings = settings or updater.UpdateSettings.load()
-        self._app_settings = app_settings or AppSettings.load()
         self._auto_update_supported = updater.auto_update_supported()
         self._check_worker = None
         self._latest_result = None
@@ -166,25 +163,6 @@ class AboutDialog(QDialog):
         self.ignored_row.setVisible(False)
         layout.addWidget(update_card)
 
-        # ── 窗口：关闭到托盘 ──
-        window_card = Card("窗口", "系统托盘")
-        self.chk_close_to_tray = QCheckBox("关闭窗口时缩小到系统托盘")
-        self.chk_close_to_tray.setToolTip(
-            "默认开启：点窗口关闭按钮后程序收进托盘继续在后台运行，"
-            "双击托盘图标恢复窗口；取消勾选则关闭窗口即退出程序。"
-            "最小化行为不受此项影响。部分 Linux 桌面（如未装 AppIndicator "
-            "扩展的 GNOME）没有托盘，此时关闭窗口会直接退出。")
-        self.chk_close_to_tray.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.chk_close_to_tray.setChecked(self._app_settings.close_to_tray)
-        window_card.add(self.chk_close_to_tray)
-        self.tray_hint = QLabel()
-        self.tray_hint.setObjectName("dialogHint")
-        self.tray_hint.setWordWrap(True)
-        self.tray_hint.setText(
-            "关闭时若尚未选择过，会先询问「缩小到托盘 / 直接关闭」并记住你的选择。")
-        window_card.add(self.tray_hint)
-        layout.addWidget(window_card)
-
         layout.addStretch()
 
         # ── 底部按钮 ──
@@ -226,7 +204,6 @@ class AboutDialog(QDialog):
         self.chk_auto_check.toggled.connect(self._on_setting_changed)
         self.chk_auto_download.toggled.connect(self._on_setting_changed)
         self.chk_browser.toggled.connect(self._on_setting_changed)
-        self.chk_close_to_tray.toggled.connect(self._on_tray_setting_changed)
 
     def _add_info_row(self, card: Card, label: str, value: str,
                       selectable: bool = False) -> QLabel:
@@ -286,11 +263,6 @@ class AboutDialog(QDialog):
         self.chk_auto_download.setEnabled(
             self._auto_update_supported and not self._settings.browser_on_update)
         self._settings.save()
-
-    def _on_tray_setting_changed(self, checked: bool):
-        """「关闭到托盘」开关：落盘到 history/settings.json 并通知主窗口。"""
-        self._app_settings.set_close_to_tray(checked)
-        self.tray_setting_changed.emit(bool(checked))
 
     def _on_restore_ignored(self):
         previous = self._settings.ignored_version

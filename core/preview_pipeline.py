@@ -6,6 +6,9 @@
   也不能在 import 期失败（``gui/`` 顶部 import 本模块是安全的）；
 * 把 :class:`core.edit.EditModel` 的滤镜参数应用到 mpv ``vf`` 属性
   （与导出共用 :func:`core.command_builder.build_filter_chain`）；
+* 应用预览画质档位（原画 / 标准 / 流畅 / 智能代理）对应的 mpv 渲染属性，
+  流畅 / 智能档位还在 ``vf`` 末尾追加 720p 降采样（见
+  :mod:`core.preview_quality`）；默认档位 ``original`` 不改变旧行为；
 * 提供播放/暂停、绝对定位、逐帧步进、入出点 ``ab-loop`` 循环；
 * 全部方法对 mpv 缺失 / 已关闭 / 属性暂不可用返回安全默认值，不向 UI 抛异常。
 
@@ -31,6 +34,10 @@ from typing import Optional
 
 from .edit import EditModel
 from .paths import program_dir
+from .preview_quality import (
+    QUALITY_ORIGINAL, QUALITY_SMOOTH, QUALITY_SMART,
+    mpv_render_options, normalize_quality, preview_downscale_filter,
+)
 
 logger = logging.getLogger('MediaConverter')
 
@@ -159,6 +166,10 @@ class PreviewPipeline:
         self._player = player
         self._closed = False
         self._vf = ''
+        #: vf 缓存键里的画质档位（同一个 vf 串只对应一个档位）
+        self._vf_quality: Optional[str] = None
+        #: 已成功应用的渲染画质档位（None = 尚未应用）
+        self._quality: Optional[str] = None
 
     # ── 创建 / 可用性 ───────────────────────────────────
     @classmethod
@@ -258,11 +269,72 @@ class PreviewPipeline:
                                default=False))
 
     # ── 预览参数 ────────────────────────────────────────
+    def apply_quality(self, quality: str) -> bool:
+        """把预览画质档位对应的渲染属性应用到播放器（幂等，失败不抛异常）。
+
+        Args:
+            quality: 画质档位（``original`` / ``standard`` / ``smooth`` /
+                ``smart``）；非法值经
+                :func:`core.preview_quality.normalize_quality` 回退默认档位
+
+        Returns:
+            bool: 是否应用成功。重复设置相同档位直接返回 ``True``；player
+            尚未创建 / 已关闭或 mpv 拒绝写入某属性时返回 ``False``（只写
+            debug 日志，不影响预览继续以旧设置播放）
+        """
+        if self._player is None or self._closed:
+            return False
+        normalized = normalize_quality(quality)
+        if normalized == self._quality:
+            return True
+        options = mpv_render_options(normalized)
+
+        def _apply():
+            # python-mpv 的 __setattr__ 会把下划线转成 mpv 的连字符属性名
+            for name, value in options.items():
+                setattr(self._player, name.replace('-', '_'), value)
+            return True
+
+        try:
+            applied = bool(self._call(_apply, default=False))
+        except _MPV_ERRORS as exc:
+            # _call 已兜底；这里再防御自定义 player（单测替身）抛出的异常
+            logger.debug("应用预览画质失败（%s）: %s", normalized, exc)
+            return False
+        if not applied:
+            logger.debug("应用预览画质失败（%s）：mpv 属性不可写，保持原设置",
+                         normalized)
+            return False
+        self._quality = normalized
+        return True
+
     def apply_model(self, model: EditModel, preview_width: int = 1280,
-                    preview_height: int = 720) -> bool:
-        """把模型里的滤镜参数应用到 mpv ``vf``（重复调用相同值会跳过）"""
+                    preview_height: int = 720, *,
+                    quality: str = QUALITY_ORIGINAL) -> bool:
+        """把模型里的滤镜参数应用到 mpv ``vf``（重复调用相同值会跳过）。
+
+        流畅 / 智能代理档位会在滤镜链**末尾**追加
+        :func:`core.preview_quality.preview_downscale_filter`（720p 降采样，
+        只缩不放），顺序为 crop → transpose → flip → scale → fps → denoise
+        → 降采样。默认 ``original`` 与旧行为完全一致（不追加降采样）。
+
+        Args:
+            model: 剪辑模型
+            preview_width / preview_height: 预览画布上限（传给
+                ``EditModel.to_mpv_vf``，用于限制用户设置的输出尺寸）
+            quality: 画质档位；``smooth`` / ``smart`` 追加降采样。页面在智能
+                代理未就绪时应传 ``smooth`` 兜底（``smart`` 同样按流畅处理）
+
+        Returns:
+            bool: 是否应用成功；``vf`` 未变化时直接返回 ``True``
+        """
+        normalized = normalize_quality(quality)
         vf = model.to_mpv_vf(preview_width, preview_height)
-        if vf == self._vf:
+        if normalized in (QUALITY_SMOOTH, QUALITY_SMART):
+            downscale = preview_downscale_filter()
+            if downscale not in vf:
+                vf = f'{vf},{downscale}' if vf else downscale
+        if vf == self._vf and normalized == self._vf_quality:
             return True
 
         def _apply():
@@ -272,6 +344,7 @@ class PreviewPipeline:
         if not bool(self._call(_apply, default=False)):
             return False
         self._vf = vf
+        self._vf_quality = normalized
         return True
 
     def set_ab_loop(self, start: Optional[float],

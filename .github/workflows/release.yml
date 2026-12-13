@@ -1,7 +1,7 @@
 name: Release
 
 # 触发条件：
-#   - 推送 v* 标签（例如 v5.7.0）→ 三平台打包并创建 GitHub Release
+#   - 推送 v* 标签（例如 v5.7.1）→ 三平台打包并创建 GitHub Release
 #   - 手动运行 → 只打包并上传 Actions 产物；勾选 make_release 才会创建 Release
 # 产物按平台分 job 生成，最后由 release-assets job 合并后一次性提交给 gh：
 #   - Windows：4 个便携版 zip（GUI/TUI × Full/Slim）+ Inno Setup 安装包 setup.exe
@@ -186,6 +186,22 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements-dev.txt
+
+      # ---------------- Windows：获取 libmpv 预览运行库 ----------------
+      - name: 获取 libmpv 预览运行库（Windows，GUI 的 Slim / Full 都内置）
+        # 剪辑页实时预览依赖 libmpv，普通用户不像 FFmpeg 那样容易自行下载，
+        # 因此由 CI 固定版本 + SHA256 校验 + 附带许可证后放进 libmpv/。
+        # Windows GUI 预览是发布要求：下载 / 校验 / 解压任一步失败都必须让 job 失败，
+        # 不能产出「预览降级」的发布包。
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python scripts/fetch_libmpv.py --dest libmpv
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::libmpv 获取失败：Windows GUI 发布包（Slim / Full）必须内置预览运行库，见 libmpv/README.md"
+            exit 1
+          }
 
       # ---------------- Windows：4 个便携版 zip + 安装包 ----------------
       - name: 打包四件套（Windows，Full 内置 FFmpeg）

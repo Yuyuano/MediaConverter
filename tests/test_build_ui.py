@@ -71,13 +71,18 @@ class TestVariants(unittest.TestCase):
         self.assertIn('--add-binary=C:/ffmpeg/ffmpeg.exe;.', args)
 
     def test_gui_slim_args(self):
-        with fake_platform(windows=True):
-            args = _args('gui', 'slim')
+        with tempfile.TemporaryDirectory() as tmp:
+            # 本机可能有真实 libmpv/：这里先把预览库目录指向不存在的路径，
+            # 只验证「slim 不内置 FFmpeg」这一件事（libmpv 与变体无关，见下方用例）。
+            with fake_platform(windows=True), \
+                    patch.object(build, 'LIBMPV_DIR', Path(tmp) / 'libmpv'):
+                args = _args('gui', 'slim')
         self.assertEqual(args[0], 'main.py')
         self.assertIn('--name=MediaConverter-slim', args)
         self.assertIn('--windowed', args)
         self.assertIn('--add-data=ico;ico', args)
-        self.assertFalse(any(a.startswith('--add-binary') for a in args),
+        self.assertFalse(any('ffmpeg' in arg for arg in args
+                             if arg.startswith('--add-binary')),
                          'slim 版不能内置 ffmpeg')
 
     def test_tui_full_args(self):
@@ -405,6 +410,36 @@ class TestCopyDist(unittest.TestCase):
                 self.assertFalse(build._copy_dist('MediaConverter'))
         self.assertIn('打包失败', out.getvalue())
 
+    def test_gui_copy_dist_includes_libmpv_licenses(self):
+        """GUI 包随附 libmpv 的 GPLv2 许可证（TUI 不内置 libmpv，不复制）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._prepare_root(root)
+            for product_name, exe_name in (('MediaConverter', 'MediaConverter.exe'),
+                                           ('MediaConverterTUI', 'MediaConverterTUI.exe')):
+                product = root / 'dist' / product_name
+                product.mkdir(parents=True, exist_ok=True)
+                (product / exe_name).write_text('exe', encoding='utf-8')
+            libmpv = root / 'libmpv'
+            libmpv.mkdir()
+            (libmpv / 'libmpv-2.dll').write_bytes(b'dll')
+            (libmpv / 'LICENSE.GPL').write_text('GPLv2 text', encoding='utf-8')
+            (libmpv / 'Copyright').write_text('mpv copyright', encoding='utf-8')
+            with fake_platform(windows=True), \
+                    patch.object(build, 'ROOT', root), \
+                    patch.object(build, 'LIBMPV_DIR', libmpv), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                self.assertTrue(build._copy_dist('MediaConverter', ui='gui'))
+                self.assertTrue(build._copy_dist('MediaConverterTUI', ui='tui'))
+            gui_dir = root / 'MediaConverter'
+            tui_dir = root / 'MediaConverterTUI'
+            self.assertEqual((gui_dir / 'LICENSE.GPL').read_text(encoding='utf-8'),
+                             'GPLv2 text')
+            self.assertEqual((gui_dir / 'Copyright').read_text(encoding='utf-8'),
+                             'mpv copyright')
+            self.assertFalse((tui_dir / 'LICENSE.GPL').exists(),
+                             'TUI 不内置 libmpv，不需要 libmpv 许可证')
+
 
 class TestParseArgs(unittest.TestCase):
     """命令行解析"""
@@ -451,8 +486,11 @@ class TestDryRun(unittest.TestCase):
 
     def test_dry_run_slim_only(self):
         out = io.StringIO()
-        with patch.object(build, 'collect_binaries', return_value=[]):
-            with contextlib.redirect_stdout(out):
+        with tempfile.TemporaryDirectory() as tmp:
+            # libmpv 与 slim/full 无关：这里只想断言「没有 FFmpeg add-binary」
+            with patch.object(build, 'LIBMPV_DIR', Path(tmp) / 'libmpv'), \
+                    patch.object(build, 'collect_binaries', return_value=[]), \
+                    contextlib.redirect_stdout(out):
                 code = build.main(['--ui', 'gui', '--variant', 'slim', '--dry-run'])
         text = out.getvalue()
         self.assertEqual(code, 0)
@@ -528,7 +566,11 @@ class TestMacosBundleVersion(unittest.TestCase):
 
 
 class TestLibMpvBundling(unittest.TestCase):
-    """视频剪辑预览运行库：``libmpv/`` 存在才内置，缺失不阻断打包。"""
+    """视频剪辑预览运行库：``libmpv/`` 存在才内置，缺失不阻断打包。
+
+    发布要求：Windows GUI 的 **Slim 与 Full 都内置** libmpv（剪辑页预览开箱可用）；
+    TUI 没有预览，永远不内置。``collect_libmpv_binaries()`` 本身行为不变。
+    """
 
     def test_missing_dir_returns_empty(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -541,13 +583,16 @@ class TestLibMpvBundling(unittest.TestCase):
             libmpv.mkdir()
             (libmpv / 'libmpv-2.dll').write_bytes(b'x')
             (libmpv / 'opengl32sw.dll').write_bytes(b'y')
+            (libmpv / 'LICENSE.GPL').write_text('GPLv2', encoding='utf-8')
             (libmpv / 'readme.txt').write_text('docs', encoding='utf-8')
             with patch.object(build, 'LIBMPV_DIR', libmpv):
                 names = {Path(src).name
                          for src, _dst in build.collect_libmpv_binaries()}
-        self.assertEqual(names, {'libmpv-2.dll', 'opengl32sw.dll'})
+        self.assertEqual(names, {'libmpv-2.dll', 'opengl32sw.dll'},
+                         'collect_libmpv_binaries 只收运行库，许可证/文档不能当二进制内置')
 
-    def test_full_gui_bundles_preview_library(self):
+    def test_gui_slim_and_full_bundle_preview_library(self):
+        """GUI 的 Slim 与 Full 都必须内置 libmpv（不区分变体）"""
         with tempfile.TemporaryDirectory() as tmp:
             libmpv = Path(tmp) / 'libmpv'
             libmpv.mkdir()
@@ -557,12 +602,64 @@ class TestLibMpvBundling(unittest.TestCase):
                     fake_platform(windows=True):
                 full = _args('gui', 'full', [])
                 slim = _args('gui', 'slim', [])
-                tui = _args('tui', 'full', [])
-        self.assertTrue(any('libmpv-2.dll' in arg and arg.startswith('--add-binary')
-                            for arg in full), full)
-        self.assertFalse(any('libmpv' in arg for arg in slim), slim)
-        self.assertFalse(any('libmpv' in arg for arg in tui),
-                         'TUI 没有预览，不应内置 libmpv')
+        expected = f'--add-binary={library};.'
+        self.assertIn(expected, full)
+        self.assertIn(expected, slim, 'GUI Slim 也必须内置 libmpv（预览开箱可用）')
+
+    def test_tui_slim_and_full_never_bundle_preview_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            libmpv = Path(tmp) / 'libmpv'
+            libmpv.mkdir()
+            (libmpv / 'libmpv-2.dll').write_bytes(b'x')
+            with patch.object(build, 'LIBMPV_DIR', libmpv), \
+                    fake_platform(windows=True):
+                for variant in ('slim', 'full'):
+                    args = _args('tui', variant, [])
+                    self.assertFalse(any('libmpv' in arg for arg in args),
+                                     f'TUI 没有预览，{variant} 版不应内置 libmpv: {args}')
+
+    def test_dry_run_prints_libmpv_for_gui_slim(self):
+        """dry-run 也要体现 GUI Slim 会内置 libmpv"""
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            libmpv = Path(tmp) / 'libmpv'
+            libmpv.mkdir()
+            library = libmpv / 'libmpv-2.dll'
+            library.write_bytes(b'x')
+            with patch.object(build, 'LIBMPV_DIR', libmpv), \
+                    patch.object(build, 'collect_binaries', return_value=[]), \
+                    contextlib.redirect_stdout(out):
+                code = build.main(['--ui', 'gui', '--variant', 'slim', '--dry-run'])
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertIn('将内置 libmpv', text)
+        self.assertIn(f'--add-binary={library};.', text)
+
+    def test_dry_run_tui_never_prints_libmpv(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            libmpv = Path(tmp) / 'libmpv'
+            libmpv.mkdir()
+            (libmpv / 'libmpv-2.dll').write_bytes(b'x')
+            with patch.object(build, 'LIBMPV_DIR', libmpv), \
+                    patch.object(build, 'collect_binaries', return_value=[]), \
+                    contextlib.redirect_stdout(out):
+                code = build.main(['--ui', 'tui', '--variant', 'both', '--dry-run'])
+        text = out.getvalue()
+        self.assertEqual(code, 0)
+        self.assertNotIn('libmpv', text)
+
+    def test_collects_only_license_files_for_packaging(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            libmpv = Path(tmp) / 'libmpv'
+            libmpv.mkdir()
+            (libmpv / 'libmpv-2.dll').write_bytes(b'x')
+            (libmpv / 'LICENSE.GPL').write_text('GPLv2', encoding='utf-8')
+            (libmpv / 'Copyright').write_text('mpv', encoding='utf-8')
+            (libmpv / 'README.md').write_text('docs', encoding='utf-8')
+            with patch.object(build, 'LIBMPV_DIR', libmpv):
+                names = {path.name for path in build.collect_libmpv_licenses()}
+        self.assertEqual(names, {'LICENSE.GPL', 'Copyright'})
 
 
 if __name__ == '__main__':

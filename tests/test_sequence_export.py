@@ -273,6 +273,24 @@ class TestAdvancedIgnored(unittest.TestCase):
         self.assertIn('concat=n=2:v=1:a=1', _value_after(plan.cmd, '-filter_complex'))
 
 
+class TestGpuEncoderOptions(unittest.TestCase):
+    """多段导出透传硬件码率控制 / lookahead。"""
+
+    @staticmethod
+    def _gpu_plan(**kwargs):
+        converter = _StubConverter()
+        converter.gpu_type = 'nvidia'
+        converter.command_builder._mgr.gpu_type = 'nvidia'
+        plan = _build(converter=converter, use_gpu=True, quality=23, **kwargs)
+        assert plan is not None
+        return plan
+
+    def test_rate_control_and_lookahead_in_command(self):
+        cmd = self._gpu_plan(rate_control='cbr', lookahead=24).cmd
+        self.assertEqual(_value_after(cmd, '-rc'), 'cbr')
+        self.assertEqual(_value_after(cmd, '-rc-lookahead'), '24')
+
+
 class TestInvalidInputs(unittest.TestCase):
 
     def test_empty_clips_returns_none(self):

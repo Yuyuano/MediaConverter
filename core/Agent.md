@@ -15,13 +15,17 @@
 | `edit.py` | 剪辑模型 `EditModel`：入 / 出点、画面参数与高级处理字段；`to_options()` / `to_mpv_vf()` / `has_advanced_effects()`。详见 `docs/agent-guides/video-editing.md` |
 | `export_plan.py` | 高级导出命令编排 `build_export_plan()`（滤镜 / 多输入 / `-map` / 元数据 / 封面 / `-f segment` 分段）；`ExportPlan` 含内嵌字幕抽取与临时文件清单 |
 | `analysis.py` | 分析命令构建 + FFmpeg 日志解析（blackdetect/silencedetect/scdet/volumedetect/loudnorm）+ `suggest_trim_bounds()` + 中文报告；纯函数，无子进程 |
-| `preview_pipeline.py` | libmpv 预览封装：**懒加载** `python-mpv`（import 期加载 DLL，缺库抛 `OSError`），`PreviewPipeline` 负责打开/播放/精确 seek/逐帧/ab-loop/应用 vf；缺运行库抛 `PreviewUnavailable`（中文说明）；支持程序目录 `libmpv/`（临时 patch `find_library`，不改 PATH） |
+| `preview_pipeline.py` | libmpv 预览封装：**懒加载** `python-mpv`（import 期加载 DLL，缺库抛 `OSError`），`PreviewPipeline` 负责打开/播放/精确 seek/逐帧/ab-loop/应用 vf/**应用画质档位（`apply_quality`）**；缺运行库抛 `PreviewUnavailable`（中文说明）；支持程序目录 `libmpv/`（临时 patch `find_library`，不改 PATH） |
+| `preview_quality.py` | 预览画质纯逻辑：`original/standard/smooth/smart` 四档、`normalize_quality()`、`smart_needs_proxy()`（>1080p / >20Mbps）、`preview_downscale_filter()`（720p 只缩不放）、`mpv_render_options()`（scale/dscale/vd-lavc-fast/framedrop 等）；**零 Qt / 零 mpv 依赖** |
+| `proxy.py` | 720p 预览代理纯逻辑：`smart_needs_proxy()` / `target_size()` / `build_proxy_command()`（H.264 CRF28、veryfast、`-threads 2`、`-g 48`、`-progress pipe:1`、无音轨 `-an`） |
+| `proxy_cache.py` | 预览代理缓存：`tmp_dir()/proxy`（与 `tmp/updates` 同根，**不用系统 %TEMP%**）、`cache_key()`（路径 + mtime + size）、`proxy_path()`、`total_bytes()`、`touch()` / `remove()` / `clear()` / `prune_lru()`（2GB 上限，只删 proxy 目录内普通文件） |
 | `sprites.py` | 时间轴雪碧图：默认**关键帧快路径**（`ffprobe -skip_frame nokey` + `plan_keyframe_samples` 抽稀 + `select` / `tile` + `-fps_mode passthrough`；`SpriteIndex.times` 记录每个 tile 实际时间、`tile_for_time` 用 bisect；关键帧 < 8 / 探测失败 / 无 ffprobe 回退 `fps+scale+tile`）；`SpriteGenerator` 单条命令（可取消、产物在 `tmp/sprites/`）、纯 Python JPEG 尺寸解析 |
 | `sequence.py` | 多段序列模型：`SequenceClip`（源 / 入出点 / 源信息 / `span` / `out_point` / `as_dict` / `from_dict`）、`Sequence`（`add` / `remove` / `move` / `total_duration` / `clip_start` / `locate`——段边界归后一段、末尾返回最后一段 / `validate`）；纯逻辑，无 UI 依赖 |
 | `sequence_export.py` | 多段导出编排 `build_sequence_plan()`：多输入 `-ss`/`-t` + 逐段 `scale/pad/setsar/fps/format=yuv420p` + 音频重采样 + `concat=n=N:v=1:a=1`；无音轨段补 `anullsrc`；目标尺寸 / 帧率取 EditModel 或第一段；**多段不应用高级处理参数、不支持流复制**（`ExportPlan.notes` 提示），支持元数据 / 分段 |
 | `progress_parser.py` | `time=` 解析与 ETA（微秒字段 `rjust(6,'0')`，小时用 `divmod(x, 3600)`） |
 | `queue.py` | 批量队列（ThreadPoolExecutor），结果按提交顺序返回（`True/False/None` 三态）；支持暂停 / 恢复与任务重排 |
-| `history.py` | 历史记录，按「文件 + 目标格式」去重，原子写 |
+| `history.py` | 历史记录，按「文件 + 目标格式」去重，原子写；`set_max_records(limit)` / `trim(limit)` 供设置页调整保留上限（默认 `MAX_HISTORY_RECORDS=20`，5–200 由 UI 收敛） |
+| `app_settings.py` | GUI 界面偏好 `AppSettings`（`history/settings.json`，TUI 不读）：`close_to_tray` / `motion_mode` / `preview_quality` / `proxy_cache_mode` / `default_output_dir` / `history_limit` / `hardware_acceleration`；损坏或非法值回退默认，原子写 |
 | `presets.py` | 参数预设方案：保存 / 覆盖 / 按媒体类型筛选 / 导入导出（`history/presets.json`） |
 | `options.py` | `ConvertOptions` 校验（codec/preset/码率/时间/尺寸/码率控制/lookahead）。**`RATE_CONTROLS` / `MAX_LOOKAHEAD` 是 GUI 与 TUI 选项的唯一来源**，界面层不要各写一份字面量 |
 | `options_builder.py` | `merge_options(baseline, override)`：把 `get_default_opts()` 的格式基线合并到界面值上（界面值等于 `ConvertOptions()` 默认值时采用基线）。GUI 单文件页 / 批量 / TUI 三条路径**必须**都经过它，否则同一文件转出的结果会不一致 |

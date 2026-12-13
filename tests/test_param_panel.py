@@ -181,6 +181,24 @@ class TestParamPanel(unittest.TestCase):
         self.assertFalse(panel.check_gpu.isChecked())
         self.assertFalse(panel.get_options().use_gpu)
 
+    def test_global_hardware_switch_controls_gpu(self):
+        """设置页关闭硬件加速后，页内隐藏镜像与 GPU 选项都必须失效。"""
+        panel = self._panel('video')
+        panel.set_gpu_available(True, 'NVIDIA (NVENC)', 'nvidia',
+                                hardware_name='NVIDIA GeForce RTX 4060')
+        self.assertTrue(panel.get_options().use_gpu)
+        panel.set_hardware_acceleration(False)
+        self.assertFalse(panel.check_gpu.isChecked())
+        self.assertFalse(panel.combo_rate_control.isEnabled())
+        self.assertFalse(panel.get_options().use_gpu)
+        panel.set_hardware_acceleration(True)
+        self.assertTrue(panel.check_gpu.isChecked())
+        self.assertTrue(panel.get_options().use_gpu)
+
+    def test_gpu_checkbox_moved_out_of_visible_layout(self):
+        panel = self._panel('video')
+        self.assertTrue(panel.check_gpu.isHidden())
+
     def test_gpu_rate_control_and_lookahead_roundtrip(self):
         panel = self._panel('video')
         panel.set_gpu_available(True, 'NVIDIA (NVENC)', 'nvidia',

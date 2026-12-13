@@ -90,3 +90,26 @@ class HistoryManager:
         with self._write_lock:
             with self._lock:
                 self.save_history([])
+
+    def set_max_records(self, limit: int) -> int:
+        """调整历史保留上限并立即裁剪，返回被删除的条数。
+
+        ``limit`` 会被收敛到 1–1000：设置页只暴露 5–200，但 core 不依赖 UI。
+        """
+        try:
+            value = int(limit)
+        except (TypeError, ValueError):
+            value = MAX_HISTORY_RECORDS
+        self.max_history = max(1, min(1000, value))
+        return self.trim()
+
+    def trim(self, limit: Optional[int] = None) -> int:
+        """把历史裁剪到 ``limit``（默认当前 ``max_history``）条，返回删除条数。"""
+        target = self.max_history if limit is None else max(1, int(limit))
+        with self._write_lock:
+            with self._lock:
+                history = self.load_history()
+                removed = max(0, len(history) - target)
+                if removed:
+                    self.save_history(history[:target])
+                return removed

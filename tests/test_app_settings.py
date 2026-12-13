@@ -89,5 +89,75 @@ class TestAppSettings(unittest.TestCase):
         self.assertEqual(path.parent.name, 'history')
 
 
+class TestAppSettingsExtended(unittest.TestCase):
+    """设置页新增字段：外观 / 预览画质 / 代理缓存 / 输出目录 / 历史上限。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.path = Path(self._tmp.name) / 'settings.json'
+
+    def test_defaults(self):
+        settings = AppSettings.load(self.path)
+        self.assertEqual(settings.motion_mode, 'system')
+        self.assertEqual(settings.preview_quality, 'smart')
+        self.assertEqual(settings.proxy_cache_mode, 'lru')
+        self.assertEqual(settings.default_output_dir, '')
+        self.assertEqual(settings.history_limit, 20)
+        self.assertTrue(settings.hardware_acceleration)
+
+    def test_roundtrip_all_fields(self):
+        settings = AppSettings.load(self.path)
+        settings.set_motion_mode('off')
+        settings.set_preview_quality('smooth')
+        settings.set_proxy_cache_mode('off')
+        settings.set_default_output_dir(r'D:\输出')
+        settings.set_history_limit(50)
+        settings.set_hardware_acceleration(False)
+        loaded = AppSettings.load(self.path)
+        self.assertEqual(loaded.motion_mode, 'off')
+        self.assertEqual(loaded.preview_quality, 'smooth')
+        self.assertEqual(loaded.proxy_cache_mode, 'off')
+        self.assertEqual(loaded.default_output_dir, r'D:\输出')
+        self.assertEqual(loaded.history_limit, 50)
+        self.assertFalse(loaded.hardware_acceleration)
+        raw = json.loads(self.path.read_text(encoding='utf-8'))
+        self.assertEqual(raw['preview_quality'], 'smooth')
+        self.assertEqual(raw['history_limit'], 50)
+        self.assertFalse(raw['hardware_acceleration'])
+
+    def test_invalid_values_fall_back(self):
+        self.path.write_text(json.dumps({
+            'motion_mode': 'sometimes',
+            'preview_quality': 'ultra',
+            'proxy_cache_mode': 'forever',
+            'default_output_dir': 123,
+            'history_limit': 'many',
+        }), encoding='utf-8')
+        settings = AppSettings.load(self.path)
+        self.assertEqual(settings.motion_mode, 'system')
+        self.assertEqual(settings.preview_quality, 'smart')
+        self.assertEqual(settings.proxy_cache_mode, 'lru')
+        self.assertEqual(settings.default_output_dir, '')
+        self.assertEqual(settings.history_limit, 20)
+        self.assertTrue(settings.hardware_acceleration)
+
+    def test_history_limit_is_clamped(self):
+        settings = AppSettings.load(self.path)
+        settings.set_history_limit(1)
+        self.assertEqual(settings.history_limit, 5)
+        settings.set_history_limit(9999)
+        self.assertEqual(settings.history_limit, 200)
+
+    def test_setters_persist_immediately(self):
+        settings = AppSettings.load(self.path)
+        settings.set_motion_mode('on')
+        settings.set_preview_quality('standard')
+        settings.set_proxy_cache_mode('lru')
+        settings.set_default_output_dir('  D:\\out  ')
+        self.assertTrue(self.path.is_file())
+        self.assertEqual(AppSettings.load(self.path).default_output_dir, r'D:\out')
+
+
 if __name__ == '__main__':
     unittest.main()

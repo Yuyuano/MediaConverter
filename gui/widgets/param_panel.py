@@ -91,6 +91,10 @@ class ParamPanel(QWidget):
         super().__init__()
         self._gpu_available = False
         self._gpu_type = ''
+        self._gpu_display = ''
+        self._gpu_unavailable_tip = ''
+        self._gpu_encoder = ''
+        self._hardware_acceleration_enabled = True
         self._quality_user_set = False
         self._media_type = None
         self._selected_res_btn = None
@@ -288,12 +292,14 @@ class ParamPanel(QWidget):
         preset_vl.addLayout(preset_grid)
         preset_vl.addLayout(pr_custom)
 
-        gpu_group = QGroupBox("硬件加速")
+        gpu_group = QGroupBox("编码细节")
         gpu_vl = QVBoxLayout(gpu_group)
         gpu_vl.setSpacing(D.SPACE_XS)
-        self.check_gpu = QCheckBox("启用 GPU 硬件加速")
+        # 「启用硬件加速」已挪到设置页（全局开关）；这里的隐藏复选框只作为
+        # 现有测试 / 历史回放的兼容状态，不参与可见布局。
+        self.check_gpu = QCheckBox("启用 GPU 硬件加速", self)
         self.check_gpu.setEnabled(False)
-        gpu_vl.addWidget(self.check_gpu)
+        self.check_gpu.setVisible(False)
 
         gpu_rc_row = QHBoxLayout()
         gpu_rc_row.setSpacing(D.SPACE_SM)
@@ -327,6 +333,7 @@ class ParamPanel(QWidget):
         gpu_la_row.addStretch()
         gpu_vl.addLayout(gpu_la_row)
 
+        gpu_vl.addWidget(_hint("硬件加速开关由「设置 → 性能」统一控制。"))
         self._gpu_hint = _hint("检测中…")
         gpu_vl.addWidget(self._gpu_hint)
         gpu_vl.addStretch()
@@ -935,6 +942,12 @@ class ParamPanel(QWidget):
             btn.setEnabled(enabled)
         self.combo_preset.setEnabled(enabled)
         self.check_gpu.setEnabled(enabled and self._gpu_available)
+        gpu_active = (enabled and self._gpu_available
+                      and self._hardware_acceleration_enabled)
+        self.combo_rate_control.setEnabled(gpu_active)
+        self.check_lookahead.setEnabled(gpu_active)
+        self.spin_lookahead.setEnabled(
+            gpu_active and self.check_lookahead.isChecked())
         self.check_compress.setEnabled(enabled)
         self.combo_audio_codec.setEnabled(enabled)
         self.combo_audio_bitrate.setEnabled(enabled)
@@ -999,41 +1012,80 @@ class ParamPanel(QWidget):
         """
         self._gpu_available = available
         self._gpu_type = gpu_type
+        self._gpu_display = hardware_name or gpu_name
+        self._gpu_unavailable_tip = ''
+        self._gpu_encoder = encoder
         self.check_gpu.setEnabled(available)
-        self.combo_rate_control.setEnabled(available)
-        self.check_lookahead.setEnabled(available)
-        self.spin_lookahead.setEnabled(available and self.check_lookahead.isChecked())
+        enabled = bool(available and self._hardware_acceleration_enabled)
+        self.combo_rate_control.setEnabled(enabled)
+        self.check_lookahead.setEnabled(enabled)
+        self.spin_lookahead.setEnabled(enabled and self.check_lookahead.isChecked())
         if available:
-            display = hardware_name or gpu_name
+            display = self._gpu_display
             self.check_gpu.setText(f"启用 GPU 加速 ({display})" if display else "启用 GPU 硬件加速")
             self.check_gpu.setToolTip(f"GPU 加速: {display}" if display else '')
-            # 硬件编码可用时默认开启（用户仍可手动取消）
-            self.check_gpu.setChecked(True)
-            self._gpu_hint.setText("已检测到可用硬件编码，可显著提升转换速度。")
+            self.check_gpu.setChecked(enabled)
+            if self._hardware_acceleration_enabled:
+                self._gpu_hint.setText("已检测到可用硬件编码，可显著提升转换速度。")
+            else:
+                self._gpu_hint.setText(
+                    "硬件加速已在设置页关闭，当前使用 CPU 编码。")
         else:
             self.check_gpu.setText("GPU 加速 (不可用)")
             tip = self._gpu_unavailable_tooltip(hardware_name, reason, required_version, advice)
+            self._gpu_unavailable_tip = tip
             self.check_gpu.setToolTip(tip)
             self.check_gpu.setChecked(False)
             self._gpu_hint.setText(tip.splitlines()[0] if tip else "当前只能使用 CPU 编码。")
 
+        self._rebuild_gpu_codecs()
+
+    def _rebuild_gpu_codecs(self):
+        """按当前 GPU 检测 + 设置开关重建硬件编码器下拉项。"""
+        current = self.combo_codec.currentData()
         for i in range(self.combo_codec.count() - 1, -1, -1):
             if self.combo_codec.itemData(i) in _GPU_CODEC_IDS:
                 self.combo_codec.removeItem(i)
-        items = _GPU_CODEC_ITEMS.get(gpu_type, [])
-        if available and items:
+        items = _GPU_CODEC_ITEMS.get(self._gpu_type, [])
+        active = bool(self._gpu_available
+                      and self._hardware_acceleration_enabled and items)
+        if active:
             for codec_id, label in items:
                 self.combo_codec.addItem(label, codec_id)
             # GPUStatus.encoder 优先：选中系统实测可用的那个硬件编码器；
             # macOS / Linux 没有 encoder 提示时默认选第一项（h264_videotoolbox
             # / h264_vaapi）。Windows 三厂商保持原有行为（不强制切换下拉项）。
-            target = encoder
-            if not target and gpu_type in ('apple', 'vaapi'):
+            target = self._gpu_encoder
+            if not target and self._gpu_type in ('apple', 'vaapi'):
                 target = items[0][0]
             if target:
                 index = self.combo_codec.findData(target)
                 if index >= 0:
                     self.combo_codec.setCurrentIndex(index)
+        elif current in _GPU_CODEC_IDS:
+            # 关闭硬件加速 / GPU 不可用时，不能继续把硬件编码器留在选中态
+            if self.combo_codec.count():
+                self.combo_codec.setCurrentIndex(0)
+
+    def set_hardware_acceleration(self, enabled: bool):
+        """应用设置页的全局硬件加速开关（只影响 GPU 编码，不重置其它参数）。"""
+        enabled = bool(enabled)
+        self._hardware_acceleration_enabled = enabled
+        active = bool(enabled and self._gpu_available)
+        self.check_gpu.setChecked(active)
+        self.combo_rate_control.setEnabled(active)
+        self.check_lookahead.setEnabled(active)
+        self.spin_lookahead.setEnabled(active and self.check_lookahead.isChecked())
+        self._rebuild_gpu_codecs()
+        if not enabled:
+            self._gpu_hint.setText("硬件加速已在设置页关闭，当前使用 CPU 编码。")
+        elif self._gpu_available:
+            display = getattr(self, '_gpu_display', '')
+            self._gpu_hint.setText(
+                f"硬件加速已启用（{display or 'GPU'}）。")
+        elif getattr(self, '_gpu_unavailable_tip', ''):
+            self._gpu_hint.setText(
+                self._gpu_unavailable_tip.splitlines()[0])
 
     def _gpu_unavailable_tooltip(self, hardware_name: str, reason: str,
                                  required_version: str, advice: str) -> str:
@@ -1162,8 +1214,10 @@ class ParamPanel(QWidget):
                     self.combo_preset.setCurrentText("默认")
                 self.combo_preset.blockSignals(False)
             gpu = options.get('use_gpu')
-            # 按历史记录还原：GPU 不可用时保持未勾选（避免"已勾选但实际不可用"）
-            self.check_gpu.setChecked(bool(gpu) and self._gpu_available)
+            # 按历史记录还原：GPU 不可用 / 设置页关闭时保持未勾选
+            self.check_gpu.setChecked(
+                bool(gpu) and self._gpu_available
+                and self._hardware_acceleration_enabled)
             rc = options.get('rate_control')
             rc_index = self.combo_rate_control.findData(rc or '')
             if rc_index >= 0:

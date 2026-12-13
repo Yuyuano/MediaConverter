@@ -27,6 +27,8 @@
   （由 ``packaging/gen_icon.py`` 生成，存在才传），Linux 不传 ``--icon``；
 - Full 变体：Windows 保持 gyan.dev 自动下载 + 收集 ``.dll``；**Linux / macOS 只接受
   本地已有的 ffmpeg / ffprobe（连同 ``.so*`` / ``.dylib`` 依赖），不会自动下载**。
+- GUI 预览运行库：``libmpv/`` 下有运行库时，**GUI 的 Slim / Full 都会内置**（TUI
+  没有预览，永远不内置）；官方 Windows CI 用 ``scripts/fetch_libmpv.py`` 获取。
 
 发布归档（``pack_release.py``）与平台安装包脚本：``packaging/linux/build_appimage.sh``
 （AppImage）、``packaging/macos/make_dmg.sh``（dmg）、``build_installer.py``（Inno Setup，仅 Windows）。
@@ -478,7 +480,9 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
 
 #: 可选预览运行库目录：放入 Windows 的 ``libmpv-2.dll``（或 POSIX 的
 #: ``libmpv.so*`` / ``libmpv.dylib``、软件 OpenGL 的 ``opengl32sw.dll``）后，
-#: Full 变体会把它们内置到包根（python-mpv 会在 ``mpv.py`` 同目录查找）。
+#: **GUI 的 Slim / Full 都会**把它们内置到包根（python-mpv 会在 ``mpv.py``
+#: 同目录查找）；TUI 没有预览，永远不内置。官方 Windows CI 由
+#: ``scripts/fetch_libmpv.py`` 下载固定版本并校验 SHA256。
 LIBMPV_DIR = ROOT / "libmpv"
 
 
@@ -503,7 +507,8 @@ def collect_libmpv_binaries() -> List[Tuple[str, str]]:
     """收集 ``libmpv/`` 下的预览运行库
 
     目录不存在 / 为空时返回空列表：**不阻断打包**，运行时剪辑页自动降级为
-    「无预览但可编辑/导出」（Slim 语义）。
+    「无预览但可编辑/导出」。**GUI 的 Slim / Full 都会内置**（Slim 只是不内置
+    FFmpeg）；TUI 由调用方排除（没有预览）。
 
     Returns:
         List[Tuple[str, str]]: (源文件绝对路径, 包内目标目录)；目标固定为
@@ -513,6 +518,28 @@ def collect_libmpv_binaries() -> List[Tuple[str, str]]:
         return []
     return [(str(path), '.') for path in sorted(LIBMPV_DIR.iterdir())
             if is_libmpv_binary(path)]
+
+
+def collect_libmpv_licenses() -> List[Path]:
+    """收集 ``libmpv/`` 下需要随 GUI 包分发的许可证文件
+
+    ``scripts/fetch_libmpv.py`` 会把 mpv 的 ``LICENSE.GPL``（GPLv2 全文）与
+    ``Copyright`` 放进 ``libmpv/``；GUI 发布包随附它们（TUI 不内置 libmpv，
+    不需要）。项目自身的 GPLv3 ``LICENSE`` 仍由 :func:`_copy_dist` 单独复制。
+
+    Returns:
+        List[Path]: ``LICENSE*`` / ``Copyright`` 文件（不存在时为空）
+    """
+    if not LIBMPV_DIR.is_dir():
+        return []
+    result: List[Path] = []
+    for path in sorted(LIBMPV_DIR.iterdir()):
+        if not path.is_file():
+            continue
+        name = path.name.lower()
+        if name.startswith('license') or name == 'copyright':
+            result.append(path)
+    return result
 
 
 # ---------------------------------------------------------------- PyInstaller
@@ -525,18 +552,21 @@ def pyinstaller_args(
 ) -> List[str]:
     """生成指定 UI × 变体的 PyInstaller 参数
 
-    两种变体的差异：
+    两种变体的差异只在 FFmpeg：
 
-    - ``slim``：**不**追加 ``--add-binary``，运行时由 ``core/ffmpeg_setup``
-      检测本机 FFmpeg（没有则引导安装）；
+    - ``slim``：**不**追加 FFmpeg 的 ``--add-binary``，运行时由
+      ``core/ffmpeg_setup`` 检测本机 FFmpeg（没有则引导安装）；
     - ``full``：把 ``ffmpeg/`` 中的二进制与依赖库内置，离线可用。
+
+    预览运行库与变体无关：``ui == 'gui'`` 且 ``libmpv/`` 有运行库时，GUI 的
+    ``slim`` / ``full`` 都会内置（TUI 没有预览，永远不加）。
 
     平台差异见模块文档（分隔符 / 图标 / 可执行名）。
 
     Args:
         ui: ``gui`` 或 ``tui``
         variant: ``slim`` 或 ``full``
-        binaries: 要内置的二进制（仅 full 使用；None 时自动收集 ffmpeg/）
+        binaries: 要内置的 FFmpeg 二进制（仅 full 使用；None 时自动收集 ffmpeg/）
 
     Returns:
         List[str]: PyInstaller 参数列表
@@ -580,10 +610,13 @@ def pyinstaller_args(
         bundled = list(binaries) if binaries is not None else collect_binaries(verbose=False)
         for src, dst in bundled:
             args.append(pair_arg('--add-binary', src, dst))
-        if ui == 'gui':
-            # 视频剪辑预览运行库（可选）：缺省不存在时静默跳过
-            for src, dst in collect_libmpv_binaries():
-                args.append(pair_arg('--add-binary', src, dst))
+
+    if ui == 'gui':
+        # 视频剪辑预览运行库：只要 libmpv/ 有运行库就内置，**不区分 slim / full**
+        # （普通用户不像 FFmpeg 那样容易自行下载 libmpv；见 scripts/fetch_libmpv.py）。
+        # TUI 没有预览，不内置。
+        for src, dst in collect_libmpv_binaries():
+            args.append(pair_arg('--add-binary', src, dst))
 
     return args
 
@@ -656,11 +689,13 @@ def _stamp_macos_bundle_version(app_dir: Path) -> bool:
         return False
 
 
-def _copy_dist(name: str) -> bool:
+def _copy_dist(name: str, ui: Optional[str] = None) -> bool:
     """把 ``dist/<名称>``（或 ``.app``）复制到项目根下的同名目录
 
     Args:
         name: 产物名（``--name`` 同值）
+        ui: ``gui`` / ``tui``；为 ``gui`` 时额外随包附带 ``libmpv/`` 的许可证
+            （TUI 不内置 libmpv，不需要）
 
     Returns:
         bool: 是否成功
@@ -690,6 +725,20 @@ def _copy_dist(name: str) -> bool:
             shutil.copy2(license_file, resources / "LICENSE")
         else:
             shutil.copy2(license_file, final_dir / "LICENSE")
+
+    # GUI 包随附 libmpv 的 GPLv2 许可证（scripts/fetch_libmpv.py 校验后写入 libmpv/）
+    if ui == 'gui':
+        preview_licenses = collect_libmpv_licenses()
+        if preview_licenses:
+            if final_dir.suffix == '.app':
+                preview_license_dir = final_dir / 'Contents' / 'Resources'
+            else:
+                preview_license_dir = final_dir
+            preview_license_dir.mkdir(parents=True, exist_ok=True)
+            for preview_license in preview_licenses:
+                shutil.copy2(preview_license, preview_license_dir / preview_license.name)
+            print("[+] 已附带 libmpv 许可证: "
+                  + ', '.join(path.name for path in preview_licenses))
 
     # macOS：把 PyInstaller 默认的 0.0.0 换成真实版本（dmg 包名也读这里）
     if final_dir.suffix == '.app' and _stamp_macos_bundle_version(final_dir):
@@ -746,7 +795,7 @@ def build_ui(ui: str, variant: str, binaries: Sequence[Tuple[str, str]]) -> bool
         # PyInstaller 会在项目根留下 .spec；本项目用内联参数构建，随用随删
         _remove_spec(name)
 
-    return _copy_dist(name)
+    return _copy_dist(name, ui=ui)
 
 
 def _remove_spec(name: str) -> None:
@@ -812,10 +861,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for variant in variants:
             print(f"    - {UI_DESCRIPTION[ui]} / {VARIANT_DESCRIPTION[variant]}")
     print("=" * 60)
-    if 'gui' in targets and 'full' in variants:
+    if 'gui' in targets:
         preview_libs = collect_libmpv_binaries()
         if preview_libs:
-            print("[*] 将内置 libmpv 预览运行库: "
+            print("[*] 将内置 libmpv 预览运行库（GUI 的 Slim / Full 都会内置）: "
                   + ', '.join(Path(src).name for src, _dst in preview_libs))
         else:
             print("[*] 未找到 libmpv/ 运行库：视频剪辑页预览将自动降级"

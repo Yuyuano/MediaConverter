@@ -32,6 +32,7 @@ class Sidebar(QWidget):
     page_changed = pyqtSignal(int)
     collapse_toggled = pyqtSignal(bool)
     theme_toggle_requested = pyqtSignal()
+    settings_requested = pyqtSignal()
     about_requested = pyqtSignal()
 
     def __init__(self):
@@ -108,7 +109,19 @@ class Sidebar(QWidget):
 
         layout.addStretch()
 
-        # 底部固定入口：关于（NavigationView 的 bottom item 模式，位于左下角）
+        # 底部固定入口：设置 / 关于（NavigationView 的 bottom item 模式，位于左下角）
+        self.btn_settings = QPushButton("设置")
+        self.btn_settings.setObjectName("sidebarBtn")
+        self.btn_settings.setCursor(Qt.CursorShape.PointingHandCursor)
+        D.apply_control_height(self.btn_settings, D.H_NAV_ITEM)
+        self.btn_settings.setToolTip("设置（Ctrl+,）")
+        self.btn_settings.setProperty("nav_icon", "settings")
+        self.btn_settings.setProperty("nav_text", "设置")
+        self.btn_settings.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.btn_settings.clicked.connect(self.settings_requested.emit)
+        layout.addWidget(self.btn_settings)
+
         self.btn_about = QPushButton("关于")
         self.btn_about.setObjectName("sidebarBtn")
         self.btn_about.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -160,6 +173,7 @@ class Sidebar(QWidget):
         tm = get_theme()
         dark = tm is None or tm.current == 'dark'
         self.btn_collapse.setIcon(self._icon('sidebar', 'muted'))
+        self.btn_settings.setIcon(self._icon('settings', 'muted'))
         self.btn_about.setIcon(self._icon('info', 'muted'))
         self.btn_theme.setIcon(self._icon('moon' if dark else 'sun', 'muted'))
         self.btn_theme.setToolTip("切换到浅色主题" if dark else "切换到深色主题")
@@ -180,6 +194,11 @@ class Sidebar(QWidget):
     def _update_highlight(self, idx: int):
         for key, btn in self._buttons.items():
             btn.setChecked(False)
+        if idx < 0 or idx >= len(NAV_ITEMS):
+            # 设置页不属于导航项：清空所有导航选中态
+            for key, btn in self._buttons.items():
+                btn.setIcon(self._icon(btn.property("nav_icon"), 'muted'))
+            return
         target_key = NAV_ITEMS[idx][1]
         target = self._buttons[target_key]
         target.setChecked(True)
@@ -192,6 +211,11 @@ class Sidebar(QWidget):
             self._current = idx
             self._update_highlight(idx)
             self.page_changed.emit(idx)
+
+    def clear_active(self):
+        """清空导航选中态（打开设置页时用，设置页不是普通导航项）。"""
+        self._current = -1
+        self._update_highlight(-1)
 
     # ── 折叠 ────────────────────────────────────────────
     @property
@@ -218,6 +242,11 @@ class Sidebar(QWidget):
             btn.setProperty("collapsed", collapsed)
             btn.style().unpolish(btn)
             btn.style().polish(btn)
+        self.btn_settings.setText("" if collapsed else "设置")
+        self.btn_settings.setToolTip("设置（Ctrl+,）")
+        self.btn_settings.setProperty("collapsed", collapsed)
+        self.btn_settings.style().unpolish(self.btn_settings)
+        self.btn_settings.style().polish(self.btn_settings)
         self.btn_about.setText("" if collapsed else "关于")
         self.btn_about.setToolTip("关于 MediaConverter（F1）")
         self.btn_about.setProperty("collapsed", collapsed)

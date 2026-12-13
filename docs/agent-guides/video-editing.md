@@ -15,7 +15,13 @@
 | `core/sequence.py` | 多段序列模型：`SequenceClip`（`source` / `start` / `end` / 源 `width` / `height` / `fps` / `has_audio` / `audio_codec`，属性 `out_point` / `span` / `trimmed`，`as_dict()` / `from_dict()`）、`Sequence`（`total_duration` / `clip_start` / `locate`（段边界归后一段、末尾返回最后一段）/ `add` / `remove` / `move` / `validate`） |
 | `core/sequence_export.py` | 多段导出编排 `build_sequence_plan(converter, clips, output_file, model, *, quality=None, use_gpu=False)`：多输入 `-ss`/`-t` + 逐段 `scale=W:H:force_original_aspect_ratio=decrease` / `pad` / `setsar=1` / `fps` / `format=yuv420p` + 音频 `aformat` → `aresample` + `concat=n=N:v=1:a=1`；无音轨段补 `anullsrc`；目标尺寸 / 帧率取 `model` 或第一段；支持元数据与 `-f segment`；**多段不应用高级处理、不支持流复制**；VAAPI 链尾 `format=nv12,hwupload` |
 | `core/analysis.py` | 分析命令 + FFmpeg 日志解析（blackdetect / silencedetect / scdet / volumedetect / loudnorm JSON）+ `suggest_trim_bounds()` 自动修剪建议 + 中文报告 `summarize()`（纯逻辑，零子进程） |
-| `core/preview_pipeline.py` | `python-mpv` 懒加载 + `PreviewPipeline`：打开 / 播放暂停 / 精确 seek / 逐帧 / `ab-loop` 入出点循环 / 应用 vf / 读取 `time_pos`；缺 libmpv 抛 `PreviewUnavailable`（带中文说明）。支持程序目录 `libmpv/` 运行库（临时 patch `ctypes.util.find_library`，不改 PATH） |
+| `core/preview_pipeline.py` | `python-mpv` 懒加载 + `PreviewPipeline`：打开 / 播放暂停 / 精确 seek / 逐帧 / `ab-loop` 入出点循环 / 应用 vf / **应用画质档位（`apply_quality`）** / 读取 `time_pos`；缺 libmpv 抛 `PreviewUnavailable`（带中文说明）。支持程序目录 `libmpv/` 运行库（临时 patch `ctypes.util.find_library`，不改 PATH） |
+| `core/preview_quality.py` | 预览画质纯逻辑：`QUALITY_ORIGINAL/STANDARD/SMOOTH/SMART`、`normalize_quality()`、`smart_needs_proxy()`（>1080p / >20Mbps）、`preview_downscale_filter()`（mpv vf 720p 只缩不放）、`mpv_render_options()`（各档 scale/dscale/vd-lavc-fast/framedrop 等） |
+| `core/proxy.py` | 720p 预览代理：`smart_needs_proxy()` / `target_size()` / `build_proxy_command()`（H.264 CRF28、veryfast、`-threads 2`、`-g 48`、`-progress pipe:1`、无音轨 `-an`） |
+| `core/proxy_cache.py` | 代理缓存：`tmp_dir()/proxy`（与 `tmp/updates` 同根，**不走系统 %TEMP%**）、`cache_key()`（路径+mtime+size）、`proxy_path()`、`total_bytes()`、`touch()`、`remove()`、`clear()`、`prune_lru()`（上限 2GB，只删 proxy 目录内普通文件） |
+| `gui/widgets/preview_stage.py` | 预览舞台 `PreviewStage`：按「源尺寸 → 裁剪 → 旋转 → 输出尺寸」计算显示比例，把 mpv 视频层摆成该比例并居中；外层用卡片背景托底，**消除预览框黑边**；视频层尺寸变化发 `video_resized` 供页面重建 vf |
+| `gui/workers/proxy_worker.py` | `ProxyWorker(QThread)`：后台生成 720p 代理，`progress(int)` / `ready(source, proxy)` / `failed(source, 中文原因)`；低优先级限线程、取消/失败删除半成品、登记 converter 活跃进程 |
+| `gui/pages/settings_page.py` | 独立设置页：外观（主题/动画）、窗口（关闭到托盘）、预览（画质档位 / 代理缓存策略 / libmpv 状态 / 清理缓存）、文件与历史（默认输出目录 / 历史保留上限 / 清空历史）；只读写 `AppSettings` 并发信号，实际应用由 MainWindow 完成 |
 | `core/sprites.py` | 时间轴雪碧图：默认**关键帧快路径**（`ffprobe -skip_frame nokey` + `plan_keyframe_samples()` 抽稀 + `select` / `tile` + `-fps_mode passthrough`；`SpriteIndex.times` 记录每个 tile 实际时间、bisect 查询；关键帧 < 8 / 探测失败回退 `fps+scale+tile`）；`SpriteGenerator` 单条命令（可取消与临时目录清理）、`image_size()` 纯 Python JPEG 解析 |
 | `core/probe.py` | `get_keyframes()`：ffprobe `-skip_frame nokey` 拿 I 帧时间戳（缓存 50 条，与雪碧图 / 关键帧列表共用）；`get_streams()`：音轨 / 字幕轨列表（多轨选择） |
 | `gui/widgets/media_pool.py` | 视频池 `MediaPool`：添加 / 移除 / 清空、两行条目（文件名 + `时长 · 分辨率 · 状态`）、空状态提示、双击 `clip_activated(str)`、`files_added(list[str])`、`selection_changed(str)`；条目两行都用 `ElidedLabel`（文件名**中间省略**保留扩展名、信息行右省略），完整文件名 / 绝对路径 / 完整信息行在悬停提示里；拖拽输出 `application/x-mediaconverter-clip`（JSON：`source` / `duration`? / `width`? / `height`? / `fps`? / `has_audio`?）+ `text/uri-list`；`add_paths` / `set_clip_info` / `remove_selected` / `clear` / `paths` / `count` / `selected_path` |
@@ -37,10 +43,42 @@
 - **编辑**：入 / 出点按「当前选中段」的源内时间；`Delete` /「移除片段」删除当前段；从视频池拖入可插入到任意段之间（`Sequence.move()` 仅模型能力，当前时间轴 UI 不支持拖动已有段重排）；空轨道提示「从左侧视频池把视频拖到这里」。
 - **预览**：跨段播放时自动切换 mpv 源（当前段结束 → 选中下一段继续）。
 - **导出**：
-  - 单段：走原 `ConvertWorker` / `core/export_plan.build_export_plan()`，支持高级处理与流复制（关键帧校验）。
-  - 多段：`core/sequence_export.build_sequence_plan()` → `EditExportWorker`。每段一个输入（输入侧 `-ss`/`-t`），逐段统一画面（`scale` 等比 + `pad` 补边 + `setsar=1` + `fps` + `format=yuv420p`）与音频（有音轨取 `[k:a]`，无音轨补 `anullsrc`，`aformat` + `aresample`），末尾 `concat=n=N:v=1:a=1`；目标尺寸 / 帧率取 `EditModel`，缺失时取第一段；支持元数据与 `-f segment` 分段；GPU 编码沿用 `use_gpu`（NVENC / AMF / QSV，VAAPI 链尾 `format=nv12,hwupload`）。
+  - 单段：走原 `ConvertWorker` / `core/export_plan.build_export_plan()`，支持高级处理与流复制（关键帧校验）；「码率控制 / lookahead」从剪辑页导出设置透传到 `ConvertOptions`。
+  - 多段：`core/sequence_export.build_sequence_plan()` → `EditExportWorker`。每段一个输入（输入侧 `-ss`/`-t`），逐段统一画面（`scale` 等比 + `pad` 补边 + `setsar=1` + `fps` + `format=yuv420p`）与音频（有音轨取 `[k:a]`，无音轨补 `anullsrc`，`aformat` + `aresample`），末尾 `concat=n=N:v=1:a=1`；目标尺寸 / 帧率取 `EditModel`，缺失时取第一段；支持元数据与 `-f segment` 分段；GPU 编码沿用 `use_gpu`（NVENC / AMF / QSV，VAAPI 链尾 `format=nv12,hwupload`）；码率控制 / lookahead 同样透传。
 - **多段限制**（页面会提前拦截并提示）：不支持流复制（必须重编码）、不支持高级处理（变速 / 降噪 / 补帧 / 响度 / 静音切除 / 字幕 / 水印 / 封面 / 音轨选择）；每段按各自源分辨率应用裁剪参数，跨分辨率裁剪坐标不做换算。
 - 回归测试：`tests/test_media_pool.py` / `tests/test_sequence.py` / `tests/test_sequence_export.py`、`tests/test_timeline.py::TestTimelineSequence`、`tests/test_gui_edit_page.py::TestMultiClip`。
+
+## 预览画质与 720p 代理
+
+设置页「预览」卡提供四档，写入 `AppSettings.preview_quality`：
+
+| 档位 | 实现 |
+|---|---|
+| 原画 `original` | 源解码 + 高质量渲染（lanczos / mitchell），不降采样 |
+| 标准 `standard` | GPU 缩放降为 bicubic/bilinear + 允许 framedrop，不降分辨率 |
+| 流畅 `smooth` | 源解码 + mpv vf **实时降到 720p**（`preview_downscale_filter()`，只缩不放）+ `vd-lavc-fast` / skip-loopfilter / framedrop |
+| 智能代理 `smart`（默认） | ≤1080p 走流畅；>1080p 或 >20Mbps 后台生成 720p 代理，代理就绪前用流畅兜底 |
+
+- **黑边**：`PreviewStage` 按显示比例摆放 `preview_surface`（mpv native 窗口），比例 = 源尺寸 → 裁剪 → 旋转（90/270 交换）→ 输出宽高（两者都填时取输出比例）；外层卡片背景托底，不再出现被塞在矩形预览框里的黑边。`PreviewStage.video_resized` 触发 150ms 防抖的 vf 重建。
+- **代理只服务预览**：`SequenceClip.source` 永远是原片，导出仍走 `build_export_plan()` / `build_sequence_plan()` 从原片重链；代理路径仅存在 `EditPage._proxy_paths` / `_pipeline_source`。
+- **代理坐标系**：裁剪参数按源像素保存；预览代理是 720p，`_preview_model_for_source()` 按 `proxy_size / source_size` 换算 crop 坐标后再交给 mpv，避免裁错位置。
+- **切源时机**：代理就绪后**立即异步切源**（播放中也不等暂停）：保留当前 `time-pos` 与播放状态，重新 `loadfile` 代理并继续播放；代理时长/文件异常时回退原片。完整顺序固定为「mpv 硬解 + vf 实时降 720p 直接播 → 后台静默生成 720p 代理 → 就绪后切到代理」，**导出始终用原片**。
+- **缓存**：`core.proxy_cache` 只写 `<数据根>/tmp/proxy`（与更新缓存 `tmp/updates` 同根；程序目录不可写时随 `paths` 回落用户数据目录），key 含路径 + mtime + size；默认 LRU 上限 2GB，设置页可切换「不缓存」并一键清理。**不要用 `tempfile.gettempdir()` 存代理**。
+- **进度 / 失败**：预览卡底部细进度条 + 中文状态；代理失败只提示并回退流畅档，不影响编辑/导出。回归测试：`tests/test_preview_quality.py` / `tests/test_preview_pipeline.py` / `tests/test_proxy.py` / `tests/test_preview_stage.py` / `tests/test_gui_edit_page.py::TestPreviewQualityProxy`。
+
+## 设置页（GUI）
+
+![设置页](../screenshots/gui-settings.png)
+
+左下角「设置」（`Ctrl+,`）打开独立 `SettingsPage`（stack 索引 5，不属于导航项）：
+
+- 外观：主题（与左下角快捷按钮双向同步）、动画效果（跟随系统 / 始终开启 / 始终关闭，映射到 `gui.anim.set_motion_enabled`）；
+- 窗口：关闭到系统托盘（`AppSettings.close_to_tray`）；
+- 性能：**GPU 硬件加速总开关**（`AppSettings.hardware_acceleration`），统一控制转换页、批量转换、剪辑导出的 GPU 编码；关闭后全部使用 CPU，检测不到可用 GPU 时自动回退。GPU 型号 / 不可用原因也在这里展示；**码率控制 / lookahead 等编码器细节仍留在转换页、剪辑页导出设置与批量对话框**。
+- 预览：画质档位、代理缓存策略（LRU / 不缓存）、libmpv 运行库状态、清理预览缓存；
+- 文件与历史：默认输出目录（只作默认值，转换页/剪辑导出仍可单次修改）、历史保留上限（`HistoryManager.set_max_records`，5–200）与清空历史。
+
+`SettingsPage` 只读写 `AppSettings` 并发信号；`MainWindow._apply_startup_settings()` 统一把偏好应用到转换页 / 剪辑页 / 历史管理器 / `anim`。「关于」窗口只保留更新设置，不再重复提供「关闭到托盘」。新增偏好字段时同步更新 `tests/test_app_settings.py` 与 `tests/test_settings_page.py`。
 
 ## 时间轴渲染（Filmstrip）
 
@@ -140,17 +178,22 @@
     仓库根 `libmpv/`。`preview_pipeline` 在常规 `import mpv` 失败后会临时让
     `ctypes.util.find_library` 指向该目录再重试（进程内、import 后立即还原，
     **不改 PATH**）；也可用 `MEDIACONVERTER_MPV_LIB` 指定 DLL 路径。
-  - **本地打包**：`python build.py --ui gui --variant full` 且 `libmpv/` 下存在运行库时，
-    `build.py` 会自动 `--add-binary` 到包根（`python-mpv` 在 `mpv.py` 同目录找 DLL，
-    PyInstaller 冻结后即 `_MEIPASS`）。目录缺失不阻断打包，运行时自动降级。
-  - **官方 CI 发布包当前不内置 libmpv**：`ci.yml` / `release.yml` 没有下载 libmpv 的
-    步骤，因此发布包预览自动降级为「无预览但可编辑 / 导出」；如需官方包带预览，
-    后续在 workflow 增加下载 / 校验步骤（待定）。
-- 无 GPU / OpenGL 软件渲染白屏：可把 Qt 自带的 `opengl32sw.dll` 一并放进
-  `libmpv/`，同样会被内置。
+  - **打包**：`build.py` 只要看到 `libmpv/` 下存在运行库，就会给 **GUI 的 Slim 与 Full
+    都** `--add-binary`（`python-mpv` 在 `mpv.py` 同目录找 DLL，PyInstaller 冻结后即
+    `_MEIPASS`）；TUI 包不内置（没有预览）。目录缺失不阻断打包，运行时自动降级。
+  - **官方 CI 发布包（Windows GUI Slim / Full）已内置 libmpv**：
+    `scripts/fetch_libmpv.py` 在 Windows build job 打包前下载固定版本
+    （SourceForge shinchiro `mpv-dev-x86_64-*.7z`）、校验 SHA256、解压出
+    `libmpv-2.dll` 并附许可证；版本 / 哈希常量在脚本顶部，更新流程见
+    `libmpv/README.md`。Linux / macOS 发布包当前不内置 libmpv。
+  - `libmpv/` 下同时放 Qt 的 `opengl32sw.dll` 时也会被内置，作为无 GPU / OpenGL
+    软件渲染白屏的兜底。
 - 许可证：`python-mpv` 为 GPLv2+ or LGPLv2.1+；shinchiro 的 Windows `libmpv-2.dll`
-  是 GPLv2+ 构建（mpv 本体 GPLv2+），与本项目 GPLv3 兼容；对外分发 Full 包时
-  需随附对应许可证文本与 libmpv/mpv 源码获取方式。
+  是 GPLv2+ 构建（mpv 本体 GPLv2+），与本项目 GPLv3 兼容；`fetch_libmpv.py`
+  会随包附 `LICENSE.GPL` / `Copyright`，发布说明里保留 libmpv/mpv 源码获取方式。
+- 回归测试：`tests/test_preview_pipeline.py` / `tests/test_preview_quality.py` /
+  `tests/test_proxy.py` / `tests/test_preview_stage.py`；打包相关见
+  `tests/test_build_ui.py` 与 `tests/test_fetch_libmpv.py`。
 
 ## 验证
 
@@ -163,16 +206,20 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 .venv\Scripts\python scripts\mpv_smoke.py --lib-dir libmpv
 # 或：$env:MC_MPV_LIB_DIR='D:\path\to\libmpv'; .venv\Scripts\python scripts\mpv_smoke.py
 
-# 打包参数里确认预览库被内置
+# 打包参数里确认预览库被内置（GUI Slim / Full 都应出现 libmpv --add-binary）
+.venv\Scripts\python build.py --ui gui --variant slim --dry-run
 .venv\Scripts\python build.py --ui gui --variant full --dry-run
+.venv\Scripts\python scripts\fetch_libmpv.py --check   # 只校验固定 URL / 版本常量
 ```
 
 已实测（2026-12-12，libmpv v0.42 + PyQt6 6.12.1 + FFmpeg 9.1）：
 
 - 真实窗口嵌入播放、`vf` 应用（crop/transpose）、精确 seek、逐帧 ±1/30s、`ab-loop`；
+- **2.39:1 素材**：`PreviewStage` 显示比例 2.388、视频层实际 `658×276`（2.384），预览卡内无黑边；
+- **硬件加速开关**：设置页「性能」显示检测到的 GPU（本机实测 `Intel(R) UHD Graphics 630`），切换后转换页 / 剪辑页 / 批量的隐藏镜像状态与 `use_gpu` 同步；页面内不再显示 GPU 复选框；
+- **智能代理**：1440p/8s 素材先以 vf 720p 播放，后台生成代理（`tmp/proxy/*.mp4`，约 2MB）；**播放中代理就绪 → 立即切到代理并继续播放**（保持播放进度 / 计时器），原片导出路径不变；
 - 导出帧精确（首帧 SSIM 0.96 vs 源 10.5s 参考帧）、裁剪+旋转导出尺寸 200×400；
-- 真实 694s 视频（`C:\Users\Yuyuan\Videos`）加载：`mpv duration` 与 ffprobe 一致、
-  163 个关键帧、音轨列表正确；
+- 真实 694s 样片加载：`mpv duration` 与 ffprobe 一致、163 个关键帧、音轨列表正确；
 - 高级导出：变速 1.25× + hqdn3d + 文字水印 + 裁剪 1280×720 + 分段 2s → 3 段，
   每段 `1280x720`、总时长 `4.85s ≈ 6s / 1.25`；图片/视频水印、封面、元数据、
   字幕烧录/内嵌字幕抽取、响度+静音切除、分段导出均通过真实 FFmpeg 9.1 执行验证。

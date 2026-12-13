@@ -148,7 +148,9 @@ def sequence_notes(clips: List[SequenceClip], *,
 
 def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
                         model: EditModel, *, quality: Optional[int] = None,
-                        use_gpu: bool = False) -> Optional[ExportPlan]:
+                        use_gpu: bool = False,
+                        rate_control: Optional[str] = None,
+                        lookahead: Optional[int] = None) -> Optional[ExportPlan]:
     """构建「多段素材 → 一条视频」的导出命令
 
     Args:
@@ -159,6 +161,8 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
             元数据 / 分段；高级处理不实现，见模块 docstring
         quality: 视频质量（CRF / QP）
         use_gpu: 是否启用硬件编码（沿用 ``opts.use_gpu``）
+        rate_control: 硬件编码码率控制模式（``vbr`` / ``cbr`` / ``cq`` / ``cqp``）
+        lookahead: 前瞻帧数（硬件编码或软件 x264/x265）
 
     Returns:
         Optional[ExportPlan]: 计划；输入不合法（空序列 / 段时长非正 /
@@ -212,6 +216,8 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
     opts.fps = fps
     opts.remove_audio = remove_audio
     opts.use_gpu = bool(use_gpu)
+    opts.rate_control = rate_control
+    opts.lookahead = lookahead
 
     # ── 输入：每段一个 -ss/-t/-i；无音轨的段再追加静音输入 ──
     cmd: List[str] = [converter.ffmpeg_path, '-y']

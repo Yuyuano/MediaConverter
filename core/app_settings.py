@@ -1,19 +1,23 @@
 """程序级界面偏好（``history/settings.json``）。
 
 与更新设置（``history/update.json``，由 :mod:`core.updater` 管理）分开存放：
-这里只放**界面行为**开关，避免把「托盘 / 窗口」之类的偏好混进更新配置。
+这里只放**界面行为**偏好，避免把「托盘 / 窗口 / 预览」之类的偏好混进更新配置。
 
-目前两项（都关于「点窗口 × 时的行为」）：
+字段
+----
+* ``close_to_tray``：关闭窗口时缩小到系统托盘而不是退出程序，**默认开启**；
+* ``close_tray_asked``：是否已经问过用户「缩小到托盘还是直接关闭」；
+* ``motion_mode``：动画效果（``system`` 跟随系统 / ``on`` 始终开启 / ``off`` 关闭）；
+* ``preview_quality``：剪辑页预览画质（``original`` / ``standard`` / ``smooth`` / ``smart``）；
+* ``proxy_cache_mode``：720p 预览代理缓存策略（``lru`` 持久 LRU / ``off`` 不缓存）；
+* ``default_output_dir``：默认输出目录（空字符串 = 与源文件同目录）；
+* ``history_limit``：历史记录保留上限（5–200，默认 20）；
+* ``hardware_acceleration``：是否启用 GPU 硬件编码（默认开启；检测不到可用
+  GPU 时自动回退 CPU，关闭后所有页面统一使用 CPU 编码）。
 
-* ``close_to_tray``：关闭窗口时缩小到系统托盘而不是退出程序，**默认开启**，
-  可在「关于」对话框中关闭；
-* ``close_tray_asked``：是否已经问过用户「缩小到托盘还是直接关闭」。第一次点 ×
-  时弹窗询问，勾选「记住我的选择」后不再询问。
-
-最小化行为不受影响（就是普通最小化）。
-
-写入策略与 :class:`core.updater.UpdateSettings` 一致：同目录临时文件 +
-``os.replace`` 原子替换；不可写时只告警，不影响程序运行。
+最小化行为不受影响（就是普通最小化）。写入策略与
+:class:`core.updater.UpdateSettings` 一致：同目录临时文件 + ``os.replace``
+原子替换；不可写时只告警，不影响程序运行。
 """
 import json
 import logging
@@ -26,6 +30,17 @@ from core.atomic import atomic_write_text
 
 logger = logging.getLogger('MediaConverter')
 
+#: 动画效果档位（与 ``gui.anim.set_motion_enabled`` 对应）
+MOTION_MODES = ('system', 'on', 'off')
+#: 预览画质档位（值必须与 ``core.preview_quality`` 保持一致）
+PREVIEW_QUALITIES = ('original', 'standard', 'smooth', 'smart')
+#: 预览代理缓存策略
+PROXY_CACHE_MODES = ('lru', 'off')
+#: 历史记录保留上限的合法范围 / 默认值
+MIN_HISTORY_LIMIT = 5
+MAX_HISTORY_LIMIT = 200
+DEFAULT_HISTORY_LIMIT = 20
+
 
 def settings_path() -> Path:
     """界面偏好文件位置（程序目录内的 ``history/``，不可写时回落用户数据目录）。"""
@@ -36,6 +51,22 @@ def _as_bool(value: object, default: bool) -> bool:
     return value if isinstance(value, bool) else default
 
 
+def _as_choice(value: object, choices, default: str) -> str:
+    return value if isinstance(value, str) and value in choices else default
+
+
+def _as_text(value: object, default: str = '') -> str:
+    return value.strip() if isinstance(value, str) else default
+
+
+def _as_history_limit(value: object, default: int = DEFAULT_HISTORY_LIMIT) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(MIN_HISTORY_LIMIT, min(MAX_HISTORY_LIMIT, number))
+
+
 @dataclass
 class AppSettings:
     """界面偏好（GUI 专用；TUI 不读该文件）。
@@ -43,9 +74,21 @@ class AppSettings:
     Args:
         close_to_tray: 关闭窗口时缩小到系统托盘（默认 True）
         close_tray_asked: 是否已经询问过「缩小到托盘 / 直接关闭」
+        motion_mode: 动画效果档位（``system`` / ``on`` / ``off``）
+        preview_quality: 剪辑页预览画质档位
+        proxy_cache_mode: 预览代理缓存策略（``lru`` / ``off``）
+        default_output_dir: 默认输出目录（空串 = 与源文件同目录）
+        history_limit: 历史记录保留上限
+        hardware_acceleration: 是否启用 GPU 硬件编码（默认 True）
     """
     close_to_tray: bool = True
     close_tray_asked: bool = False
+    motion_mode: str = 'system'
+    preview_quality: str = 'smart'
+    proxy_cache_mode: str = 'lru'
+    default_output_dir: str = ''
+    history_limit: int = DEFAULT_HISTORY_LIMIT
+    hardware_acceleration: bool = True
     _path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     # ── 序列化 ──
@@ -69,6 +112,15 @@ class AppSettings:
         return cls(
             close_to_tray=close_to_tray,
             close_tray_asked=_as_bool(data.get('close_tray_asked'), False),
+            motion_mode=_as_choice(data.get('motion_mode'), MOTION_MODES, 'system'),
+            preview_quality=_as_choice(
+                data.get('preview_quality'), PREVIEW_QUALITIES, 'smart'),
+            proxy_cache_mode=_as_choice(
+                data.get('proxy_cache_mode'), PROXY_CACHE_MODES, 'lru'),
+            default_output_dir=_as_text(data.get('default_output_dir')),
+            history_limit=_as_history_limit(data.get('history_limit')),
+            hardware_acceleration=_as_bool(
+                data.get('hardware_acceleration'), True),
             _path=target,
         )
 
@@ -76,6 +128,12 @@ class AppSettings:
         return {
             'close_to_tray': self.close_to_tray,
             'close_tray_asked': self.close_tray_asked,
+            'motion_mode': self.motion_mode,
+            'preview_quality': self.preview_quality,
+            'proxy_cache_mode': self.proxy_cache_mode,
+            'default_output_dir': self.default_output_dir,
+            'history_limit': self.history_limit,
+            'hardware_acceleration': self.hardware_acceleration,
         }
 
     def save(self) -> None:
@@ -101,4 +159,34 @@ class AppSettings:
         if self.close_tray_asked:
             return
         self.close_tray_asked = True
+        self.save()
+
+    def set_motion_mode(self, mode: str) -> None:
+        """设置动画效果档位（非法值回退 ``system``）并落盘。"""
+        self.motion_mode = _as_choice(mode, MOTION_MODES, 'system')
+        self.save()
+
+    def set_preview_quality(self, quality: str) -> None:
+        """设置预览画质档位（非法值回退 ``smart``）并落盘。"""
+        self.preview_quality = _as_choice(quality, PREVIEW_QUALITIES, 'smart')
+        self.save()
+
+    def set_proxy_cache_mode(self, mode: str) -> None:
+        """设置代理缓存策略（非法值回退 ``lru``）并落盘。"""
+        self.proxy_cache_mode = _as_choice(mode, PROXY_CACHE_MODES, 'lru')
+        self.save()
+
+    def set_default_output_dir(self, directory: str) -> None:
+        """设置默认输出目录（空串 / 非法值 = 与源文件同目录）并落盘。"""
+        self.default_output_dir = _as_text(directory)
+        self.save()
+
+    def set_history_limit(self, limit: int) -> None:
+        """设置历史记录保留上限（收敛到 5–200）并落盘。"""
+        self.history_limit = _as_history_limit(limit)
+        self.save()
+
+    def set_hardware_acceleration(self, enabled: bool) -> None:
+        """设置是否启用 GPU 硬件编码并落盘（GPU 不可用时运行时自动回退 CPU）。"""
+        self.hardware_acceleration = bool(enabled)
         self.save()

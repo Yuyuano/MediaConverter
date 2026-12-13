@@ -144,6 +144,8 @@ def build_export_plan(converter, input_file: str, output_file: str,
                       model: EditModel, *, source_duration: float = 0.0,
                       quality: Optional[int] = None,
                       use_gpu: bool = False,
+                      rate_control: Optional[str] = None,
+                      lookahead: Optional[int] = None,
                       stream_copy: bool = False) -> Optional[ExportPlan]:
     """构建高级导出计划
 
@@ -155,6 +157,8 @@ def build_export_plan(converter, input_file: str, output_file: str,
         source_duration: 源时长（入/出点钳制用）
         quality: 视频质量（CRF/QP）
         use_gpu: 是否启用硬件编码
+        rate_control: 硬件编码码率控制模式（``vbr`` / ``cbr`` / ``cq`` / ``cqp``）
+        lookahead: 前瞻帧数（硬件编码或软件 x264/x265）
         stream_copy: 无损流复制（与高级处理互斥，只做剪切/改封装）
 
     Returns:
@@ -173,6 +177,9 @@ def build_export_plan(converter, input_file: str, output_file: str,
     opts = normalized.to_options(ext, source_duration,
                                  stream_copy=stream_copy, quality=quality)
     opts.use_gpu = bool(use_gpu) and not stream_copy
+    if not stream_copy:
+        opts.rate_control = rate_control
+        opts.lookahead = lookahead
     # 简单路径：没有高级处理且不需要多轨/字幕时，完全交给既有的 build_command()
     if stream_copy or (not normalized.has_advanced_effects()
                        and normalized.audio_track is None):

@@ -4,6 +4,30 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.1（2026-12-13）
+
+### 新增
+
+- **独立设置页**：侧边栏左下角「设置」（`Ctrl+,`）打开 `SettingsPage`（栈索引 5），集中管理外观（主题 / 动画效果）、窗口（关闭到托盘）、性能（**GPU 硬件加速总开关**）、预览（画质档位 / 代理缓存策略 / libmpv 状态 / 清理缓存）、文件与历史（默认输出目录 / 历史保留上限 / 清空历史）；「关于」不再承载这些配置（更新设置仍保留在「关于」）。
+- **硬件加速选项统一到设置页**：转换页 / 剪辑导出 / 批量对话框不再各自提供 GPU 开关；`AppSettings.hardware_acceleration` 总开关统一控制所有出口，关闭后全部走 CPU，检测到可用 GPU 时自动启用；设置页同时显示 GPU 型号或不可用原因，码率控制 / lookahead 等编码器细节仍留在各页参数中。
+- **剪辑导出 / 批量转换补齐编码细节**：剪辑页「导出设置」与批量转换对话框新增「码率控制」（VBR / CBR / CQ / CQP）与「lookahead」（0–250 帧）；高级导出、多段导出与批量任务都会透传到 `ConvertOptions.rate_control` / `lookahead`，流复制时自动禁用。
+- **预览画质四档**：原画 / 标准 / 流畅 / 智能代理；`core/preview_quality` + `PreviewPipeline.apply_quality()`，流畅档用 mpv vf 实时降到 720p（只缩不放），标准档降 GPU 缩放 / 后处理。
+- **720p 预览代理（智能档）**：>1080p 或 >20Mbps 素材先由 mpv 硬解 + vf 实时降到 720p 直接播放，同时由 `ProxyWorker` 后台静默生成 H.264/AAC 720p 代理（预览卡底部进度条）；代理就绪后**立即异步切换预览源**并保留播放进度 / 状态；裁剪参数按源像素保存、预览时按代理尺寸换算；**导出始终用 `EditModel` 重链原片**，代理不参与导出。
+- **代理缓存**：`core.proxy_cache` 只写 `<数据根>/tmp/proxy`（与更新缓存同根，不走系统 %TEMP%），默认 LRU 上限 2GB；设置页可切换「不缓存」并一键清理。
+- **Windows GUI 发布包内置 libmpv**：`scripts/fetch_libmpv.py` 在 release workflow 的 Windows build 前下载固定版本（SHA256 校验）并附带许可证；GUI 的 **Slim / Full 都内置**，TUI 不内置。
+- **历史记录上限可配置**：`HistoryManager.set_max_records()` / `trim()`，设置页 5–200 条并支持一键清空。
+- **默认输出目录**：设置页可指定，转换页 / 剪辑导出作为默认值（仍可单次修改）。
+
+### 修复
+
+- **预览黑边**：新增 `PreviewStage`，按「源尺寸 → 裁剪 → 旋转 → 输出尺寸」计算显示比例摆放 mpv 视频层，外层用卡片背景托底，不再把视频塞进固定矩形预览框产生黑边；同时修正 `_on_picture_changed()` 用新 `EditModel` 覆盖高级处理字段的问题（改为 `dataclass.replace`）。
+- **预览框比例 / 裁剪对齐**：视频层尺寸变化触发防抖 vf 重建，保证缩放上限与显示区域一致。
+
+### 测试 / 依赖
+
+- 新增 `tests/test_preview_stage.py` / `test_preview_quality.py` / `test_proxy.py` / `test_settings_page.py` / `test_fetch_libmpv.py` 等回归；本批全量 **1743 个用例通过**（`QT_QPA_PLATFORM=offscreen`）。
+- 合并 Dependabot PR #3：`actions/download-artifact` v7 → v8.0.2（release workflow 资产汇总步骤）。
+
 ## v5.7.0（2026-12-12）
 
 ### 新增

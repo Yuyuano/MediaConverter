@@ -142,6 +142,16 @@ QFrame#sunkenPanel {{
     border-radius: 4px;
 }}
 
+/* 预览舞台：内层视频层按视频比例摆放（消除黑边），舞台本身用卡片底色 */
+QWidget#previewStage {{
+    background-color: {card};
+    border-radius: 8px;
+}}
+QWidget#previewSurface {{
+    background-color: {preview_bg};
+    border-radius: 4px;
+}}
+
 /* ── 文本层级（Windows 字阶）── */
 QLabel#pageTitle {{
     color: {text};

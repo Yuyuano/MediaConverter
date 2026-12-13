@@ -39,16 +39,19 @@ from PyQt6.QtCore import Qt, QTimer, pyqtSignal
 from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QScrollArea,
-    QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout,
-    QWidget,
+    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
+    QScrollArea, QSizePolicy, QSlider, QSpinBox, QSplitter, QStackedWidget,
+    QVBoxLayout, QWidget,
 )
 
 from core import platform_compat as pc
+from core import preview_quality
+from core import proxy as proxy_core
+from core import proxy_cache
 from core.constants import VIDEO_EXTS
 from core.edit import EditModel, format_timecode, parse_timecode
 from core.export_plan import build_export_plan
-from core.options import ConvertOptions
+from core.options import MAX_LOOKAHEAD, RATE_CONTROLS, ConvertOptions
 from core.options_builder import merge_options
 from core.preview_pipeline import (
     MISSING_LIBRARY_HINT, PreviewPipeline, PreviewUnavailable,
@@ -61,6 +64,7 @@ from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader, field_label
 from gui.widgets.edit_advanced import AdvancedPanel
 from gui.widgets.media_pool import MediaPool
+from gui.widgets.preview_stage import PreviewStage
 from gui.widgets.progress_panel import ProgressPanel
 from gui.widgets.responsive import ElidedLabel, FieldRow, ResponsiveRow
 from gui.widgets.timeline import TimelineClip, TimelineView
@@ -69,6 +73,7 @@ from gui.workers.convert_worker import ConvertWorker
 from gui.workers.edit_export_worker import EditExportWorker
 from gui.workers.edit_workers import KeyframeWorker, SpriteWorker
 from gui.workers.info_worker import InfoWorker
+from gui.workers.proxy_worker import ProxyWorker
 
 logger = logging.getLogger('MediaConverter')
 
@@ -80,6 +85,14 @@ _EXPORT_FORMATS = (
     ('WebM', 'webm', 'video'),
     ('AVI', 'avi', 'video'),
 )
+
+#: 码率控制模式 → 中文标签（仅硬件编码生效）
+_RATE_CONTROL_LABELS = {
+    'vbr': 'VBR（可变码率）',
+    'cbr': 'CBR（固定码率）',
+    'cq': 'CQ（恒定质量）',
+    'cqp': 'CQP（恒定 QP）',
+}
 
 #: 关键帧对齐容差（秒）：流复制切点与关键帧的最大偏差
 _KEYFRAME_TOLERANCE = 0.05
@@ -159,8 +172,19 @@ class EditPage(QWidget):
         self._analysis_results = {}
         self._last_segments = []
         self._last_output = ''
+        # 设置页默认值（启动时由 MainWindow 注入；页面仍允许单次修改）
+        self._default_output_dir = ''
+        self._preview_quality = preview_quality.DEFAULT_QUALITY
+        self._proxy_cache_mode = 'lru'
+        # 720p 预览代理（智能档）：source → 代理路径 / worker / 进度 / 失败原因
+        self._proxy_paths = {}
+        self._proxy_workers = {}
+        self._proxy_progress = {}
+        self._proxy_failures = {}
+        self._proxy_sizes = {}
         self._gpu_available = False
         self._gpu_status = None
+        self._hardware_acceleration = True
         self._stacked = False
         self._syncing = False
         self.setObjectName("pageRoot")
@@ -269,7 +293,11 @@ class EditPage(QWidget):
         self.preview_surface.setMinimumHeight(240)
         self.preview_surface.setSizePolicy(QSizePolicy.Policy.Expanding,
                                            QSizePolicy.Policy.Expanding)
-        self.preview_stack.addWidget(self.preview_surface)
+        # mpv 渲染进 preview_surface；preview_stage 按「显示比例」给它分配几何，
+        # 不再把视频塞满矩形预览框而留出黑边。
+        self.preview_stage = PreviewStage(self.preview_surface)
+        self.preview_stage.video_resized.connect(self._on_preview_video_resized)
+        self.preview_stack.addWidget(self.preview_stage)
 
         self.preview_placeholder = QLabel("打开视频后可在这里预览画面")
         self.preview_placeholder.setObjectName("dialogHint")
@@ -279,6 +307,22 @@ class EditPage(QWidget):
         self.preview_stack.addWidget(self.preview_placeholder)
         self.preview_stack.setCurrentWidget(self.preview_placeholder)
         card.add(self.preview_stack)
+
+        # 代理生成进度（智能档、>1080p 素材时出现；就绪后异步切源）
+        self.proxy_row = QWidget()
+        proxy_row_layout = QHBoxLayout(self.proxy_row)
+        proxy_row_layout.setContentsMargins(0, 0, 0, 0)
+        proxy_row_layout.setSpacing(D.SPACE_SM)
+        self.proxy_label = QLabel("")
+        self.proxy_label.setObjectName("cardHint")
+        self.proxy_bar = QProgressBar()
+        self.proxy_bar.setRange(0, 100)
+        self.proxy_bar.setTextVisible(False)
+        self.proxy_bar.setFixedHeight(4)
+        proxy_row_layout.addWidget(self.proxy_label)
+        proxy_row_layout.addWidget(self.proxy_bar, 1)
+        self.proxy_row.setVisible(False)
+        card.add(self.proxy_row)
 
         self.btn_play = QPushButton("播放")
         self.btn_play.setObjectName("ghostBtn")
@@ -430,10 +474,42 @@ class EditPage(QWidget):
         self.label_stream_copy.setWordWrap(True)
         export_card.add(self.label_stream_copy)
 
-        self.check_gpu = QCheckBox("硬件加速")
+        self.combo_rate_control = self._compact_combo(QComboBox())
+        self.combo_rate_control.addItem("自动（跟随质量 / 码率）", "")
+        for _value in RATE_CONTROLS:
+            self.combo_rate_control.addItem(
+                _RATE_CONTROL_LABELS.get(_value, _value.upper()), _value)
+        self.combo_rate_control.setToolTip(
+            "仅硬件编码生效；CBR / VBR 优先使用码率，其余使用质量值"
+            "（总开关在「设置 → 性能」）")
+        export_card.add(FieldRow(field_label("码率控制"),
+                                 self.combo_rate_control))
+
+        self.check_lookahead = QCheckBox("lookahead")
+        self.check_lookahead.setToolTip(
+            "硬件编码的前瞻帧数；软件 libx264 / libx265 同样支持")
+        self.spin_lookahead = self._spin(0, MAX_LOOKAHEAD, 16)
+        self.spin_lookahead.setSuffix(" 帧")
+        self.spin_lookahead.setEnabled(False)
+        self.check_lookahead.toggled.connect(self.spin_lookahead.setEnabled)
+        export_card.add(FieldRow(field_label("前瞻帧"),
+                                 self.check_lookahead, self.spin_lookahead,
+                                 stretches=[0, 0]))
+        lookahead_hint = QLabel(
+            "码率控制仅硬件编码生效；lookahead 软件 x264/x265 也可用。")
+        lookahead_hint.setObjectName("dialogHint")
+        lookahead_hint.setWordWrap(True)
+        export_card.add(lookahead_hint)
+
+        # 「硬件加速」总开关在设置页（性能）；这里保留隐藏镜像供历史 / 测试，
+        # 导出时读取全局设置 + 显卡检测结果。
+        self.check_gpu = QCheckBox("硬件加速", self)
         self.check_gpu.setEnabled(False)
         self.check_gpu.setToolTip("等待显卡检测…")
-        export_card.add(self.check_gpu)
+        self.check_gpu.setVisible(False)
+        gpu_hint = QLabel("硬件加速由「设置 → 性能」统一控制")
+        gpu_hint.setObjectName("dialogHint")
+        export_card.add(gpu_hint)
 
         self.combo_output = self._compact_combo(QComboBox())
         self.combo_output.addItem("与源文件同目录")
@@ -669,11 +745,24 @@ class EditPage(QWidget):
                           gpu_type: str = ''):
         self._gpu_available = bool(available)
         self.check_gpu.setEnabled(bool(available))
+        active = bool(available and self._hardware_acceleration)
+        self.check_gpu.setChecked(active)
         if available:
-            self.check_gpu.setToolTip(f"使用硬件编码：{gpu_name or gpu_type}")
+            self.check_gpu.setToolTip(
+                f"使用硬件编码：{gpu_name or gpu_type}"
+                + ("" if self._hardware_acceleration
+                   else "（设置页已关闭硬件加速）"))
         else:
-            self.check_gpu.setChecked(False)
             self.check_gpu.setToolTip("未检测到可用的显卡硬件编码，使用 CPU")
+
+    def set_hardware_acceleration(self, enabled: bool):
+        """应用设置页的全局硬件加速开关（导出与预览都不再提供页内开关）。"""
+        self._hardware_acceleration = bool(enabled)
+        active = bool(self._gpu_available and self._hardware_acceleration)
+        self.check_gpu.setChecked(active)
+        self.check_gpu.setToolTip(
+            ("使用硬件编码" if active else "使用 CPU 编码")
+            + "（开关位于「设置 → 性能」）")
 
     def set_gpu_status(self, status):
         self._gpu_status = status
@@ -691,6 +780,29 @@ class EditPage(QWidget):
         if not self._last_output:
             return ''
         return str(Path(self._last_output).parent)
+
+    def set_default_output_dir(self, directory: str):
+        """应用设置页的默认输出目录（只作默认值，不覆盖用户手动选择）。"""
+        target = (directory or '').strip()
+        previous = getattr(self, '_default_output_dir', '')
+        current = self.combo_output.currentText().strip()
+        self._default_output_dir = target
+        if target and current and current not in ('与源文件同目录', previous):
+            return
+        self.combo_output.setCurrentText(target or "与源文件同目录")
+
+    def set_preview_quality(self, quality: str):
+        """设置页切换预览画质档位（立即应用 mpv 档位 / 代理策略）。"""
+        self._preview_quality = preview_quality.normalize_quality(quality)
+        if self._preview_quality == preview_quality.QUALITY_SMART:
+            # 重新切到智能档时给之前失败过的素材一次重试机会
+            self._proxy_failures.clear()
+        self._apply_preview_quality()
+
+    def set_proxy_cache_mode(self, mode: str):
+        """设置页切换代理缓存策略（``lru`` / ``off``）。"""
+        self._proxy_cache_mode = mode if mode in ('lru', 'off') else 'lru'
+        self._apply_proxy_cache_mode()
 
     def load_file(self, path: str):
         """供主窗口 / 历史等外部入口加载文件"""
@@ -770,6 +882,7 @@ class EditPage(QWidget):
 
     def _reset_sequence_state(self):
         """清空时间轴与当前选段（视频池保留）"""
+        self._cancel_proxy_workers()
         self._sequence = Sequence()
         self._selected = -1
         self._duration = 0.0
@@ -789,6 +902,7 @@ class EditPage(QWidget):
         self.label_selection.setText("选区时长：—")
         self.btn_remove_clip.setEnabled(False)
         self._sync_controls_from_model()
+        self._update_preview_aspect()
         self._update_export_preview()
 
     @staticmethod
@@ -910,6 +1024,7 @@ class EditPage(QWidget):
             self._media_path = ''
             return
         index = max(0, min(int(index), len(clips) - 1))
+        previous_source = self._media_path
         clip = clips[index]
         self._selected = index
         self._media_path = clip.source
@@ -928,7 +1043,15 @@ class EditPage(QWidget):
         self.btn_remove_clip.setEnabled(True)
         self._refresh_keyframes_for_selected()
         if self._pipeline is not None and not self._pipeline.closed:
-            self._open_pipeline_source(clip.source)
+            self._open_pipeline_source(self._preview_source_for(clip))
+        # 「不缓存」模式：离开上一段后删除它的临时代理，避免长期占磁盘
+        if (previous_source and previous_source != clip.source
+                and self._proxy_cache_mode == 'off'):
+            proxy_cache.remove(previous_source)
+            self._proxy_paths.pop(previous_source, None)
+            self._proxy_sizes.pop(previous_source, None)
+        self._ensure_proxy_for_clip(clip)
+        self._update_proxy_indicator()
 
     def _refresh_keyframes_for_selected(self):
         offset = self._clip_offset(max(0, self._selected))
@@ -1003,6 +1126,10 @@ class EditPage(QWidget):
         if not PreviewPipeline.available():
             self._set_preview_message(MISSING_LIBRARY_HINT)
             return False
+        # 先切到预览舞台并算好显示比例，保证 mpv 拿到的原生窗口尺寸
+        # 与视频比例一致（否则会在 surface 内出现黑边）。
+        self._update_preview_aspect()
+        self.preview_stack.setCurrentWidget(self.preview_stage)
         try:
             window_id = int(self.preview_surface.winId())
         except (TypeError, ValueError):
@@ -1017,14 +1144,17 @@ class EditPage(QWidget):
             logger.warning("预览不可用: %s", exc)
             self._set_preview_message(str(exc))
             return False
-        if not pipeline.open(self._media_path):
+        clip = self._current_clip()
+        desired_source = (self._preview_source_for(clip) if clip is not None
+                          else self._media_path)
+        if not pipeline.open(desired_source):
             pipeline.close()
             self._set_preview_message("无法在预览窗口加载该视频。")
             return False
         pipeline.set_paused(True)
         self._pipeline = pipeline
-        self._pipeline_source = self._media_path
-        self.preview_stack.setCurrentWidget(self.preview_surface)
+        self._pipeline_source = desired_source
+        self.preview_stack.setCurrentWidget(self.preview_stage)
         for button in (self.btn_play, self.btn_step_back, self.btn_step_forward,
                        self.btn_set_start, self.btn_set_end):
             button.setEnabled(True)
@@ -1043,6 +1173,322 @@ class EditPage(QWidget):
         self._pipeline.set_paused(True)
         self._apply_preview(force=True)
         return True
+
+    # ── 720p 预览代理（智能画质档）────────────────────────
+    def _proxy_bitrate(self, source: str) -> int:
+        """源视频码率（bps）；探测信息里没有时返回 0（智能判定按分辨率）。"""
+        info = self._pool_info.get(source) or {}
+        for key in ('bitrate', 'bit_rate'):
+            try:
+                value = int(float(info.get(key) or 0))
+            except (TypeError, ValueError):
+                value = 0
+            if value > 0:
+                return value
+        return 0
+
+    def _clip_needs_proxy(self, clip) -> bool:
+        """当前画质档 + 素材尺寸/码率是否应该生成 720p 代理。"""
+        if (clip is None
+                or self._preview_quality != preview_quality.QUALITY_SMART
+                or self._proxy_failures.get(clip.source)):
+            return False
+        try:
+            width = int(getattr(clip, 'width', 0) or 0)
+            height = int(getattr(clip, 'height', 0) or 0)
+        except (TypeError, ValueError):
+            width = height = 0
+        if width <= 0 or height <= 0:
+            info = self._pool_info.get(clip.source) or {}
+            try:
+                width = int(info.get('width') or 0)
+                height = int(info.get('height') or 0)
+            except (TypeError, ValueError):
+                width = height = 0
+        if width <= 0 or height <= 0:
+            return False
+        return proxy_core.smart_needs_proxy(
+            width, height, self._proxy_bitrate(clip.source))
+
+    def _proxy_display_size(self, clip) -> tuple:
+        try:
+            return proxy_core.target_size(int(clip.width or 0),
+                                          int(clip.height or 0))
+        except (TypeError, ValueError):
+            return (0, 0)
+
+    def _preview_source_for(self, clip) -> str:
+        """当前选段在预览层实际应加载的源（代理就绪时用代理，否则原片）。"""
+        if clip is None:
+            return ''
+        if self._preview_quality == preview_quality.QUALITY_SMART:
+            proxy = self._proxy_paths.get(clip.source)
+            if proxy and Path(proxy).is_file():
+                return proxy
+        return clip.source
+
+    def _effective_preview_quality(self) -> str:
+        """传给 mpv 的渲染档位；智能档统一按流畅渲染（代理/实时降采样）。"""
+        if self._preview_quality == preview_quality.QUALITY_SMART:
+            return preview_quality.QUALITY_SMOOTH
+        return self._preview_quality
+
+    def _preview_model_for_source(self, clip, source: str):
+        """把源像素裁剪框映射到 720p 代理坐标系。
+
+        代理只用于预览，但裁剪参数仍按源分辨率保存（导出以源为准）；直接拿
+        源 crop 值套到 720p 代理上会裁错位置，因此这里按比例换算。
+        """
+        model = self._model
+        if clip is None or not source:
+            return model
+        proxy = self._proxy_paths.get(clip.source)
+        if not proxy or os.path.normcase(os.path.abspath(source)) != \
+                os.path.normcase(os.path.abspath(proxy)):
+            return model
+        crop = model.crop()
+        if crop is None:
+            return model
+        src_w = int(getattr(clip, 'width', 0) or 0)
+        src_h = int(getattr(clip, 'height', 0) or 0)
+        proxy_w, proxy_h = self._proxy_sizes.get(clip.source) or \
+            self._proxy_display_size(clip)
+        if src_w <= 0 or src_h <= 0 or proxy_w <= 0 or proxy_h <= 0:
+            return model
+        scale_x = proxy_w / float(src_w)
+        scale_y = proxy_h / float(src_h)
+        crop_w, crop_h, crop_x, crop_y = crop
+        return dataclass_replace(
+            model,
+            crop_w=max(2, int(round(crop_w * scale_x))),
+            crop_h=max(2, int(round(crop_h * scale_y))),
+            crop_x=max(0, int(round(crop_x * scale_x))),
+            crop_y=max(0, int(round(crop_y * scale_y))),
+        )
+
+    def _ensure_proxy_for_clip(self, clip):
+        """按需为当前段启动后台 720p 代理生成（去重 / 缓存命中直接登记）。"""
+        if not self._clip_needs_proxy(clip):
+            return
+        source = clip.source
+        if source in self._proxy_paths or source in self._proxy_workers:
+            return
+        if self._proxy_cache_mode == 'lru' and proxy_cache.is_cached(source):
+            path = proxy_cache.proxy_path(source)
+            self._proxy_paths[source] = str(path)
+            self._proxy_sizes[source] = self._proxy_display_size(clip)
+            proxy_cache.touch(path)
+            self._update_proxy_indicator()
+            if self._current_clip() is not None and \
+                    self._current_clip().source == source:
+                self._schedule_proxy_switch(source)
+            return
+        output = str(proxy_cache.proxy_path(source))
+        try:
+            worker = ProxyWorker(
+                self._converter, source, output,
+                duration=float(getattr(clip, 'duration', 0.0) or 0.0),
+                source_width=int(getattr(clip, 'width', 0) or 0),
+                source_height=int(getattr(clip, 'height', 0) or 0),
+                has_audio=bool(getattr(clip, 'has_audio', True)))
+        except (OSError, ValueError) as exc:
+            logger.warning("创建预览代理 worker 失败: %s", exc)
+            return
+        self._proxy_workers[source] = worker
+        self._proxy_progress[source] = -1
+        worker.progress.connect(
+            lambda pct, origin=source: self._on_proxy_progress(origin, pct))
+        worker.ready.connect(self._on_proxy_ready)
+        worker.failed.connect(self._on_proxy_failed)
+        worker.finished.connect(
+            lambda origin=source: self._on_proxy_worker_finished(origin))
+        worker.start()
+        self.status_message.emit(
+            f"正在后台生成 720p 预览代理（当前已实时降到 720p 播放）："
+            f"{Path(source).name}")
+        self._update_proxy_indicator()
+
+    def _on_proxy_progress(self, source: str, pct: int):
+        try:
+            self._proxy_progress[source] = int(pct)
+        except (TypeError, ValueError):
+            self._proxy_progress[source] = -1
+        clip = self._current_clip()
+        if clip is not None and clip.source == source:
+            self._update_proxy_indicator()
+
+    def _on_proxy_worker_finished(self, source: str):
+        worker = self._proxy_workers.pop(source, None)
+        if worker is not None:
+            worker.deleteLater()
+
+    def _on_proxy_ready(self, source: str, proxy: str):
+        self._proxy_workers.pop(source, None)
+        self._proxy_progress.pop(source, None)
+        if not proxy or not Path(proxy).is_file() or Path(proxy).stat().st_size <= 0:
+            self._on_proxy_failed(source, "代理文件为空")
+            return
+        clip = None
+        for item in self._sequence.clips:
+            if item.source == source:
+                clip = item
+                break
+        if clip is None:
+            return
+        self._proxy_paths[source] = proxy
+        self._proxy_sizes[source] = self._proxy_display_size(clip)
+        proxy_cache.touch(proxy)
+        if self._proxy_cache_mode == 'lru':
+            proxy_cache.prune_lru()
+        self.status_message.emit(
+            f"720p 预览代理已就绪：{Path(source).name}")
+        current = self._current_clip()
+        if current is not None and current.source == source:
+            self._schedule_proxy_switch(source)
+        self._update_proxy_indicator()
+
+    def _on_proxy_failed(self, source: str, reason: str):
+        self._proxy_workers.pop(source, None)
+        self._proxy_progress.pop(source, None)
+        self._proxy_failures[source] = reason or '未知原因'
+        self.status_message.emit(
+            f"预览代理生成失败（已回退流畅档）：{Path(source).name} — "
+            f"{self._proxy_failures[source]}")
+        self._update_proxy_indicator()
+
+    def _schedule_proxy_switch(self, source: str) -> bool:
+        """代理生成完成 → 立即异步切到代理源（播放中也不等暂停）。
+
+        预览的完整顺序与需求一致：打开素材先用 mpv 硬解 + vf 实时降到 720p
+        直接播 → 后台静默生成 720p 代理 → 代理就绪后切到代理；导出仍用原片。
+        """
+        clip = self._current_clip()
+        if clip is None or clip.source != source:
+            return False
+        proxy = self._proxy_paths.get(source)
+        if not proxy or not Path(proxy).is_file():
+            return False
+        if self._pipeline is None or self._pipeline.closed:
+            return False
+        if self._pipeline_source == proxy:
+            return True
+        return self._switch_preview_to_proxy(source, proxy)
+
+    def _switch_preview_to_proxy(self, source: str, proxy: str) -> bool:
+        clip = self._current_clip()
+        if (clip is None or clip.source != source
+                or self._pipeline is None or self._pipeline.closed):
+            return False
+        was_playing = not self._pipeline.paused
+        try:
+            position = min(max(0.0, float(self._pipeline.time_pos or 0.0)),
+                           clip.span)
+        except (TypeError, ValueError):
+            position = 0.0
+        if not self._pipeline.open(proxy):
+            self._proxy_failures[source] = "代理文件无法加载"
+            self.status_message.emit("预览代理加载失败，继续使用原片")
+            self._open_pipeline_source(clip.source)
+            if was_playing:
+                self._pipeline.set_paused(False)
+                self._play_timer.start()
+            return False
+        self._pipeline_source = proxy
+        self._pipeline.set_paused(True)
+        quality = self._effective_preview_quality()
+        self._pipeline.apply_quality(quality)
+        preview_model = self._preview_model_for_source(clip, proxy)
+        self._pipeline.apply_model(
+            preview_model,
+            max(320, self.preview_surface.width()),
+            max(180, self.preview_surface.height()),
+            quality=quality)
+        self._pipeline.set_ab_loop(self._model.start,
+                                   self._model.end if self._model.end is not None
+                                   else clip.duration)
+        self._pipeline.seek(position, exact=True)
+        if was_playing:
+            # 切换源不打断播放：保留原播放状态与进度，继续用代理播
+            self._pipeline.set_paused(False)
+            self._play_timer.start()
+            self.btn_play.setText("暂停")
+        else:
+            self._pipeline.set_paused(True)
+            self._play_timer.stop()
+            self.btn_play.setText("播放")
+        offset = self._clip_offset(max(0, self._selected))
+        self.timeline.set_playhead(offset + position)
+        self.label_time.setText(format_timecode(offset + position))
+        self.status_message.emit("已切换到 720p 预览代理（导出仍用原片）")
+        self._update_proxy_indicator()
+        return True
+
+    def _cancel_proxy_workers(self):
+        """取消所有后台代理生成（切档 / 清空序列 / 页面关闭时）。"""
+        workers = list(self._proxy_workers.values())
+        self._proxy_workers.clear()
+        for worker in workers:
+            try:
+                worker.cancel()
+                worker.wait(2000)
+            except RuntimeError:
+                pass
+            try:
+                worker.deleteLater()
+            except RuntimeError:
+                pass
+        self._proxy_progress.clear()
+        self._update_proxy_indicator()
+
+    def _apply_preview_quality(self):
+        """设置页切换画质档后：应用 mpv 渲染档位并调整代理生成。"""
+        if self._preview_quality == preview_quality.QUALITY_SMART:
+            for clip in self._sequence.clips:
+                self._ensure_proxy_for_clip(clip)
+        else:
+            self._cancel_proxy_workers()
+        if self._pipeline is not None:
+            self._pipeline.apply_quality(self._effective_preview_quality())
+        self._schedule_preview()
+        self._update_proxy_indicator()
+
+    def _apply_proxy_cache_mode(self):
+        """应用代理缓存策略：off 清空并回退原片；lru 只做容量裁剪。"""
+        clip = self._current_clip()
+        if self._proxy_cache_mode == 'off':
+            self._cancel_proxy_workers()
+            self._proxy_paths.clear()
+            self._proxy_sizes.clear()
+            self._proxy_progress.clear()
+            if (clip is not None and self._pipeline_source
+                    and os.path.normcase(os.path.abspath(self._pipeline_source))
+                    != os.path.normcase(os.path.abspath(clip.source))):
+                self._open_pipeline_source(clip.source)
+            proxy_cache.clear()
+        else:
+            proxy_cache.prune_lru()
+        self._update_proxy_indicator()
+
+    def _update_proxy_indicator(self):
+        """预览卡底部代理进度条 / 状态文案（只显示当前选段）。"""
+        row = getattr(self, 'proxy_row', None)
+        if row is None:
+            return
+        clip = self._current_clip()
+        source = clip.source if clip is not None else ''
+        pct = self._proxy_progress.get(source) if source else None
+        if pct is not None and source in self._proxy_workers:
+            self.proxy_row.setVisible(True)
+            if pct < 0:
+                self.proxy_bar.setRange(0, 0)
+                self.proxy_label.setText(
+                    f"正在后台生成 720p 预览代理：{Path(source).name}")
+            else:
+                self.proxy_bar.setRange(0, 100)
+                self.proxy_bar.setValue(min(100, max(0, int(pct))))
+                self.proxy_label.setText(f"正在生成 720p 预览代理：{pct}%")
+        else:
+            self.proxy_row.setVisible(False)
 
     def _start_timeline_workers(self):
         if self._media_path:
@@ -1254,12 +1700,13 @@ class EditPage(QWidget):
                     model.end if model.end is not None else self._duration)
         finally:
             self._syncing = False
+        self._update_preview_aspect()
 
     def _on_picture_changed(self, *_args):
         if self._syncing:
             return
-        self._model = self._model.__class__(
-            start=self._model.start, end=self._model.end,
+        self._model = dataclass_replace(
+            self._model,
             crop_x=self.spin_crop_x.value(), crop_y=self.spin_crop_y.value(),
             crop_w=self.spin_crop_w.value() or None,
             crop_h=self.spin_crop_h.value() or None,
@@ -1270,6 +1717,7 @@ class EditPage(QWidget):
             height=self.spin_height.value() or None,
             fps=self.combo_fps.currentData(),
         )
+        self._update_preview_aspect()
         self._schedule_preview()
 
     def _on_start_edited(self):
@@ -1377,6 +1825,53 @@ class EditPage(QWidget):
     # ══════════════════════════════════════════════════════
     #  预览应用 / 播放
     # ══════════════════════════════════════════════════════
+    def _preview_frame_aspect(self) -> float:
+        """当前预览画面的显示宽高比（0 = 未知）。
+
+        顺序与 FFmpeg 滤镜链一致：源尺寸 → 裁剪 → 旋转；若用户同时填了
+        输出宽/高，则以输出宽高比为最终显示比例（scale=w:h 会按其输出）。
+        """
+        clip = self._current_clip()
+        if clip is None:
+            return 0.0
+        width = int(getattr(clip, 'width', 0) or 0)
+        height = int(getattr(clip, 'height', 0) or 0)
+        if width <= 0 or height <= 0:
+            info = self._pool_info.get(clip.source) or {}
+            try:
+                width = int(info.get('width') or 0)
+                height = int(info.get('height') or 0)
+            except (TypeError, ValueError):
+                width = height = 0
+        if width <= 0 or height <= 0:
+            return 0.0
+        crop = self._model.crop()
+        if crop:
+            width, height = int(crop[0]), int(crop[1])
+        if int(self._model.rotate or 0) in (90, 270):
+            width, height = height, width
+        try:
+            out_w = int(self._model.width or 0)
+            out_h = int(self._model.height or 0)
+        except (TypeError, ValueError):
+            out_w = out_h = 0
+        if out_w > 0 and out_h > 0:
+            width, height = out_w, out_h
+        if width <= 0 or height <= 0:
+            return 0.0
+        return width / height
+
+    def _update_preview_aspect(self) -> None:
+        """把当前显示比例同步给预览舞台（无视频时隐藏视频层）。"""
+        stage = getattr(self, 'preview_stage', None)
+        if stage is not None:
+            stage.set_frame_aspect(self._preview_frame_aspect())
+
+    def _on_preview_video_resized(self) -> None:
+        """视频层尺寸变化：预览滤镜的缩放上限要跟着重建（150ms 防抖）。"""
+        if self._pipeline is not None:
+            self._schedule_preview()
+
     def _schedule_preview(self):
         self._update_selection_label()
         self._update_stream_copy_hint()
@@ -1388,12 +1883,19 @@ class EditPage(QWidget):
         if self._pipeline is None:
             return
         clip = self._current_clip()
-        if clip is not None and self._pipeline_source != clip.source:
-            if not self._open_pipeline_source(clip.source):
+        desired_source = (self._preview_source_for(clip) if clip is not None
+                          else self._media_path)
+        if desired_source and self._pipeline_source != desired_source:
+            if not self._open_pipeline_source(desired_source):
                 return
+        quality = self._effective_preview_quality()
+        self._pipeline.apply_quality(quality)
+        preview_model = self._preview_model_for_source(
+            clip, self._pipeline_source)
         width = max(320, self.preview_surface.width())
         height = max(180, self.preview_surface.height())
-        if not self._pipeline.apply_model(self._model, width, height) and force:
+        if not self._pipeline.apply_model(
+                preview_model, width, height, quality=quality) and force:
             self.status_message.emit("预览参数应用失败（不影响导出）")
         self._pipeline.set_ab_loop(self._model.start,
                                    self._model.end if self._model.end is not None
@@ -1410,13 +1912,16 @@ class EditPage(QWidget):
                 self.timeline.set_playhead(offset + self._model.start)
                 self.label_time.setText(
                     format_timecode(offset + self._model.start))
+        if clip is not None:
+            self._ensure_proxy_for_clip(clip)
+        self._update_proxy_indicator()
 
     def _toggle_play(self):
         if self._pipeline is None:
             return
         clip = self._current_clip()
         if clip is not None:
-            self._open_pipeline_source(clip.source)
+            self._open_pipeline_source(self._preview_source_for(clip))
         self._pipeline.toggle_pause()
         offset = self._clip_offset(max(0, self._selected))
         if self._pipeline.paused:
@@ -1442,7 +1947,8 @@ class EditPage(QWidget):
             # 跨段：自动切到下一段继续播放
             self._select_sequence_clip(self._selected + 1)
             next_clip = self._current_clip()
-            if next_clip is not None and self._open_pipeline_source(next_clip.source):
+            if next_clip is not None and self._open_pipeline_source(
+                    self._preview_source_for(next_clip)):
                 self._pipeline.set_paused(False)
                 self._pipeline.seek(next_clip.start, exact=True)
                 self._play_timer.start()
@@ -1470,7 +1976,14 @@ class EditPage(QWidget):
         self.timeline.set_playhead(global_time)
         self.label_time.setText(format_timecode(global_time))
         if self._pipeline is not None:
-            if self._pipeline_source != clip.source:
+            proxy = self._proxy_paths.get(clip.source)
+            same_clip = self._pipeline_source in (
+                clip.source, proxy) if proxy else self._pipeline_source == clip.source
+            if self._pipeline.paused:
+                desired = self._preview_source_for(clip)
+                if self._pipeline_source != desired:
+                    self._open_pipeline_source(desired)
+            elif not same_clip:
                 self._open_pipeline_source(clip.source)
             self._pipeline.seek(clip.start + local, exact=True)
             self._pipeline.set_ab_loop(clip.start, clip.end)
@@ -1500,6 +2013,9 @@ class EditPage(QWidget):
     def _set_preview_message(self, text: str):
         self.preview_placeholder.setText(text)
         self.preview_stack.setCurrentWidget(self.preview_placeholder)
+        stage = getattr(self, 'preview_stage', None)
+        if stage is not None:
+            stage.clear()
         for button in (self.btn_play, self.btn_step_back, self.btn_step_forward,
                        self.btn_set_start, self.btn_set_end):
             button.setEnabled(False)
@@ -1531,6 +2047,10 @@ class EditPage(QWidget):
         self._update_stream_copy_hint()
         self.spin_quality.setEnabled(not checked)
         self.check_gpu.setEnabled(not checked and self._gpu_available)
+        self.combo_rate_control.setEnabled(not checked)
+        self.check_lookahead.setEnabled(not checked)
+        self.spin_lookahead.setEnabled(
+            not checked and self.check_lookahead.isChecked())
 
     def _update_stream_copy_hint(self):
         if not self.check_stream_copy.isChecked():
@@ -1608,7 +2128,20 @@ class EditPage(QWidget):
             opts = merge_options(baseline, opts)
         opts.use_gpu = (self.check_gpu.isChecked() and self._gpu_available
                         and not opts.stream_copy)
+        opts.rate_control = self._rate_control_value()
+        opts.lookahead = self._lookahead_value()
         return opts
+
+    def _rate_control_value(self) -> Optional[str]:
+        value = self.combo_rate_control.currentData() if hasattr(
+            self, 'combo_rate_control') else None
+        return str(value) if value else None
+
+    def _lookahead_value(self) -> Optional[int]:
+        if not hasattr(self, 'check_lookahead'):
+            return None
+        return (self.spin_lookahead.value()
+                if self.check_lookahead.isChecked() else None)
 
     def _on_export(self):
         if not self._sequence.clips or self._selected < 0:
@@ -1653,7 +2186,9 @@ class EditPage(QWidget):
             sequence_model = dataclass_replace(self._model, start=0.0, end=None)
             plan = build_sequence_plan(
                 self._converter, self._sequence.clips, output, sequence_model,
-                quality=self.spin_quality.value(), use_gpu=use_gpu)
+                quality=self.spin_quality.value(), use_gpu=use_gpu,
+                rate_control=self._rate_control_value(),
+                lookahead=self._lookahead_value())
             if plan is None:
                 QMessageBox.warning(
                     self, "提示",
@@ -1668,7 +2203,10 @@ class EditPage(QWidget):
                 self._converter, clip.source, output, self._model,
                 source_duration=clip.duration,
                 quality=self.spin_quality.value(),
-                use_gpu=use_gpu, stream_copy=stream_copy)
+                use_gpu=use_gpu,
+                rate_control=self._rate_control_value(),
+                lookahead=self._lookahead_value(),
+                stream_copy=stream_copy)
             if plan is None:
                 QMessageBox.warning(self, "提示", "无法构建高级导出命令，请检查参数")
                 return
@@ -1787,7 +2325,9 @@ class EditPage(QWidget):
                 self._converter, self._sequence.clips, output,
                 dataclass_replace(self._model, start=0.0, end=None),
                 quality=self.spin_quality.value(),
-                use_gpu=(self.check_gpu.isChecked() and self._gpu_available))
+                use_gpu=(self.check_gpu.isChecked() and self._gpu_available),
+                rate_control=self._rate_control_value(),
+                lookahead=self._lookahead_value())
             cmd = plan.cmd if plan is not None else None
         elif self._needs_advanced_export():
             plan = build_export_plan(
@@ -1795,6 +2335,8 @@ class EditPage(QWidget):
                 source_duration=clip.duration,
                 quality=self.spin_quality.value(),
                 use_gpu=(self.check_gpu.isChecked() and self._gpu_available),
+                rate_control=self._rate_control_value(),
+                lookahead=self._lookahead_value(),
                 stream_copy=self.check_stream_copy.isChecked())
             cmd = plan.cmd if plan is not None else None
         else:
@@ -1942,6 +2484,9 @@ class EditPage(QWidget):
         self._play_timer.stop()
         self._stop_analysis()
         self._stop_preview_workers()
+        self._cancel_proxy_workers()
+        if self._proxy_cache_mode == 'off':
+            proxy_cache.clear()
         if self._worker is not None:
             self._converter.cleanup()
             self._stop_worker(self._worker, wait_ms=10000)

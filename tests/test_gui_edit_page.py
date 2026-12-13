@@ -20,12 +20,13 @@ from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QKeySequence, QShortcut  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
+from core import proxy_cache  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 from gui import anim  # noqa: E402
 from gui import design as D  # noqa: E402
 from gui.pages.edit_page import EditPage  # noqa: E402
 from gui.widgets.responsive import FieldRow  # noqa: E402
-from isolation import temp_data_root  # noqa: E402
+from isolation import DataRootIsolation, temp_data_root  # noqa: E402
 
 
 class _StubConverter:
@@ -140,7 +141,29 @@ class TestConstruction(_Base):
         self.assertFalse(self.page.check_gpu.isEnabled())
         self.page.set_gpu_available(True, 'RTX 4090', 'nvidia')
         self.assertTrue(self.page.check_gpu.isEnabled())
+        self.assertTrue(self.page.check_gpu.isChecked())
         self.assertIn('RTX 4090', self.page.check_gpu.toolTip())
+
+    def test_hardware_acceleration_switch_moved_to_settings(self):
+        self.assertTrue(self.page.check_gpu.isHidden())
+        self.page.set_gpu_available(True, 'RTX 4090', 'nvidia')
+        self.page.set_hardware_acceleration(False)
+        self.assertFalse(self.page.check_gpu.isChecked())
+        self.assertTrue(self.page.check_gpu.isHidden())
+        self.page.set_hardware_acceleration(True)
+        self.assertTrue(self.page.check_gpu.isChecked())
+
+    def test_default_output_dir_is_only_a_default(self):
+        self.page.set_default_output_dir(r'D:\out')
+        self.assertEqual(self.page.combo_output.currentText(), r'D:\out')
+        # 用户手动改过目录后，再改设置不能覆盖当前选择
+        self.page.combo_output.setCurrentText(r'D:\custom')
+        self.page.set_default_output_dir(r'D:\other')
+        self.assertEqual(self.page.combo_output.currentText(), r'D:\custom')
+        # 恢复默认（空）会清空目录选择
+        self.page.set_default_output_dir('')
+        self.assertEqual(self.page.combo_output.currentText(),
+                         '与源文件同目录')
 
 
 class TestMediaLoading(_Base):
@@ -251,6 +274,22 @@ class TestExport(_Base):
         self.page.check_stream_copy.setChecked(True)
         self.page._preview_timer.stop()
         self.assertTrue(self.page._build_export_options().stream_copy)
+
+    def test_rate_control_and_lookahead_feed_export_options(self):
+        self._load(30.0)
+        self._set_cuts(0.0, 10.0)
+        self.page.combo_rate_control.setCurrentIndex(
+            self.page.combo_rate_control.findData('cbr'))
+        self.page.check_lookahead.setChecked(True)
+        self.page.spin_lookahead.setValue(24)
+        opts = self.page._build_export_options()
+        self.assertEqual(opts.rate_control, 'cbr')
+        self.assertEqual(opts.lookahead, 24)
+        # 流复制时两个控件禁用，避免用户误以为会生效
+        self.page.check_stream_copy.setChecked(True)
+        self.assertFalse(self.page.combo_rate_control.isEnabled())
+        self.assertFalse(self.page.check_lookahead.isEnabled())
+        self.assertFalse(self.page.spin_lookahead.isEnabled())
 
     def test_stream_copy_rejects_non_keyframe_cut(self):
         self._load(30.0)
@@ -392,6 +431,44 @@ class TestMultiClip(_Base):
         self.assertAlmostEqual(self.page.timeline.duration, 15.0)
         self.assertEqual(self.page._selected, 1)
 
+    def test_preview_aspect_tracks_source_crop_rotation_and_output(self):
+        """预览舞台比例 = 源尺寸 → 裁剪 → 旋转 → 输出尺寸（消除黑边的依据）。"""
+        self._add_clip('wide.mp4', 10.0, width=1920, height=1080)
+        self.assertAlmostEqual(self.page._preview_frame_aspect(), 16 / 9)
+
+        # 裁剪 640×480 → 4:3
+        self.page.spin_crop_w.setValue(640)
+        self.page.spin_crop_h.setValue(480)
+        self.assertAlmostEqual(self.page._preview_frame_aspect(), 4 / 3)
+
+        # 再旋转 90°：显示比例取倒数
+        index = self.page.combo_rotate.findData(90)
+        self.page.combo_rotate.setCurrentIndex(index)
+        self.assertAlmostEqual(self.page._preview_frame_aspect(), 3 / 4)
+
+        # 输出宽高都指定时，最终按输出比例显示
+        self.page.spin_width.setValue(1280)
+        self.page.spin_height.setValue(720)
+        self.assertAlmostEqual(self.page._preview_frame_aspect(), 16 / 9)
+
+    def test_preview_stage_video_geometry_matches_aspect(self):
+        self._add_clip('wide.mp4', 10.0, width=1920, height=1080)
+        self.page.resize(1069, 760)
+        self.page.show()
+        QApplication.processEvents()
+        self.page.resize(1069, 760)
+        QApplication.processEvents()
+        stage = self.page.preview_stage
+        stage.resize(640, 360)
+        self.page._update_preview_aspect()
+        QApplication.processEvents()
+        self.assertAlmostEqual(stage.frame_aspect(), 16 / 9)
+        geometry = self.page.preview_surface.geometry()
+        self.assertGreater(geometry.width(), 0)
+        self.assertGreater(geometry.height(), 0)
+        self.assertAlmostEqual(geometry.width() / geometry.height(),
+                               16 / 9, delta=0.02)
+
     def test_import_fills_pool_without_timeline(self):
         worker = MagicMock(name='InfoWorker')
         with patch('gui.pages.edit_page.InfoWorker', return_value=worker):
@@ -473,6 +550,123 @@ class TestMultiClip(_Base):
         self.assertAlmostEqual(clip.end, 3.0)
         self.assertAlmostEqual(self.page.timeline.selection[1],
                               self.page._clip_offset(1) + 3.0)
+
+
+class TestPreviewQualityProxy(_Base):
+    """智能画质档的代理选择 / 裁剪坐标换算 / 缓存清理（不启动真实 FFmpeg）。"""
+
+    def setUp(self):
+        super().setUp()
+        # 代理缓存与测试数据隔离到临时目录；Worker 用 mock，避免真实 FFmpeg / 线程
+        self._isolation = DataRootIsolation()
+        self._isolation.start()
+        self.addCleanup(self._isolation.stop)
+        self._worker_patcher = patch(
+            'gui.pages.edit_page.ProxyWorker', return_value=MagicMock())
+        self.worker_cls = self._worker_patcher.start()
+        self.addCleanup(self._worker_patcher.stop)
+        self._cached_patcher = patch(
+            'gui.pages.edit_page.proxy_cache.is_cached', return_value=False)
+        self._cached_patcher.start()
+        self.addCleanup(self._cached_patcher.stop)
+
+    def _add_4k_clip(self, name: str = '4k.mp4'):
+        path = str(self.dir / name)
+        Path(path).write_bytes(b'x')
+        self.page._pool_info[path] = {
+            'valid': True, 'duration': 10.0, 'width': 3840, 'height': 2160,
+            'fps': 30.0, 'audio_codec': 'aac', 'bitrate': 40_000_000,
+        }
+        self.page.media_pool.add_paths([path])
+        self.assertTrue(self.page._append_clip(path))
+        return path
+
+    def _write_proxy(self, source: str):
+        cache_dir = proxy_cache.proxy_dir()
+        proxy = cache_dir / 'ready-proxy.mp4'
+        proxy.write_bytes(b'x')
+        self.page._proxy_paths[source] = str(proxy)
+        self.page._proxy_sizes[source] = (1280, 720)
+        return str(proxy)
+
+    def test_smart_quality_uses_proxy_only_when_ready(self):
+        source = self._add_4k_clip()
+        clip = self.page._current_clip()
+        self.assertEqual(self.page._preview_quality, 'smart')
+        self.assertEqual(self.page._preview_source_for(clip), source)
+        self._write_proxy(source)
+        self.assertEqual(self.page._preview_source_for(clip),
+                         self.page._proxy_paths[source])
+        self.page.set_preview_quality('smooth')
+        self.assertEqual(self.page._preview_source_for(clip), source)
+        self.assertEqual(self.page._effective_preview_quality(), 'smooth')
+        self.page.set_preview_quality('original')
+        self.assertEqual(self.page._effective_preview_quality(), 'original')
+
+    def test_proxy_crop_is_scaled_to_proxy_coordinates(self):
+        source = self._add_4k_clip()
+        clip = self.page._current_clip()
+        proxy = self._write_proxy(source)
+        self.page.spin_crop_x.setValue(200)
+        self.page.spin_crop_y.setValue(100)
+        self.page.spin_crop_w.setValue(1920)
+        self.page.spin_crop_h.setValue(1080)
+        model = self.page._preview_model_for_source(clip, proxy)
+        self.assertEqual(model.crop_w, 640)     # 1920 * 1280/3840
+        self.assertEqual(model.crop_h, 360)     # 1080 * 720/2160
+        self.assertEqual(model.crop_x, 67)      # 200 / 3 四舍五入
+        self.assertEqual(model.crop_y, 33)      # 100 / 3 四舍五入
+        # 原片预览不换算
+        original = self.page._preview_model_for_source(clip, source)
+        self.assertEqual(original.crop_w, 1920)
+
+    def test_smart_starts_proxy_worker_for_4k(self):
+        source = self._add_4k_clip()
+        self.assertIn(source, self.page._proxy_workers)
+        worker = self.page._proxy_workers[source]
+        self.assertIs(worker, self.worker_cls.return_value)
+        worker.start.assert_called_once()
+
+    def test_proxy_ready_registers_path_and_size(self):
+        source = self._add_4k_clip()
+        proxy = self._write_proxy(source)
+        self.page._proxy_paths.clear()
+        self.page._proxy_sizes.clear()
+        self.page._on_proxy_ready(source, proxy)
+        self.assertEqual(self.page._proxy_paths.get(source), proxy)
+        self.assertEqual(self.page._proxy_sizes.get(source), (1280, 720))
+
+    def test_cache_off_clears_proxy_paths(self):
+        source = self._add_4k_clip()
+        proxy = self._write_proxy(source)
+        self.assertTrue(Path(proxy).is_file())
+        self.page.set_proxy_cache_mode('off')
+        self.assertEqual(self.page._proxy_paths, {})
+        self.assertFalse(Path(proxy).is_file())
+
+    def test_proxy_ready_switches_immediately_while_playing(self):
+        """代理就绪即切源：正在播放也直接切，并保留播放状态。"""
+        source = self._add_4k_clip()
+        proxy = self._write_proxy(source)
+        pipeline = MagicMock(name='PreviewPipeline')
+        pipeline.closed = False
+        pipeline.paused = False
+        pipeline.time_pos = 2.0
+        pipeline.open.return_value = True
+        self.page._pipeline = pipeline
+        self.page._pipeline_source = source
+        try:
+            switched = self.page._schedule_proxy_switch(source)
+            self.assertTrue(switched)
+            self.assertEqual(self.page._pipeline_source, proxy)
+            pipeline.open.assert_called_once_with(proxy)
+            pipeline.set_paused.assert_any_call(False)
+            self.assertTrue(self.page._play_timer.isActive())
+            self.assertEqual(self.page.btn_play.text(), "暂停")
+        finally:
+            self.page._play_timer.stop()
+            self.page._pipeline = None
+            self.page._pipeline_source = ''
 
 
 class TestCleanup(_Base):

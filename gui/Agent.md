@@ -7,12 +7,13 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 | 路径 | 职责 |
 |---|---|
 | `main.py` | 入口：日志、`configure_application()`（Linux `desktopFileName`、非 Windows `Fusion` 风格、PNG/ico 图标）、主题与主窗口 |
-| `main_window.py` | 薄壳：侧栏 + `QStackedWidget`；**每页独立 `MediaConverter` 实例**（互不阻塞）；状态栏（`_status_label` + GPU badge + 版本）；响应式断点；Ctrl+1..5 |
+| `main_window.py` | 薄壳：侧栏 + `QStackedWidget`；**每页独立 `MediaConverter` 实例**（互不阻塞）；状态栏（`_status_label` + GPU badge + 版本）；响应式断点；Ctrl+1..5、`Ctrl+,` 设置、`F1` 关于；启动时把 `AppSettings` 统一应用到各页面（`_apply_startup_settings`） |
 | `pages/convert_page.py` | 自包含转换页（实例化 3 次：视频/图片/音频）：`PageHeader` → `QSplitter`（左：源文件/格式/输出位置；右：参数）→ 底部动作条（进度 + 预览命令 + 开始转换） |
-| `pages/edit_page.py` | 视频剪辑页（栈索引 3）：顶部 mpv 预览 + 参数栏，下半区「视频池（`gui/widgets/media_pool.py`）+ `TimelineView` 多段序列」双窗口：导入进池 → 双击 / 拖到时间轴 → 入出点与画面参数 → 导出；单段走 `ConvertWorker` / `build_export_plan`，多段走 `core/sequence_export.build_sequence_plan` + `EditExportWorker`（详见 `docs/agent-guides/video-editing.md`） |
-| `widgets/` | `sidebar` / `param_panel` / `form_helpers` / `progress_panel` / `file_drop` / `format_selector` / `history_table` / `card` / `responsive` / `media_pool`（视频池：多选导入 / 拖拽 MIME / 双击加入时间轴）/ `timeline`（QGraphicsView 多段时间轴：每段胶片条 + 段分隔 + 游标 + 入出点手柄 + 缩放 / 关键帧吸附 + 拖放插入）/ `edit_advanced`（速度/降噪/补帧/分析/字幕/水印/元数据/分段面板） |
+| `pages/edit_page.py` | 视频剪辑页（栈索引 3）：顶部 mpv 预览 + 参数栏，下半区「视频池（`gui/widgets/media_pool.py`）+ `TimelineView` 多段序列」双窗口：导入进池 → 双击 / 拖到时间轴 → 入出点与画面参数 → 导出；单段走 `ConvertWorker` / `build_export_plan`，多段走 `core/sequence_export.build_sequence_plan` + `EditExportWorker`；预览画质档位 / 720p 代理见 `docs/agent-guides/video-editing.md` |
+| `pages/settings_page.py` | 独立设置页（栈索引 5，非导航项）：外观 / 窗口 / 性能（GPU 硬件加速总开关 + 状态）/ 预览画质与代理缓存 / 文件与历史；只读写 `AppSettings` 并发信号 |
+| `widgets/` | `sidebar` / `param_panel` / `form_helpers` / `progress_panel` / `file_drop` / `format_selector` / `history_table` / `card` / `responsive` / `media_pool`（视频池：多选导入 / 拖拽 MIME / 双击加入时间轴）/ `preview_stage`（按显示比例摆放 mpv 视频层，消除黑边）/ `timeline`（QGraphicsView 多段时间轴：每段胶片条 + 段分隔 + 游标 + 入出点手柄 + 缩放 / 关键帧吸附 + 拖放插入）/ `edit_advanced`（速度/降噪/补帧/分析/字幕/水印/元数据/分段面板） |
 | `dialogs/` | 批量 / 媒体信息 / 关于 / 更新提醒 |
-| `workers/` | QThread 封装：转换、批量、GPU 检测、裁剪、信息、缩略图、安装 FFmpeg、更新；`edit_workers`（雪碧图 / 关键帧）、`analysis_worker`（`AnalysisWorker` 分析 / `StreamsWorker` 轨道列表）、`edit_export_worker`（高级导出） |
+| `workers/` | QThread 封装：转换、批量、GPU 检测、裁剪、信息、缩略图、安装 FFmpeg、更新；`edit_workers`（雪碧图 / 关键帧）、`analysis_worker`（`AnalysisWorker` 分析 / `StreamsWorker` 轨道列表）、`edit_export_worker`（高级导出）、`proxy_worker`（720p 预览代理生成 / 进度 / 取消） |
 | `theme.py` + `styles/material.qss` | 双主题 token + QSS 模板（`{token}` 占位） |
 | `design.py` | 布局数字唯一来源（间距 / 圆角 / 控件高度 / 断点 / 快捷键序列） |
 | `anim.py` | 动效唯一来源：WinUI 时长档位、cubic-bezier 缓动、页面刷新过渡、系统动画开关 |
@@ -28,7 +29,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 
 ## 线程与 worker 生命周期
 
-- 每个 `ConvertPage` 自己管 `_worker` / `_batch_worker` / `_crop_worker`；各页面 `MediaConverter` 独立。`EditPage` 也一样：`_worker`（导出）/ `_sprite_worker` / `_keyframe_worker` / `_info_worker` / `_analysis_worker` / `_streams_worker`，统一登记在 `_pending_workers` 里等待原生 `finished` 再释放，并额外持有 mpv 播放器（`_pipeline`）。
+- 每个 `ConvertPage` 自己管 `_worker` / `_batch_worker` / `_crop_worker`；各页面 `MediaConverter` 独立。`EditPage` 也一样：`_worker`（导出）/ `_sprite_worker` / `_keyframe_worker` / `_info_worker` / `_analysis_worker` / `_streams_worker` / `_proxy_workers`（720p 预览代理，可多段并行），统一登记在 `_pending_workers` 里等待原生 `finished` 再释放，并额外持有 mpv 播放器（`_pipeline`）。
 - **业务完成信号叫 `done`，不要覆盖 `QThread.finished`**（`MediaWorker` 已定义 `done(bool, str)`）：覆盖同名信号会把 `deleteLater` 挂到 `run()` 返回前发出的业务信号上，实测触发 `QThread: Destroyed while thread is still running` 并 abort。线程生命周期只用原生 `finished`。
 - 重新开始转换：断开旧 `done` → `converter.cleanup()` 杀 ffmpeg → `requestInterruption()` → `wait(10000)` → `self._worker = None`。
 - **结束后必须把 worker 置 None**（`_on_convert_done` / `_on_cancel` / `cleanup`），别只依赖 `deleteLater`；但处置顺序是先挂到 `_pending_workers`、等原生 `finished` 再 `deleteLater`。
@@ -45,12 +46,15 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 
 ## 导航 / 页面栈
 
-- 栈索引固定：`0-2` = 视频 / 图片 / 音频转换，`3` = **视频剪辑**（`_EDIT_INDEX`），`4` = 历史记录（`_HISTORY_INDEX`）。新增页面时同步 `main_window._connect_signals`（`status_message` / `conversion_done`）、`_apply_responsive`、`_toggle_theme`、`closeEvent` 清理与 `_any_conversion_running` / `_tray_output_dir` 的候选列表。
-- 侧栏 `NAV_ITEMS` 索引必须与栈索引一一对应（`SIDEBAR` 点击直接 `stack.setCurrentIndex`）；`_PAGE_ORDER` 只包含转换页，历史回放路由仍按 0-2。
+- 栈索引固定：`0-2` = 视频 / 图片 / 音频转换，`3` = **视频剪辑**（`_EDIT_INDEX`），`4` = 历史记录（`_HISTORY_INDEX`），`5` = **设置**（`SettingsPage`，不属于 `NAV_ITEMS`，由左下角「设置」/ `Ctrl+,` 打开并清空导航高亮）。新增页面时同步 `main_window._connect_signals`（`status_message` / `conversion_done`）、`_apply_responsive`、`_refresh_theme_ui`、`closeEvent` 清理与 `_any_conversion_running` / `_tray_output_dir` 的候选列表。
+- 侧栏 `NAV_ITEMS` 索引必须与栈索引一一对应（`SIDEBAR` 点击直接 `stack.setCurrentIndex`）；`_PAGE_ORDER` 只包含转换页，历史回放路由仍按 0-2。设置页不是导航项：`Sidebar.clear_active()` 清空高亮，点任意导航项回到普通页面。
 
 ## 视频剪辑页（libmpv 预览 + 多段序列）
 
 - 预览用 libmpv 嵌入 `QWidget.winId()`；`python-mpv` 是**可选运行库**：`core/preview_pipeline` 懒加载，缺 DLL 时 `PreviewPipeline.available()` 为 False，页面显示中文原因并保持「可编辑 / 可导出」。
+- **预览黑边**：`PreviewStage`（`gui/widgets/preview_stage.py`）按「源尺寸 → 裁剪 → 旋转 → 输出尺寸」算显示比例，只把 `preview_surface` 摆成该比例并居中；`_update_preview_aspect()` 在选段 / 画面参数变化时同步，`video_resized` 触发 vf 重建。不要把 `preview_surface` 直接塞进布局当满幅矩形。
+- **画质档位 / 代理**：四档 `original / standard / smooth / smart`（`core.preview_quality`）；`smart` 对 >1080p 素材先以 mpv 硬解 + vf 实时降到 720p 播放，同时启动 `ProxyWorker` 后台生成 720p 代理；代理就绪后**立即异步切源**（保留 `time-pos` / 播放状态），`_preview_source_for()` 决定预览用代理还是原片，`_preview_model_for_source()` 把源像素裁剪框换算到代理坐标；代理缓存由 `core.proxy_cache` 管理（`tmp/proxy`，LRU 2GB / 不缓存，设置页可清理），**导出永远用原片**。
+- **硬件加速总开关**：唯一入口是设置页「性能」（`AppSettings.hardware_acceleration`）；转换页 / 剪辑页 / 批量对话框不再显示 GPU 复选框（保留隐藏镜像 `check_gpu` 供历史回放与测试），MainWindow 启动与切换时通过 `set_hardware_acceleration()` 同步到所有页面。
 - **offscreen 环境禁止建播放器**：`winId()` 返回 1（非 HWND）。`EditPage._ensure_preview()` 先判断 `QApplication.platformName()` 与 `win_id <= 1`；`tests/test_gui_edit_page.py` 全部走降级路径。
 - 多段序列：`EditPage._sequence`（`core.sequence.Sequence`）是唯一序列状态；导入视频只进视频池（`MediaPool`，Ctrl+O 多选 / 拖文件进池），双击池条目或拖到时间轴才上轨（`open_file()` 外部入口仍直接加一段，兼容历史回放/主窗口）；入 / 出点按「当前选中段」的源内时间，预览跨段自动切源；`Delete` /「移除片段」删段，空轨道或未选段时提示先拖入。
 - 多段导出：`core/sequence_export.build_sequence_plan()` 多输入 + `concat` 滤镜统一分辨率 / 帧率 / 音轨（无音轨段补 `anullsrc`）；**多段不支持高级处理与流复制**，页面禁用对应控件并提示；目标尺寸 / 帧率取参数或第一段。
@@ -60,7 +64,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - 「高级处理」卡在 `gui/widgets/edit_advanced.py`：速度/降噪/补帧/响度/静音切除、分析按钮（黑场/静音/场景/音量/响度/自动修剪）、关键帧列表、音轨/字幕轨、烧录字幕、文字/图片/视频水印与画中画、元数据/封面/分段。面板只发 `changed` / `analysis_requested` / `keyframe_jump_requested`，不直接碰子进程。
 - 导出分支：单段时 `EditModel.has_advanced_effects()` 为真用 `core/export_plan.build_export_plan()` + `EditExportWorker`，否则走 `ConvertWorker`；多段时走 `core/sequence_export.build_sequence_plan()` + `EditExportWorker`。两条路径共用 `ProgressPanel` / 取消 / GPU 回退 / 历史记录。
 - 导出前必须做 `EditModel.validate()`（单段按当前段时长）与流复制关键帧校验（`converter.get_keyframes()`，仅单段流复制）；轨道为空 / 未选段时先提示从视频池拖入。
-- `cleanup()` 顺序：停计时器与线程 → `PreviewPipeline.close()`（`terminate()`）→ `cleanup_sprites()` 删 `tmp/sprites/`；`mpv.terminate()` 不可在 mpv 事件线程内调用。
+- `cleanup()` 顺序：停计时器 → 停预览/分析/代理 worker → `PreviewPipeline.close()`（`terminate()`）→ `cleanup_sprites()` 删 `tmp/sprites/`；缓存模式为「不缓存」时额外 `proxy_cache.clear()`；`mpv.terminate()` 不可在 mpv 事件线程内调用。
 
 ## 参数面板响应式（剪辑页 / 转换页）
 
@@ -101,7 +105,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 ## 常用约定
 
 - GPU 展示：`param_panel.set_gpu_status(status)` 接收 `GPUStatus`；不可用时禁用复选框并把原因写进 tooltip；`hardware_type` 支持 `nvidia/amd/intel/apple/vaapi`，编码器优先用 `status.encoder`。
-- GPU 高级参数：`combo_rate_control`（由 `core.options.RATE_CONTROLS` 生成）与 `check_lookahead` + `spin_lookahead`（0-`MAX_LOOKAHEAD`）在「编码设置 → 硬件加速」分组内；`get_options()` 写入 `ConvertOptions.rate_control/lookahead`，`apply_options()` 负责回放。
+- GPU 高级参数：转换页「编码设置 → 编码细节」、剪辑页「导出设置」与批量对话框都有 `combo_rate_control`（由 `core.options.RATE_CONTROLS` 生成）与 `check_lookahead` + `spin_lookahead`（0-`MAX_LOOKAHEAD`）；`get_options()` / 导出计划写入 `ConvertOptions.rate_control/lookahead`，`apply_options()` 负责回放。流复制时禁用。
 - **格式默认参数基线**：`convert_page._get_options(sel)` 会用 `core.options_builder.merge_options()` 把 `converter.get_default_opts(fmt, media_type)` 合并进来（界面值等于 `ConvertOptions()` 默认值时采用基线）。**智能压缩路径必须传 `with_baseline=False`**——它按目标大小自行反推码率，注入基线里的 `quality` 会和 `-b:v` 打架。新增第三条转换路径时同样要接这个合并，否则会重现「单文件页与批量页结果不一致」。
 - 参数预设：`param_panel` 顶部「参数预设」组（应用 / 保存 / 删除 / 导入 / 导出），走 `core.presets`；保存时带当前输出格式，应用后通过 `preset_applied` 信号让页面同步 `FormatSelector`。
 - 批量队列：`BatchDialog` 的「上移 / 下移」只在开始前调整提交顺序；「暂停 / 恢复」在运行中调用 `BatchWorker.pause()/resume()`，只阻止未开始任务，正在转换的任务继续完成。

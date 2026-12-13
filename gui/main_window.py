@@ -32,6 +32,7 @@ from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
 from gui.pages.convert_page import ConvertPage
 from gui.pages.edit_page import EditPage
+from gui.pages.settings_page import SettingsPage
 from gui.dialogs.about_dialog import AboutDialog
 from gui.dialogs.update_dialog import UpdateDialog
 from gui.workers.detect_worker import DetectWorker
@@ -119,6 +120,7 @@ class MainWindow(QMainWindow):
         self._session_skipped_versions = set()
         self._init_ui()
         self._connect_signals()
+        self._apply_startup_settings()
         self._install_shortcuts()
         self._setup_tray()
         self._start_gpu_detect()
@@ -161,6 +163,13 @@ class MainWindow(QMainWindow):
         self.history_table = HistoryTable(self._converters['video'].history)
         self.stack.addWidget(self.history_table)
 
+        # 设置页（独立页面，左下角「设置」入口；不属于导航项）
+        self.settings_page = SettingsPage(
+            self._app_settings, theme_mgr=self._theme_mgr,
+            history_manager=self._converters['video'].history)
+        self.stack.addWidget(self.settings_page)
+        self._settings_index = self.stack.indexOf(self.settings_page)
+
         main_layout.addWidget(self.sidebar, 0)
         main_layout.addWidget(self.stack, 1)
 
@@ -181,6 +190,7 @@ class MainWindow(QMainWindow):
     def _connect_signals(self):
         self.sidebar.page_changed.connect(self._on_page_changed)
         self.sidebar.theme_toggle_requested.connect(self._toggle_theme)
+        self.sidebar.settings_requested.connect(self._open_settings)
         self.sidebar.collapse_toggled.connect(self._on_collapse_toggled)
         self.sidebar.about_requested.connect(self._open_about)
         for mt, page in self.pages.items():
@@ -191,6 +201,23 @@ class MainWindow(QMainWindow):
         self.edit_page.conversion_done.connect(self.history_table.refresh)
         self.edit_page.conversion_done.connect(self._refresh_tray_menu)
         self.history_table.replay_requested.connect(self._on_replay)
+
+        # 设置页只发信号，应用动作由主窗口统一处理
+        self.settings_page.status_message.connect(self._set_status)
+        self.settings_page.theme_selected.connect(self._apply_theme_name)
+        self.settings_page.motion_changed.connect(self._apply_motion_mode)
+        self.settings_page.tray_setting_changed.connect(self._set_close_to_tray)
+        self.settings_page.hardware_acceleration_changed.connect(
+            self._apply_hardware_acceleration)
+        self.settings_page.preview_quality_changed.connect(
+            self._set_preview_quality)
+        self.settings_page.proxy_cache_mode_changed.connect(
+            self._set_proxy_cache_mode)
+        self.settings_page.default_output_dir_changed.connect(
+            self._apply_default_output_dir)
+        self.settings_page.history_limit_changed.connect(
+            self._apply_history_limit)
+        self.settings_page.history_cleared.connect(self.history_table.refresh)
 
     def _install_shortcuts(self):
         def bind(sequence: str, slot):
@@ -203,6 +230,7 @@ class MainWindow(QMainWindow):
         for i in range(len(_PAGE_ORDER) + 2):
             bind(f"Ctrl+{i + 1}", lambda idx=i: self.sidebar.set_active(idx))
         bind("F1", self._open_about)
+        bind("Ctrl+,", self._open_settings)
 
     # ── 状态栏 ──
     def _set_status(self, msg: str):
@@ -229,12 +257,96 @@ class MainWindow(QMainWindow):
         if not self._theme_mgr:
             return
         self._theme_mgr.toggle()
+        self._refresh_theme_ui()
+
+    def _apply_theme_name(self, name: str):
+        """设置页选择主题：真正加载并刷新所有页面（不重复 toggle）。"""
+        if not self._theme_mgr or name not in self._theme_mgr.THEMES:
+            return
+        if self._theme_mgr.current != name:
+            self._theme_mgr.load_theme(name)
+        self._refresh_theme_ui()
+
+    def _refresh_theme_ui(self):
         self.sidebar.refresh_icons()
         for page in self.pages.values():
             page.refresh_theme()
         self.edit_page.refresh_theme()
         self.history_table.refresh_theme()
         self._apply_tray_icons()      # 托盘菜单图标按新主题重新渲染
+        settings_page = getattr(self, 'settings_page', None)
+        if settings_page is not None and self._theme_mgr is not None:
+            settings_page.set_theme(self._theme_mgr.current)
+
+    # ══════════════════════════════════════════════════════
+    #  设置页 / 全局偏好
+    # ══════════════════════════════════════════════════════
+    def _apply_startup_settings(self):
+        """启动时把 history/settings.json 的偏好应用到各页面。"""
+        settings = self._app_settings
+        self._apply_motion_mode(settings.motion_mode)
+        self._apply_hardware_acceleration(settings.hardware_acceleration)
+        self._apply_default_output_dir(settings.default_output_dir)
+        self._apply_history_limit(settings.history_limit)
+        self._set_preview_quality(settings.preview_quality)
+        self._set_proxy_cache_mode(settings.proxy_cache_mode)
+        self.settings_page.refresh()
+
+    def _open_settings(self):
+        """打开独立设置页（不是导航项，进入时清空导航高亮）。"""
+        self.stack.setCurrentWidget(self.settings_page)
+        self.sidebar.clear_active()
+        self.settings_page.refresh()
+        if self.isVisible():
+            anim.page_enter(self.settings_page)
+
+    def _apply_motion_mode(self, mode: str):
+        """``system`` 跟随系统；``on`` / ``off`` 强制覆盖。"""
+        override = {'system': None, 'on': True, 'off': False}.get(mode, None)
+        anim.set_motion_enabled(override)
+
+    def _apply_hardware_acceleration(self, enabled: bool):
+        """设置页「硬件加速」总开关 → 所有转换页 / 剪辑页 / 批量入口。"""
+        enabled = bool(enabled)
+        for page in self.pages.values():
+            setter = getattr(page, 'set_hardware_acceleration', None)
+            if callable(setter):
+                setter(enabled)
+        setter = getattr(self.edit_page, 'set_hardware_acceleration', None)
+        if callable(setter):
+            setter(enabled)
+
+    def _set_preview_quality(self, quality: str):
+        setter = getattr(self.edit_page, 'set_preview_quality', None)
+        if callable(setter):
+            setter(quality)
+
+    def _set_proxy_cache_mode(self, mode: str):
+        setter = getattr(self.edit_page, 'set_proxy_cache_mode', None)
+        if callable(setter):
+            setter(mode)
+
+    def _apply_default_output_dir(self, directory: str):
+        for page in self.pages.values():
+            setter = getattr(page, 'set_default_output_dir', None)
+            if callable(setter):
+                setter(directory)
+        setter = getattr(self.edit_page, 'set_default_output_dir', None)
+        if callable(setter):
+            setter(directory)
+
+    def _apply_history_limit(self, limit: int):
+        seen = set()
+        for converter in self._converters.values():
+            history = getattr(converter, 'history', None)
+            if history is None or id(history) in seen:
+                continue
+            seen.add(id(history))
+            history.set_max_records(limit)
+        self.history_table.refresh()
+        settings_page = getattr(self, 'settings_page', None)
+        if settings_page is not None:
+            settings_page.refresh()
 
     # ── 响应式 ──
     def _on_collapse_toggled(self, collapsed: bool):
@@ -269,6 +381,10 @@ class MainWindow(QMainWindow):
         for page in self.pages.values():
             page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
         self.edit_page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
+        settings_page = getattr(self, 'settings_page', None)
+        if settings_page is not None:
+            settings_page.set_gpu_available(
+                bool(gpu_type), gpu_name, gpu_type)
         if gpu_type:
             self._set_status(f"GPU: {gpu_name}")
         else:
@@ -299,6 +415,9 @@ class MainWindow(QMainWindow):
         for page in self.pages.values():
             page.set_gpu_status(status)
         self.edit_page.set_gpu_status(status)
+        settings_page = getattr(self, 'settings_page', None)
+        if settings_page is not None:
+            settings_page.set_gpu_status(status)
 
         # 状态栏徽标：一行结论 + 多行建议
         vendor = _GPU_VENDOR_LABELS.get(hardware_type, hardware_type.upper())
@@ -478,7 +597,7 @@ class MainWindow(QMainWindow):
             pass
 
     def _set_close_to_tray(self, enabled: bool):
-        """「关于」里切换「关闭到托盘」后立即生效（不需要重启程序）。"""
+        """设置页切换「关闭到托盘」后立即生效（不需要重启程序）。"""
         self._app_settings.close_to_tray = bool(enabled)
         if enabled:
             self._setup_tray()
@@ -716,10 +835,8 @@ class MainWindow(QMainWindow):
             self._about_dialog = None
         dialog = AboutDialog(
             self, current_version=APP_VERSION,
-            build_info=self._build_info, settings=self._update_settings,
-            app_settings=self._app_settings)
+            build_info=self._build_info, settings=self._update_settings)
         dialog.update_details_requested.connect(self._show_update_dialog)
-        dialog.tray_setting_changed.connect(self._set_close_to_tray)
         dialog.finished.connect(lambda _=0, d=dialog: self._clear_about_dialog(d))
         self._about_dialog = dialog
         dialog.show()

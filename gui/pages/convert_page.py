@@ -75,6 +75,7 @@ class ConvertPage(QWidget):
         self._current_file = None
         self._file_info = {}
         self._gpu_status = None
+        self._hardware_acceleration = True
         self._worker = None
         self._crop_worker = None
         self._info_worker = None
@@ -305,6 +306,21 @@ class ConvertPage(QWidget):
         d = QFileDialog.getExistingDirectory(self, "选择输出目录")
         if d:
             self.combo_output.setCurrentText(d)
+
+    def set_default_output_dir(self, directory: str):
+        """应用设置页的「默认输出目录」。
+
+        只作默认值：用户已经在当前页手动改过目录时保留用户选择；留空表示
+        「与源文件同目录」。
+        """
+        target = (directory or '').strip()
+        previous = getattr(self, '_default_output_dir', '')
+        current = self.combo_output.currentText().strip()
+        self._default_output_dir = target
+        if target and current and current not in ('与源文件同目录', previous):
+            # 用户手动改过：不覆盖；清空默认目录（恢复默认）时仍然回到源目录
+            return
+        self.combo_output.setCurrentText(target or "与源文件同目录")
 
     def _update_output_preview(self):
         """输出路径预览：让用户在点「开始转换」前就知道文件会落到哪里。"""
@@ -669,8 +685,14 @@ class ConvertPage(QWidget):
             QMessageBox.warning(self, "提示", "当前有转换任务正在进行，请等待完成或取消后再进行批量转换")
             return
         from gui.dialogs.batch_dialog import BatchDialog
-        dlg = BatchDialog(self._converter, self)
+        dlg = BatchDialog(self._converter, self,
+                          hardware_acceleration=self._hardware_acceleration)
         dlg.exec()
+
+    def set_hardware_acceleration(self, enabled: bool):
+        """应用设置页的全局硬件加速开关（页面不再提供 GPU 复选框）。"""
+        self._hardware_acceleration = bool(enabled)
+        self.param_panel.set_hardware_acceleration(enabled)
 
     def set_gpu_available(self, available: bool, gpu_name: str = '', gpu_type: str = ''):
         self.param_panel.set_gpu_available(available, gpu_name, gpu_type)

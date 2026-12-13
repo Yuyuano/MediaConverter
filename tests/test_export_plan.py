@@ -189,5 +189,32 @@ class TestSegment(unittest.TestCase):
         self.assertTrue(any('只对视频输出生效' in note for note in plan.notes))
 
 
+class TestGpuEncoderOptions(unittest.TestCase):
+    """剪辑导出透传硬件码率控制 / lookahead。"""
+
+    @staticmethod
+    def _gpu_plan(**kwargs):
+        converter = _StubConverter()
+        converter.gpu_type = 'nvidia'
+        converter.command_builder._mgr.gpu_type = 'nvidia'
+        output = 'C:/tmp/out.mp4'
+        plan = build_export_plan(
+            converter, 'C:/tmp/in.mp4', output,
+            EditModel(start=0, end=5, speed=2.0, width=1280, height=720, fps=30),
+            source_duration=10.0, quality=23, use_gpu=True, **kwargs)
+        assert plan is not None
+        return plan
+
+    def test_rate_control_and_lookahead_in_command(self):
+        cmd = self._gpu_plan(rate_control='cbr', lookahead=24).cmd
+        self.assertEqual(_value_after(cmd, '-rc'), 'cbr')
+        self.assertEqual(_value_after(cmd, '-rc-lookahead'), '24')
+
+    def test_no_rate_options_kept_default(self):
+        cmd = self._gpu_plan().cmd
+        self.assertNotIn('-rc', cmd)
+        self.assertNotIn('-rc-lookahead', cmd)
+
+
 if __name__ == '__main__':
     unittest.main()

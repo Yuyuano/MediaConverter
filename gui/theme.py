@@ -249,6 +249,8 @@ def _build_tokens(theme: str) -> Dict[str, str]:
         'type_icon_bg':         _blend(accent_default, card, 0.16),
         'drop_drag_bg':         _blend(accent_default, card, 0.14),
         'drop_selected_bg':     _blend(accent_default, card, 0.06),
+        # 视频画布：mpv 输出区域保持播放器黑底（不跟随明暗主题）
+        'preview_bg':           '#000000',
         # 布局用语义别名
         'sidebar_bg':           base,
         'statusbar_bg':         base,

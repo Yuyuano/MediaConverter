@@ -12,7 +12,7 @@ from PyQt6.QtWidgets import (
 from PyQt6.QtCore import Qt, pyqtSignal, QThread
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent
 
-from core.options import ConvertOptions
+from core.options import MAX_LOOKAHEAD, RATE_CONTROLS, ConvertOptions
 from core.converter import MediaConverter
 from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core.validators import validate_output_dir
@@ -26,6 +26,14 @@ _VIDEO_FORMATS = ["mp4", "avi", "mkv", "mov", "webm", "wmv", "gif"]
 _IMAGE_FORMATS = ["jpg", "png", "webp", "bmp"]
 _AUDIO_FORMATS = ["mp3", "wav", "aac", "flac", "ogg", "m4a"]
 _FORMATS_BY_TYPE = {'video': _VIDEO_FORMATS, 'image': _IMAGE_FORMATS, 'audio': _AUDIO_FORMATS}
+
+#: 码率控制模式 → 中文标签（仅硬件编码生效）
+_RATE_CONTROL_LABELS = {
+    'vbr': 'VBR（可变码率）',
+    'cbr': 'CBR（固定码率）',
+    'cq': 'CQ（恒定质量）',
+    'cqp': 'CQP（恒定 QP）',
+}
 
 #: Windows 文件名非法字符（含 NUL）
 _WINDOWS_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00]')
@@ -81,9 +89,11 @@ def _unique_path(path: str) -> str:
 
 class BatchDialog(QDialog):
 
-    def __init__(self, converter: MediaConverter, parent=None):
+    def __init__(self, converter: MediaConverter, parent=None, *,
+                 hardware_acceleration: bool = True):
         super().__init__(parent)
         self._converter = converter
+        self._hardware_acceleration = bool(hardware_acceleration)
         self._files = []
         self._worker = None
         self._pending_worker = None
@@ -185,14 +195,47 @@ class BatchDialog(QDialog):
         self.spin_workers.setMinimumWidth(72)
         row1.addWidget(self.spin_workers)
 
-        self.check_gpu = QCheckBox("GPU 加速")
+        self.check_gpu = QCheckBox("GPU 加速", self)
         self.check_gpu.setEnabled(bool(self._converter.gpu_type))
-        # 硬件编码可用时默认开启（用户仍可手动取消）
-        self.check_gpu.setChecked(bool(self._converter.gpu_type))
+        self.check_gpu.setChecked(bool(self._converter.gpu_type)
+                                  and self._hardware_acceleration)
+        self.check_gpu.setVisible(False)
         self._converter_gpu_type = self._converter.gpu_type
-        row1.addWidget(self.check_gpu)
+        gpu_hint = QLabel("GPU 加速由「设置 → 性能」统一控制")
+        gpu_hint.setObjectName("dialogHint")
+        row1.addWidget(gpu_hint)
         row1.addStretch()
         settings_layout.addLayout(row1)
+
+        row_encoder = QHBoxLayout()
+        row_encoder.setSpacing(D.SPACE_SM)
+        row_encoder.addWidget(QLabel("码率控制:"))
+        self.combo_rate_control = QComboBox()
+        self.combo_rate_control.addItem("自动（跟随质量 / 码率）", "")
+        for _value in RATE_CONTROLS:
+            self.combo_rate_control.addItem(
+                _RATE_CONTROL_LABELS.get(_value, _value.upper()), _value)
+        self.combo_rate_control.setToolTip(
+            "仅硬件编码生效；CBR / VBR 优先使用码率，其余使用质量值")
+        D.apply_control_height(self.combo_rate_control, D.H_INPUT)
+        self.combo_rate_control.setMinimumWidth(160)
+        row_encoder.addWidget(self.combo_rate_control)
+
+        self.check_lookahead = QCheckBox("启用 lookahead")
+        self.check_lookahead.setToolTip(
+            "硬件编码的前瞻帧数；软件 libx264 / libx265 同样支持")
+        self.spin_lookahead = QSpinBox()
+        self.spin_lookahead.setRange(0, MAX_LOOKAHEAD)
+        self.spin_lookahead.setValue(16)
+        self.spin_lookahead.setSuffix(" 帧")
+        self.spin_lookahead.setEnabled(False)
+        D.apply_control_height(self.spin_lookahead, D.H_INPUT)
+        self.spin_lookahead.setMinimumWidth(96)
+        self.check_lookahead.toggled.connect(self.spin_lookahead.setEnabled)
+        row_encoder.addWidget(self.check_lookahead)
+        row_encoder.addWidget(self.spin_lookahead)
+        row_encoder.addStretch()
+        settings_layout.addLayout(row_encoder)
 
         row2 = QHBoxLayout()
         row2.setSpacing(D.SPACE_SM)
@@ -439,6 +482,12 @@ class BatchDialog(QDialog):
                 continue
             base_opts = self._converter.get_default_opts(fmt, media_type)
             base_opts.use_gpu = self.check_gpu.isChecked() and bool(self._converter_gpu_type)
+            if media_type == 'video':
+                base_opts.rate_control = (
+                    self.combo_rate_control.currentData() or None)
+                base_opts.lookahead = (
+                    self.spin_lookahead.value()
+                    if self.check_lookahead.isChecked() else None)
 
             stem = self._render_template(template, p.stem, fmt, i + 1, str(p.parent))
             if output_dir_override:

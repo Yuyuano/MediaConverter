@@ -256,6 +256,19 @@ class TestOutputPathResolution(_ConvertPageTestBase):
         output = page._get_output_path(str(source), 'converted', 'MP4')
         self.assertEqual(_real(output), _real(self.dir / 'clip_converted.MP4'))
 
+    def test_default_output_dir_from_settings_is_only_default(self):
+        page = self._page()
+        target = str(self.dir / 'settings-out')
+        page.set_default_output_dir(target)
+        self.assertEqual(page.combo_output.currentText(), target)
+        # 用户手改后，再次应用设置不覆盖当前选择
+        page.combo_output.setCurrentText(str(self.dir / 'manual'))
+        page.set_default_output_dir(str(self.dir / 'other'))
+        self.assertEqual(page.combo_output.currentText(),
+                         str(self.dir / 'manual'))
+        page.set_default_output_dir('')
+        self.assertEqual(page.combo_output.currentText(), '与源文件同目录')
+
     def test_custom_directory_is_created(self):
         page = self._page()
         source = self._source_file()
@@ -816,8 +829,23 @@ class TestBatchPreview(_ConvertPageTestBase):
         page = self._page()
         with patch('gui.dialogs.batch_dialog.BatchDialog') as dialog_cls:
             page._open_batch()
-        dialog_cls.assert_called_once_with(self.converter, page)
+        dialog_cls.assert_called_once_with(
+            self.converter, page, hardware_acceleration=True)
         dialog_cls.return_value.exec.assert_called_once()
+
+    def test_batch_dialog_rate_control_and_lookahead(self):
+        from gui.dialogs.batch_dialog import BatchDialog
+        dialog = BatchDialog(self.converter, hardware_acceleration=False)
+        self.addCleanup(dialog.deleteLater)
+        self.assertFalse(dialog.check_gpu.isChecked())
+        self.assertEqual(dialog.combo_rate_control.currentData(), '')
+        values = [dialog.combo_rate_control.itemData(i)
+                  for i in range(dialog.combo_rate_control.count())]
+        for mode in ('vbr', 'cbr', 'cq', 'cqp'):
+            self.assertIn(mode, values)
+        self.assertFalse(dialog.spin_lookahead.isEnabled())
+        dialog.check_lookahead.setChecked(True)
+        self.assertTrue(dialog.spin_lookahead.isEnabled())
 
     def test_preview_without_file_warns(self):
         page = self._page()

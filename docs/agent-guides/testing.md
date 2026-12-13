@@ -21,12 +21,12 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 | `test_updater.py` | 版本比较、资产选择、下载、**SHA256 校验（fail-closed / 缓存复核 / zip-slip）**、更新器脚本、非 Windows 降级 |
 | `test_paths.py` / `test_platform_compat.py` | 只读安装回落、兼容层 API 与三平台分支 |
 | `test_gui_platform.py` / `test_param_panel.py` / `test_form_helpers.py` / `test_options_builder.py` / `test_gui_no_flash_windows.py` / `test_gui_update_dialogs.py` / `test_workers.py` / `test_anim.py` / `test_winui_spec.py` / `test_gui_menu_style.py` / `test_app_settings.py` / `test_gui_install_worker.py` | GUI 控件、通用表单件、格式基线合并、平台行为、闪窗回归、更新对话框、worker、动效规范、菜单样式、托盘偏好 |
-| `test_gui_main_window.py` / `test_gui_convert_page.py` | 主窗口装配（折叠 / 响应式 / GPU 徽章 / 更新与安装流程 / 快捷键 / 回放 / 关闭清理）与转换页行为（格式联动 / 参数合并 / 预览 / 开始与取消 / 批量入口），全部 offscreen + 替身化外部依赖 |
-| `test_gui_edit_page.py` / `test_edit_model.py` / `test_export_plan.py` / `test_analysis.py` / `test_preview_pipeline.py` / `test_sprites.py` / `test_timeline.py` / `test_edit_workers_extra.py` / `test_responsive.py` | 视频剪辑：EditModel / 高级导出编排 / 分析解析 / libmpv 降级 / 雪碧图（关键帧采样 `TestKeyframeSampling`、`SpriteIndex.times`）/ 时间轴 Filmstrip（`TestTimelineFilmstrip` / `TestTimelineSequence`）/ 响应式布局（`TestResponsiveLayout`）/ 多段页面行为（`TestMultiClip`）；预览与 libmpv 全部 mock 或走降级，不需要真实运行库 |
+| `test_gui_main_window.py` / `test_gui_convert_page.py` | 主窗口装配（折叠 / 响应式 / GPU 徽章 / 更新与安装流程 / 快捷键 / 回放 / 关闭清理 / 设置页入口与偏好应用）与转换页行为（格式联动 / 参数合并 / 预览 / 开始与取消 / 批量入口 / 默认输出目录），全部 offscreen + 替身化外部依赖 |
+| `test_gui_edit_page.py` / `test_edit_model.py` / `test_export_plan.py` / `test_analysis.py` / `test_preview_pipeline.py` / `test_preview_quality.py` / `test_preview_stage.py` / `test_proxy.py` / `test_sprites.py` / `test_timeline.py` / `test_edit_workers_extra.py` / `test_responsive.py` / `test_settings_page.py` | 视频剪辑：EditModel / 高级导出编排 / 分析解析 / libmpv 降级 + 画质档位 / 预览舞台比例（黑边回归）/ 720p 代理命令与缓存 + `ProxyWorker` / 雪碧图（关键帧采样 `TestKeyframeSampling`、`SpriteIndex.times`）/ 时间轴 Filmstrip（`TestTimelineFilmstrip` / `TestTimelineSequence`）/ 响应式布局（`TestResponsiveLayout`）/ 多段页面行为（`TestMultiClip`）/ 智能代理选择与裁剪坐标换算（`TestPreviewQualityProxy`）；预览与 libmpv 全部 mock 或走降级，不需要真实运行库 |
 | `test_media_pool.py` / `test_sequence.py` / `test_sequence_export.py` | 视频池（去重 / 两行条目 / MIME 拖拽 / 空状态 / 宽度约束）、多段序列模型（`locate` 段边界归后一段、增删移、校验）、多段导出命令形状（逐段 `-ss`/`-t`、`concat`、无音轨补 `anullsrc`、元数据 / 分段、高级参数忽略、VAAPI 上传） |
 | `test_mpv_smoke_script.py` / `test_review_2026_12_12.py` | `scripts/mpv_smoke.py` 的「无运行库 → SKIP 返回 0」契约；2026-12-12 剪辑实测回归（帧精确导出、滤镜同源等） |
 | `test_tui_app.py` / `test_tui_worker.py` / `test_tui_layers.py` / `test_tui_i18n.py` / `test_tui_update.py` / `test_tui_log_bridge.py` | TUI 分层、线程约束、布局回归、双语文案、更新降级、日志闸门引用计数 |
-| `test_build_ui.py` / `test_pack_release.py` / `test_build_installer.py` | 打包参数、归档命名、Inno 参数、shell 脚本静态契约（AppImage / dmg 的 shebang、`set -euo pipefail`、LF、`${VAR}`、版本号来源）、`.iss`/`.isl` 的 BOM / AppId / 权限 / 语言文件契约 |
+| `test_build_ui.py` / `test_fetch_libmpv.py` / `test_pack_release.py` / `test_build_installer.py` | 打包参数（GUI Slim/Full 都内置 libmpv、TUI 不内置、许可证随包）、libmpv 下载脚本（固定 URL/SHA256、7z 解压、失败清理，不联网）、归档命名、Inno 参数、shell 脚本静态契约（AppImage / dmg 的 shebang、`set -euo pipefail`、LF、`${VAR}`、版本号来源）、`.iss`/`.isl` 的 BOM / AppId / 权限 / 语言文件契约 |
 | `test_imports.py` | 全模块导入冒烟（结构改动的第一道闸） |
 | `test_e2e_smoke.py` | `scripts/e2e_smoke.py` 的可导入性与"无 FFmpeg 时优雅退出"（真实转换不在 CI 跑） |
 | `test_agents_docs.py` / `test_release_notes.py` | 根 AGENTS.md 行数/章节/链接、Release 说明生成规则（由 `.github/workflows/docs.yml` 在文档变更时必跑） |
@@ -51,7 +51,7 @@ CI 没有 ffmpeg，所以它不进流水线；发版前或换 FFmpeg 大版本�
 .venv\Scripts\python scripts\mpv_smoke.py --lib-dir libmpv # 有运行库时跑真实播放冒烟
 ```
 
-`tests/test_mpv_smoke_script.py` 只覆盖参数解析与降级契约；真实 libmpv 只在开发机手动跑，CI 未接入（打包现状见 `docs/agent-guides/video-editing.md`）。
+`tests/test_mpv_smoke_script.py` 只覆盖参数解析与降级契约；真实 libmpv 只在开发机手动跑。Windows GUI 发布包由 `scripts/fetch_libmpv.py` 在 release workflow 内置运行库（见 `docs/agent-guides/video-editing.md` / `build-and-release.md`）。
 
 ## 平台夹具（tests/platform_fixtures.py）
 
@@ -136,8 +136,7 @@ TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施
 - 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
   把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
 
-**耗时预算**：全量 `unittest discover tests` 本机约 60s（以 `unittest discover` 输出为准，当前 1400+ 个用例）；超过 ~120s 视为回归，
-先看是不是有人又在 TUI 用例里逐用例新建 App 或加固定睡眠。
+**耗时预算**：全量 `unittest discover tests` 当前 **1700+ 个用例**，Windows 本机约 4–10 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
 
 ## 跨平台验证（已删除 POSIX 模拟层）
 
