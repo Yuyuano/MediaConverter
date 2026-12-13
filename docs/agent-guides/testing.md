@@ -53,6 +53,18 @@ CI 没有 ffmpeg，所以它不进流水线；发版前或换 FFmpeg 大版本�
 
 `tests/test_mpv_smoke_script.py` 只覆盖参数解析与降级契约；真实 libmpv 只在开发机手动跑。Windows GUI 发布包由 `scripts/fetch_libmpv.py` 在 release workflow 内置运行库（见 `docs/agent-guides/video-editing.md` / `build-and-release.md`）。
 
+## 真实窗口截图 / UI 冒烟（开发机，非 CI）
+
+需要桌面会话和 `tmp/demo/` 下的样片；输出都在 `tmp/inspect/`，不要提交：
+
+| 脚本 | 用途 |
+|---|---|
+| `python scripts/capture_screenshot.py` | 重新生成 README 的 `docs/screenshots/gui-edit.png`；抓**窗口客户区**（不含标题栏 / 边框 / 阴影），避免 Win11 圆角窗口左侧黑边 |
+| `python scripts/verify_features.py` | 设置页截图、2.39:1 预览比例、智能代理「播放中立即切源」真实窗口验证 |
+| `python scripts/check_flash.py` | 启动闪窗审计：构造 `MainWindow` 时 hook `QWidget.show/setVisible`，列出无父控件被显示的次数（应为 0） |
+| `python scripts/check_convert.py` / `python scripts/check_edit_export.py` | 转换页「编码细节」/ 剪辑页导出设置（码率控制 / lookahead）UI 截图检查 |
+| `python scripts/probe_edit.py` / `python scripts/probe_pool_layout.py` | 参数栏最小宽度 / 视频池省略号布局探针（offscreen） |
+
 ## 平台夹具（tests/platform_fixtures.py）
 
 产品代码在**运行期**读 `core.platform_compat`，所以测试 patch 模块属性即可在任意主机上复现三条分支：
