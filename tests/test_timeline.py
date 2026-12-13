@@ -6,9 +6,11 @@ from pathlib import Path
 
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
-from PyQt6.QtCore import QRectF  # noqa: E402
-from PyQt6.QtGui import QPalette  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QGraphicsView  # noqa: E402
+from unittest.mock import patch  # noqa: E402
+
+from PyQt6.QtCore import QPoint, QPointF, QRectF  # noqa: E402
+from PyQt6.QtGui import QContextMenuEvent, QPalette  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QGraphicsView, QMenu  # noqa: E402
 
 from core.sprites import SpriteIndex  # noqa: E402
 from gui import design as D  # noqa: E402
@@ -237,6 +239,51 @@ class TestTimelineSequence(_Base):
         self.view.set_px_per_sec(20.0)
         self.assertEqual(self.view._clip_at(self.view.time_to_x(1.0)), 0)
         self.assertEqual(self.view._clip_at(self.view.time_to_x(11.0)), 1)
+        # 第一段后半段仍属于第一段（不能按段中点/边界归后一段误判）
+        self.assertEqual(self.view._clip_at(self.view.time_to_x(5.5)), 0)
+        self.assertEqual(self.view._clip_at(self.view.time_to_x(9.99)), 0)
+        self.assertEqual(self.view._clip_at(self.view.time_to_x(10.0)), 1)
+        # 超出序列：左侧第一段、右侧最后一段
+        self.assertEqual(self.view._clip_at(self.view.time_to_x(-3.0)), 0)
+        self.assertEqual(self.view._clip_at(self.view.time_to_x(999.0)), 1)
+
+    def test_context_menu_deletes_clip(self):
+        self.view.set_sequence(self._clips(), selected=0)
+        captured = []
+        self.view.clip_delete_requested.connect(captured.append)
+        menu = self.view.build_clip_menu(1)
+        action = next(item for item in menu.actions()
+                      if item.text() == '删除片段')
+        action.trigger()
+        self.assertEqual(captured, [1])
+
+    def test_context_menu_selects_clip_under_cursor(self):
+        self.view.set_sequence(self._clips(), selected=0)
+        self.view.set_px_per_sec(20.0)
+        self.view.resize(800, 140)
+        self.view.show()
+        QApplication.processEvents()
+        captured = []
+        self.view.clip_selected.connect(captured.append)
+        point = self.view.mapFromScene(
+            QPointF(self.view.time_to_x(13.0), 60.0))
+        event = QContextMenuEvent(
+            QContextMenuEvent.Reason.Mouse, point,
+            self.view.mapToGlobal(point))
+        with patch.object(QMenu, 'exec', return_value=None) as exec_menu:
+            self.view.contextMenuEvent(event)
+        self.assertTrue(exec_menu.called)
+        self.assertEqual(captured, [1])
+        self.assertEqual(self.view.selected_index, 1)
+
+    def test_context_menu_ignored_on_empty_timeline(self):
+        self.view.clear_sequence()
+        point = QPoint(200, 60)
+        event = QContextMenuEvent(QContextMenuEvent.Reason.Mouse, point,
+                                  self.view.mapToGlobal(point))
+        with patch.object(QMenu, 'exec', return_value=None) as exec_menu:
+            self.view.contextMenuEvent(event)
+        self.assertFalse(exec_menu.called)
 
     def test_trim_handle_emits_clip_trim_changed(self):
         self.view.set_sequence(self._clips(), selected=0)

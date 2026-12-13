@@ -216,10 +216,21 @@ class PreviewPipeline:
         return self._player
 
     # ── 播放控制 ────────────────────────────────────────
-    def open(self, path: str) -> bool:
-        """加载文件并保持暂停（由用户点播放）"""
+    def open(self, path: str, start: Optional[float] = None) -> bool:
+        """加载文件并保持暂停（由用户点播放）
+
+        Args:
+            path: 视频路径
+            start: 载入后立即定位到的源内秒数（``None`` = 从头）。mpv 的
+                ``loadfile`` 支持 per-file ``start`` 选项：异步加载还没完成时
+                发出的 ``seek`` 可能被丢弃（跨段点击时间轴实测会回到 0），
+                用它可以把定位和加载合成一次操作。
+        """
         def _open():
-            self._player.play(path)
+            if start is None:
+                self._player.play(path)
+            else:
+                self._player.loadfile(path, start=float(max(0.0, start)))
             return True
         return bool(self._call(_open, default=False))
 

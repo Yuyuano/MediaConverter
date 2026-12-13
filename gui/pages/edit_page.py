@@ -100,6 +100,14 @@ _KEYFRAME_TOLERANCE = 0.05
 #: 播放头轮询间隔（ms）——mpv 属性读取线程安全，60ms ≈ 16fps 的游标刷新
 _PLAYHEAD_POLL_MS = D.EDIT_PLAYHEAD_POLL_MS
 
+#: 跨段续接：距段尾多少秒内就切下一段。必须大于轮询间隔（60ms），
+#: 否则 ab-loop 在段尾回绕时轮询可能一次都采不到段尾位置（旧实现用 0.02s，
+#: 实测第一段播完会直接循环回开头、而不是续接第二段）。
+_PLAY_END_GUARD = 0.12
+
+#: ab-loop 回绕检测的倒退阈值（秒）：轮询错过段尾时用 time_pos 倒退兜底
+_PLAY_WRAP_GUARD = 0.35
+
 
 def _unique_path(path: str) -> str:
     """输出文件已存在时生成不冲突的 ``_1`` / ``_2`` 后缀（与转换页同语义）"""
@@ -196,6 +204,10 @@ class EditPage(QWidget):
         self._play_timer = QTimer(self)
         self._play_timer.setInterval(_PLAYHEAD_POLL_MS)
         self._play_timer.timeout.connect(self._on_play_tick)
+        #: 上一次轮询到的 time_pos（ab-loop 回绕检测用；None = 下一次重新定基准）
+        self._last_play_pos: Optional[float] = None
+        #: 切源后等新素材就绪：False 时不做段尾判定，避免拿旧源的残留时间误跳段
+        self._play_armed = True
         self._init_ui()
         self._connect_signals()
         self._install_shortcuts()
@@ -669,6 +681,7 @@ class EditPage(QWidget):
         self.timeline.clip_selected.connect(self._on_clip_selected)
         self.timeline.clip_trim_changed.connect(self._on_clip_trim_changed)
         self.timeline.clip_dropped.connect(self._on_clip_dropped)
+        self.timeline.clip_delete_requested.connect(self._remove_clip_at)
         self.progress_panel.cancel_requested.connect(self._on_cancel)
         self.slider_zoom.valueChanged.connect(self._on_zoom_slider)
         self.btn_zoom_fit.clicked.connect(self.timeline.fit_to_width)
@@ -885,6 +898,8 @@ class EditPage(QWidget):
         self._cancel_proxy_workers()
         self._sequence = Sequence()
         self._selected = -1
+        self._last_play_pos = None
+        self._play_armed = True
         self._duration = 0.0
         self._file_info = {}
         self._keyframes = []
@@ -1011,13 +1026,27 @@ class EditPage(QWidget):
         self._append_clip(os.path.abspath(source), index)
 
     def _on_clip_selected(self, index: int):
-        self._select_sequence_clip(index)
-        self._start_timeline_workers()
+        """时间轴选中某段（右键菜单 / 程序化选择）→ 走「切段 + 定位」
+
+        与鼠标点击共用 `_on_seek_requested`：切源用 `loadfile(start=...)`
+        定位，且播放中切换不会把播放悄悄暂停。
+        """
+        if not (0 <= index < len(self._sequence.clips)):
+            return
+        self._on_seek_requested(self._clip_offset(index))
 
     def _clip_offset(self, index: int) -> float:
         return sum(clip.span for clip in self._sequence.clips[:index])
 
-    def _select_sequence_clip(self, index: int):
+    def _select_sequence_clip(self, index: int,
+                              position: Optional[float] = None):
+        """选中第 ``index`` 段并同步预览 / 参数。
+
+        Args:
+            index: 段序号
+            position: 切到该段后预览要定位到的源内秒数（``None`` = 段入点）；
+                跨段点击时间轴时把「切源 + 定位」合并成一次 loadfile(start)
+        """
         clips = self._sequence.clips
         if not clips:
             self._selected = -1
@@ -1027,6 +1056,9 @@ class EditPage(QWidget):
         previous_source = self._media_path
         clip = clips[index]
         self._selected = index
+        # 切换选段后重新建立播放基准（避免上一段的 time_pos 被当成段尾）
+        self._last_play_pos = None
+        self._play_armed = True
         self._media_path = clip.source
         self._duration = clip.duration or self._duration
         self._file_info = self._pool_info.get(clip.source, {})
@@ -1043,7 +1075,8 @@ class EditPage(QWidget):
         self.btn_remove_clip.setEnabled(True)
         self._refresh_keyframes_for_selected()
         if self._pipeline is not None and not self._pipeline.closed:
-            self._open_pipeline_source(self._preview_source_for(clip))
+            self._open_pipeline_source(self._preview_source_for(clip),
+                                       position=position)
         # 「不缓存」模式：离开上一段后删除它的临时代理，避免长期占磁盘
         if (previous_source and previous_source != clip.source
                 and self._proxy_cache_mode == 'off'):
@@ -1085,14 +1118,29 @@ class EditPage(QWidget):
         self._update_export_preview()
 
     def _remove_selected_clip(self):
-        if not self._sequence.clips or self._selected < 0:
+        if self._selected < 0:
             return
-        removed = self._sequence.remove(self._selected)
+        self._remove_clip_at(self._selected)
+
+    def _remove_clip_at(self, index: int):
+        """移除第 ``index`` 段（时间轴右键菜单 / Delete 快捷键共用）"""
+        try:
+            position = int(index)
+        except (TypeError, ValueError):
+            return
+        clips = self._sequence.clips
+        if not clips or not (0 <= position < len(clips)):
+            return
+        self._stop_playback_for_edit()
+        removed = self._sequence.remove(position)
         if removed is None:
             return
         if self._sequence.clips:
-            self._selected = min(self._selected,
-                                 len(self._sequence.clips) - 1)
+            previous = self._selected
+            self._selected = (previous - 1 if position < previous
+                              else min(previous, len(self._sequence.clips) - 1))
+            self._selected = max(0, min(self._selected,
+                                        len(self._sequence.clips) - 1))
             self._select_sequence_clip(self._selected)
         else:
             self._selected = -1
@@ -1100,6 +1148,15 @@ class EditPage(QWidget):
         self._refresh_timeline()
         self._update_export_preview()
         self.status_message.emit(f"已移除片段: {Path(removed.source).name}")
+
+    def _stop_playback_for_edit(self):
+        """编辑序列（加段 / 删段）前停掉播放，并清空段尾判定基准"""
+        if self._pipeline is not None and not self._pipeline.closed:
+            self._pipeline.set_paused(True)
+        self._play_timer.stop()
+        self._last_play_pos = None
+        self._play_armed = True
+        self.btn_play.setText("播放")
 
     def _global_playhead(self) -> float:
         """当前播放游标的序列时间（选段内偏移 + 段起点）"""
@@ -1161,17 +1218,28 @@ class EditPage(QWidget):
         self._apply_preview(force=True)
         return True
 
-    def _open_pipeline_source(self, path: str) -> bool:
-        """预览切源：序列模式跨段播放时重新打开当前片段素材"""
+    def _open_pipeline_source(self, path: str,
+                              position: Optional[float] = None) -> bool:
+        """预览切源：序列模式跨段播放 / 点击其它段时重新打开素材
+
+        Args:
+            path: 预览源（原片或 720p 代理）
+            position: 载入后立即定位到的源内秒数（``None`` = 回到当前段入点）。
+                跨段点击时间轴时用 mpv ``loadfile`` 的 ``start`` 选项定位：
+                异步加载期间单独发的 ``seek`` 可能被丢弃，导致点击后画面停在
+                片段开头。
+        """
         if self._pipeline is None or self._pipeline.closed:
             return False
         if self._pipeline_source == path:
             return True
-        if not self._pipeline.open(path):
+        opened = (self._pipeline.open(path) if position is None
+                  else self._pipeline.open(path, start=position))
+        if not opened:
             return False
         self._pipeline_source = path
         self._pipeline.set_paused(True)
-        self._apply_preview(force=True)
+        self._apply_preview(force=True, position=position)
         return True
 
     # ── 720p 预览代理（智能画质档）────────────────────────
@@ -1419,6 +1487,9 @@ class EditPage(QWidget):
         offset = self._clip_offset(max(0, self._selected))
         self.timeline.set_playhead(offset + position)
         self.label_time.setText(format_timecode(offset + position))
+        # 切到代理 = 换了一个 mpv 源：重新建立段尾判定基准
+        self._last_play_pos = None
+        self._play_armed = not was_playing
         self.status_message.emit("已切换到 720p 预览代理（导出仍用原片）")
         self._update_proxy_indicator()
         return True
@@ -1877,7 +1948,16 @@ class EditPage(QWidget):
         self._update_stream_copy_hint()
         self._preview_timer.start()
 
-    def _apply_preview(self, force: bool = False):
+    def _apply_preview(self, force: bool = False,
+                       position: Optional[float] = None):
+        """把当前模型应用到 mpv。
+
+        Args:
+            force: 即使播放头仍在选区内也回到入点（切源 / 重建预览时用）
+            position: 源内定位秒数（``None`` = 当前段入点）；切源时与
+                ``_open_pipeline_source`` 的 ``start`` 选项配合，避免异步加载
+                期间 ``seek`` 丢失
+        """
         if self._duration <= 0:
             return
         if self._pipeline is None:
@@ -1903,15 +1983,17 @@ class EditPage(QWidget):
         offset = self._clip_offset(max(0, self._selected))
         if self._pipeline.paused:
             # 只在播放头不在选区内时才回到入点，避免调参数时画面反复跳走
-            position = self._pipeline.time_pos
+            current = self._pipeline.time_pos
             end = self._model.end
-            outside = position < self._model.start - 1e-6 or (
-                end is not None and position > end + 1e-6)
-            if outside or force:
-                self._pipeline.seek(self._model.start, exact=True)
-                self.timeline.set_playhead(offset + self._model.start)
+            outside = current < self._model.start - 1e-6 or (
+                end is not None and current > end + 1e-6)
+            if outside or force or position is not None:
+                target = (self._model.start if position is None
+                          else max(0.0, float(position)))
+                self._pipeline.seek(target, exact=True)
+                self.timeline.set_playhead(offset + target)
                 self.label_time.setText(
-                    format_timecode(offset + self._model.start))
+                    format_timecode(offset + target))
         if clip is not None:
             self._ensure_proxy_for_clip(clip)
         self._update_proxy_indicator()
@@ -1927,32 +2009,51 @@ class EditPage(QWidget):
         if self._pipeline.paused:
             self.btn_play.setText("播放")
             self._play_timer.stop()
+            self._last_play_pos = None
+            self._play_armed = True
             global_time = offset + min(max(0.0, self._pipeline.time_pos),
                                        clip.span if clip is not None else 0.0)
             self.timeline.set_playhead(global_time)
             self.label_time.setText(format_timecode(global_time))
         else:
             self.btn_play.setText("暂停")
+            # 从当前位置重新建立段尾判定基准，避免暂停期间拖动游标后误判
+            self._last_play_pos = None
+            self._play_armed = True
             self._play_timer.start()
 
     def _on_play_tick(self):
         clip = self._current_clip()
         if self._pipeline is None or clip is None:
             self._play_timer.stop()
+            self._last_play_pos = None
             return
         offset = self._clip_offset(self._selected)
         local = self._pipeline.time_pos
-        if (local >= clip.span - 0.02 and not self._pipeline.paused
-                and self._selected + 1 < len(self._sequence.clips)):
-            # 跨段：自动切到下一段继续播放
-            self._select_sequence_clip(self._selected + 1)
-            next_clip = self._current_clip()
-            if next_clip is not None and self._open_pipeline_source(
-                    self._preview_source_for(next_clip)):
-                self._pipeline.set_paused(False)
-                self._pipeline.seek(next_clip.start, exact=True)
-                self._play_timer.start()
-                return
+        playing = not self._pipeline.paused
+        last = self._last_play_pos
+        self._last_play_pos = local
+        if playing:
+            if not self._play_armed:
+                # 刚切到新素材：mpv 的 loadfile 是异步的，time_pos 可能还残留旧
+                # 素材的段尾值。等位置回到新段内再做段尾判定，避免连续跳段。
+                arm_limit = max(clip.start,
+                                clip.out_point - _PLAY_END_GUARD * 2.0)
+                if local <= arm_limit:
+                    self._play_armed = True
+                    # 刚武装的这一拍：last 还是切源前的旧 time_pos，不参与回绕判定
+                    last = None
+                else:
+                    self.timeline.set_playhead(offset)
+                    self.label_time.setText(format_timecode(offset))
+                    return
+            if self._reached_clip_end(clip, local, last):
+                if self._advance_to_next_clip():
+                    return
+        else:
+            # 暂停时不做段尾判定；恢复播放时由 _toggle_play 重新定基准
+            self._last_play_pos = None
+            self._play_armed = True
         global_time = offset + min(max(0.0, local), clip.span)
         self.timeline.set_playhead(global_time)
         self.label_time.setText(format_timecode(global_time))
@@ -1960,38 +2061,98 @@ class EditPage(QWidget):
             self._play_timer.stop()
             self.btn_play.setText("播放")
 
+    def _reached_clip_end(self, clip, local: float,
+                          last: Optional[float]) -> bool:
+        """播放位置是否已到当前段结尾。
+
+        两个判据：
+
+        * 提前量 ``_PLAY_END_GUARD``：ab-loop 到出点会立刻回绕，60ms 轮询
+          不能保证采到出点前的最后一帧，提前一点切段才不会直接循环回开头；
+        * ``time_pos`` 明显倒退：轮询错过提前量时，回绕本身作为兜底。
+
+        用源内出点 ``clip.out_point`` 而不是 ``clip.span``：入点不为 0 的片段
+        mpv 的 ``time_pos`` 从入点开始，直接和 span 比会提前跳段。
+        """
+        if local >= clip.out_point - _PLAY_END_GUARD:
+            return True
+        return last is not None and local < last - _PLAY_WRAP_GUARD
+
+    def _advance_to_next_clip(self) -> bool:
+        """当前段播完 → 切到下一段继续播放；已是最后一段返回 ``False``"""
+        next_index = self._selected + 1
+        if next_index >= len(self._sequence.clips):
+            return False
+        if self._pipeline is None or self._pipeline.closed:
+            return False
+        next_clip = self._sequence.clips[next_index]
+        # 与点击切换一致：切源 + 定位合并成 loadfile(start=...)
+        self._select_sequence_clip(next_index, position=next_clip.start)
+        self._start_timeline_workers()
+        if not self._open_pipeline_source(self._preview_source_for(next_clip)):
+            return False
+        self._pipeline.set_paused(False)
+        self._pipeline.seek(next_clip.start, exact=True)
+        # 同一素材的不同段切源是空操作，ab-loop 必须显式改到新段范围，
+        # 否则播到旧段出点会回绕（表现为又跳回上一段开头）。
+        self._pipeline.set_ab_loop(next_clip.start, next_clip.end)
+        # 新素材是异步加载的：先关掉段尾判定，等位置落回新段内再恢复
+        self._last_play_pos = None
+        self._play_armed = False
+        self._play_timer.start()
+        self.btn_play.setText("暂停")
+        return True
+
     def _on_seek_requested(self, seconds: float):
         """时间轴上的序列时间 → 选段 + 段内 seek（跨段自动切源）"""
         if not self._sequence.clips:
             return
+        was_playing = (self._pipeline is not None
+                       and not self._pipeline.closed
+                       and not self._pipeline.paused)
         index, local = self._sequence.locate(float(seconds))
+        if index < 0:
+            return
+        target = self._sequence.clips[index]
+        local = min(max(0.0, local), target.span)
+        seek_position = target.start + local
         if index != self._selected:
-            self._select_sequence_clip(index)
+            # 切段与定位一起做：loadfile(start=...) 保证异步加载后落在目标位置
+            self._select_sequence_clip(index, position=seek_position)
             self._start_timeline_workers()
         clip = self._current_clip()
         if clip is None:
             return
-        local = min(max(0.0, local), clip.span)
         global_time = self._clip_offset(index) + local
         self.timeline.set_playhead(global_time)
         self.label_time.setText(format_timecode(global_time))
         if self._pipeline is not None:
-            proxy = self._proxy_paths.get(clip.source)
-            same_clip = self._pipeline_source in (
-                clip.source, proxy) if proxy else self._pipeline_source == clip.source
-            if self._pipeline.paused:
-                desired = self._preview_source_for(clip)
-                if self._pipeline_source != desired:
-                    self._open_pipeline_source(desired)
-            elif not same_clip:
-                self._open_pipeline_source(clip.source)
-            self._pipeline.seek(clip.start + local, exact=True)
+            desired = self._preview_source_for(clip)
+            if self._pipeline_source != desired:
+                # 切源与定位合并成一次 loadfile(start=...)：异步加载期间单独
+                # 发的 seek 可能被丢掉（点击其它段会停在片段开头）
+                self._open_pipeline_source(desired,
+                                           position=seek_position)
+            else:
+                self._pipeline.seek(seek_position, exact=True)
             self._pipeline.set_ab_loop(clip.start, clip.end)
+            if was_playing:
+                # 切段 / 切源会临时暂停播放，seek 后恢复
+                self._pipeline.set_paused(False)
+                self._play_timer.start()
+                self.btn_play.setText("暂停")
+            else:
+                self._pipeline.set_paused(True)
+                self._play_timer.stop()
+                self.btn_play.setText("播放")
+            self._last_play_pos = None
+            self._play_armed = not was_playing
 
     def _frame_step(self, direction: int):
         if self._pipeline is None:
             return
         self._pipeline.frame_step(direction)
+        self._last_play_pos = None
         local = self._pipeline.time_pos
         offset = self._clip_offset(max(0, self._selected))
         clip = self._current_clip()
@@ -2435,6 +2596,8 @@ class EditPage(QWidget):
             self._pipeline.close()
             self._pipeline = None
         self._pipeline_source = ''
+        self._last_play_pos = None
+        self._play_armed = True
         self.preview_stack.setCurrentWidget(self.preview_placeholder)
 
     def _cleanup_sprites(self):

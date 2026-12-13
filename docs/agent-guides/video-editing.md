@@ -15,7 +15,7 @@
 | `core/sequence.py` | 多段序列模型：`SequenceClip`（`source` / `start` / `end` / 源 `width` / `height` / `fps` / `has_audio` / `audio_codec`，属性 `out_point` / `span` / `trimmed`，`as_dict()` / `from_dict()`）、`Sequence`（`total_duration` / `clip_start` / `locate`（段边界归后一段、末尾返回最后一段）/ `add` / `remove` / `move` / `validate`） |
 | `core/sequence_export.py` | 多段导出编排 `build_sequence_plan(converter, clips, output_file, model, *, quality=None, use_gpu=False)`：多输入 `-ss`/`-t` + 逐段 `scale=W:H:force_original_aspect_ratio=decrease` / `pad` / `setsar=1` / `fps` / `format=yuv420p` + 音频 `aformat` → `aresample` + `concat=n=N:v=1:a=1`；无音轨段补 `anullsrc`；目标尺寸 / 帧率取 `model` 或第一段；支持元数据与 `-f segment`；**多段不应用高级处理、不支持流复制**；VAAPI 链尾 `format=nv12,hwupload` |
 | `core/analysis.py` | 分析命令 + FFmpeg 日志解析（blackdetect / silencedetect / scdet / volumedetect / loudnorm JSON）+ `suggest_trim_bounds()` 自动修剪建议 + 中文报告 `summarize()`（纯逻辑，零子进程） |
-| `core/preview_pipeline.py` | `python-mpv` 懒加载 + `PreviewPipeline`：打开 / 播放暂停 / 精确 seek / 逐帧 / `ab-loop` 入出点循环 / 应用 vf / **应用画质档位（`apply_quality`）** / 读取 `time_pos`；缺 libmpv 抛 `PreviewUnavailable`（带中文说明）。支持程序目录 `libmpv/` 运行库（临时 patch `ctypes.util.find_library`，不改 PATH） |
+| `core/preview_pipeline.py` | `python-mpv` 懒加载 + `PreviewPipeline`：打开 / 播放暂停 / 精确 seek / 逐帧 / `ab-loop` 入出点循环 / 应用 vf / **应用画质档位（`apply_quality`）** / 读取 `time_pos`；`open(path, start=...)` 用 mpv `loadfile` 的 per-file `start` 选项把「异步加载 + 定位」合成一次（加载期间单独 `seek` 可能被丢弃）；缺 libmpv 抛 `PreviewUnavailable`（带中文说明）。支持程序目录 `libmpv/` 运行库（临时 patch `ctypes.util.find_library`，不改 PATH） |
 | `core/preview_quality.py` | 预览画质纯逻辑：`QUALITY_ORIGINAL/STANDARD/SMOOTH/SMART`、`normalize_quality()`、`smart_needs_proxy()`（>1080p / >20Mbps）、`preview_downscale_filter()`（mpv vf 720p 只缩不放）、`mpv_render_options()`（各档 scale/dscale/vd-lavc-fast/framedrop 等） |
 | `core/proxy.py` | 720p 预览代理：`smart_needs_proxy()` / `target_size()` / `build_proxy_command()`（H.264 CRF28、veryfast、`-threads 2`、`-g 48`、`-progress pipe:1`、无音轨 `-an`） |
 | `core/proxy_cache.py` | 代理缓存：`tmp_dir()/proxy`（与 `tmp/updates` 同根，**不走系统 %TEMP%**）、`cache_key()`（路径+mtime+size）、`proxy_path()`、`total_bytes()`、`touch()`、`remove()`、`clear()`、`prune_lru()`（上限 2GB，只删 proxy 目录内普通文件） |
@@ -25,7 +25,7 @@
 | `core/sprites.py` | 时间轴雪碧图：默认**关键帧快路径**（`ffprobe -skip_frame nokey` + `plan_keyframe_samples()` 抽稀 + `select` / `tile` + `-fps_mode passthrough`；`SpriteIndex.times` 记录每个 tile 实际时间、bisect 查询；关键帧 < 8 / 探测失败回退 `fps+scale+tile`）；`SpriteGenerator` 单条命令（可取消与临时目录清理）、`image_size()` 纯 Python JPEG 解析 |
 | `core/probe.py` | `get_keyframes()`：ffprobe `-skip_frame nokey` 拿 I 帧时间戳（缓存 50 条，与雪碧图 / 关键帧列表共用）；`get_streams()`：音轨 / 字幕轨列表（多轨选择） |
 | `gui/widgets/media_pool.py` | 视频池 `MediaPool`：添加 / 移除 / 清空、两行条目（文件名 + `时长 · 分辨率 · 状态`）、空状态提示、双击 `clip_activated(str)`、`files_added(list[str])`、`selection_changed(str)`；条目两行都用 `ElidedLabel`（文件名**中间省略**保留扩展名、信息行右省略），完整文件名 / 绝对路径 / 完整信息行在悬停提示里；拖拽输出 `application/x-mediaconverter-clip`（JSON：`source` / `duration`? / `width`? / `height`? / `fps`? / `has_audio`?）+ `text/uri-list`；`add_paths` / `set_clip_info` / `remove_selected` / `clear` / `paths` / `count` / `selected_path` |
-| `gui/widgets/timeline.py` | `QGraphicsView` 多段时间轴：每段胶片条 + 2px 段间分隔、刻度、播放游标、选中段描边 / 入出点手柄 / 段名 chip、滚轮缩放、Shift 吸附关键帧；拖放视频池条目按鼠标 x 计算插入序号；总时长 = Σ 段 `span`，最小缩放 0.2px/s；底部缩放滑条通过 `zoom_changed` / `fit_to_width()` 同步 |
+| `gui/widgets/timeline.py` | `QGraphicsView` 多段时间轴：每段胶片条 + 2px 段间分隔、刻度、播放游标、选中段描边 / 入出点手柄 / 段名 chip、滚轮缩放、Shift 吸附关键帧；拖放视频池条目按鼠标 x 计算插入序号；右键素材块弹出「删除片段」菜单（`clip_delete_requested(index)`）；`_clip_at()` 按**真实段区间**命中（边界归后一段，不能按段中点判断）；总时长 = Σ 段 `span`，最小缩放 0.2px/s；底部缩放滑条通过 `zoom_changed` / `fit_to_width()` 同步 |
 | `gui/widgets/edit_advanced.py` | 高级处理面板：速度/降噪/补帧/响度/静音、分析按钮、关键帧列表、音轨/字幕轨、烧录字幕、文字/图片/视频水印与画中画、元数据/封面/分段；只收集界面值并发信号 |
 | `gui/pages/edit_page.py` | 剪辑页：预览卡 + 参数栏 + 下半区「视频池 + 时间轴」双窗口 + 动作条；导入只进池，双击 / 拖入才上轨；单段导出走 `ConvertWorker` / `build_export_plan`，多段走 `build_sequence_plan` + `EditExportWorker` |
 | `gui/workers/edit_workers.py` | `SpriteWorker` / `KeyframeWorker`（QThread，可取消；共用 `converter.get_keyframes()` 缓存） |
@@ -40,8 +40,8 @@
 - **条目高度 / 垂直裁切（易踩坑）**：条目是 `setItemWidget` 的两行控件，QSS `QListWidget::item` 的 `padding` 会直接吃掉控件上下各 8px，导致两行文字上下被裁；`material.qss` 因此对 `#mediaPoolList::item` 显式 `padding: 0`，内边距 / 行距由 `_ClipItemWidget` 控制。行高 `sizeHint` 还要加 1px 给 QSS `border-bottom`（内容区 = 行高 − 1px）。回归测试 `tests/test_media_pool.py::TestItemVerticalLayout`。
 - **上轨**：双击池条目（`clip_activated` → 追加到序列末尾）或把条目拖到时间轴（`clip_dropped(source, index)`，按鼠标 x 计算插入序号）。`open_file()` 外部入口（主窗口 / 历史回放）仍直接加一段，保持兼容。
 - **序列状态**：`EditPage._sequence`（`core.sequence.Sequence`）是唯一序列事实来源；`locate(seconds)` 把时间轴时间映射为「第几段 + 段内时间」，**段边界归后一段**、超出末尾返回最后一段；总时长 = Σ `span`。
-- **编辑**：入 / 出点按「当前选中段」的源内时间；`Delete` /「移除片段」删除当前段；从视频池拖入可插入到任意段之间（`Sequence.move()` 仅模型能力，当前时间轴 UI 不支持拖动已有段重排）；空轨道提示「从左侧视频池把视频拖到这里」。
-- **预览**：跨段播放时自动切换 mpv 源（当前段结束 → 选中下一段继续）。
+- **编辑**：入 / 出点按「当前选中段」的源内时间；`Delete` /「移除片段」删除当前段；右键时间轴素材块弹出「删除片段」菜单（`clip_delete_requested` → `EditPage._remove_clip_at()`，删除前自动暂停播放并按删除位置修正选中段）；从视频池拖入可插入到任意段之间（`Sequence.move()` 仅模型能力，当前时间轴 UI 不支持拖动已有段重排）；空轨道提示「从左侧视频池把视频拖到这里」。
+- **预览**：跨段播放时自动切换 mpv 源（当前段结束 → 选中下一段继续）。段尾判定基于源内出点 `clip.out_point - _PLAY_END_GUARD`（0.12s；60ms 轮询必须留提前量，旧实现用 0.02s，`ab-loop` 在轮询采到段尾前就回绕，表现为第一段播完直接重播开头）；轮询错过时用 `time_pos` 明显倒退（`_PLAY_WRAP_GUARD`）兜底；切源后 `_play_armed=False`，等新素材 `time_pos` 落回段内再做段尾判定，避免旧源残留时间连续跳段。点击其它段走 `loadfile(start=...)` 一次完成「切源 + 定位」（页面 `_select_sequence_clip(index, position=...)`），异步加载期间单独 `seek` 会丢，表现为点击后画面停在片段开头。
 - **导出**：
   - 单段：走原 `ConvertWorker` / `core/export_plan.build_export_plan()`，支持高级处理与流复制（关键帧校验）；「码率控制 / lookahead」从剪辑页导出设置透传到 `ConvertOptions`。
   - 多段：`core/sequence_export.build_sequence_plan()` → `EditExportWorker`。每段一个输入（输入侧 `-ss`/`-t`），逐段统一画面（`scale` 等比 + `pad` 补边 + `setsar=1` + `fps` + `format=yuv420p`）与音频（有音轨取 `[k:a]`，无音轨补 `anullsrc`，`aformat` + `aresample`），末尾 `concat=n=N:v=1:a=1`；目标尺寸 / 帧率取 `EditModel`，缺失时取第一段；支持元数据与 `-f segment` 分段；GPU 编码沿用 `use_gpu`（NVENC / AMF / QSV，VAAPI 链尾 `format=nv12,hwupload`）；码率控制 / lookahead 同样透传。
@@ -86,7 +86,7 @@
 - 每帧显示宽度 = 轨道高度 × 源宽高比（`TimelineView.frame_width()` / `_clip_frame_width()`，下限 `gui.design.TIMELINE_MIN_FRAME_W`）；相邻帧首尾相接，右边缘多画 1px 由下一帧覆盖，**不画边框 / 分隔线**；刻度线只画在刻度尺内，不穿过缩略图；空轨道显示引导文案。
 - 取样时间为格子中心 → 帧数随缩放变化（同 DaVinci Resolve Filmstrip 语义）。总时长 = Σ 段 `span`；最小缩放 `design.TIMELINE_MIN_PX_PER_SEC = 0.2`（长序列「适应」也能整段可见），最大 `TIMELINE_MAX_PX_PER_SEC = 400`。
 - 缩略图渲染：时间轴时间 →（`Sequence.locate`）段内时间 → `SpriteIndex.tile_for_time()` 取雪碧图格子。
-- 时间轴只发信号（`seek_requested` / `range_changed` / `clip_selected` / `clip_trim_changed` / `clip_dropped` / `scrub_started/finished` / `zoom_changed`），页面负责写 `Sequence` / `EditModel`；回归测试 `tests/test_timeline.py::TestTimelineFilmstrip` / `TestTimelineSequence`。
+- 时间轴只发信号（`seek_requested` / `range_changed` / `clip_selected` / `clip_trim_changed` / `clip_dropped` / `clip_delete_requested` / `scrub_started/finished` / `zoom_changed`），页面负责写 `Sequence` / `EditModel`；点击素材块时**不单独发 `clip_selected`**，由 `seek_requested` 的接收方统一做「选中 + 切源 + 定位」（否则会先无定位地切一次源，第二次 seek 被异步加载吞掉）。回归测试 `tests/test_timeline.py::TestTimelineFilmstrip` / `TestTimelineSequence` / `tests/test_gui_edit_page.py::TestPlaybackSequence`。
 
 ### 缩略图生成（关键帧快路径）
 
@@ -169,6 +169,18 @@
    按清单合并的旧 demuxer 方案（它要求各段编码参数完全一致）。多段不支持流复制与
    高级处理（页面提前拦截），输出必须重编码；跳过输入校验（空序列 / 段时长非正 /
    非视频输出）返回 `None`，调用方负责提示。
+9. **跨段播放与点击定位**：时间轴命中必须按**真实段区间**（`_clip_at()`，边界归后
+   一段，与 `Sequence.locate` 一致），不能按段中点——否则第一段后半段会被判成第二
+   段，点击 seek 时错误切源、定位被异步加载丢掉。跨段切源一律用
+   `PreviewPipeline.open(path, start=...)`（mpv `loadfile` 的 per-file `start`）把
+   「加载 + 定位」合并，再补 `seek` 只作兜底；点击素材块时不要先单独发
+   `clip_selected`（页面会无定位地切一次源），由 `seek_requested` 统一做「选中 +
+   切源 + 定位」。段尾判定用 `clip.out_point - _PLAY_END_GUARD`（0.12s，必须大于
+   60ms 轮询间隔），并用 `_play_armed` 屏蔽切源后旧源的残留 `time_pos`；同一素材
+   的不同段切源是空操作，续接时必须显式把 `ab-loop` 改到下一段范围。回归测试
+   `tests/test_timeline.py::TestTimelineSequence` /
+   `tests/test_gui_edit_page.py::TestPlaybackSequence` /
+   `tests/test_preview_pipeline.py::TestPreviewPipeline::test_open_with_start_uses_loadfile_option`。
 
 ## 打包与运行库
 

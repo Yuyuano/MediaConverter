@@ -21,6 +21,7 @@ class _FakePlayer:
                                             'pause': True, 'idle_active': False})
         object.__setattr__(self, 'commands', [])
         object.__setattr__(self, 'played', [])
+        object.__setattr__(self, 'loaded', [])
         object.__setattr__(self, 'terminated', False)
         object.__setattr__(self, 'raise_on_get', None)
         object.__setattr__(self, 'raise_on_set', None)
@@ -57,6 +58,9 @@ class _FakePlayer:
     def play(self, path):
         self.played.append(path)
 
+    def loadfile(self, path, mode='replace', index=None, **options):
+        self.loaded.append((path, mode, index, options))
+
     def terminate(self):
         self.terminated = True
 
@@ -80,6 +84,13 @@ class TestPreviewPipeline(unittest.TestCase):
     def test_open_plays_file(self):
         self.assertTrue(self.pipeline.open('in.mp4'))
         self.assertEqual(self.player.played, ['in.mp4'])
+
+    def test_open_with_start_uses_loadfile_option(self):
+        """切源定位走 loadfile 的 start 选项（异步加载期间 seek 会丢）。"""
+        self.assertTrue(self.pipeline.open('other.mp4', start=12.5))
+        self.assertEqual(self.player.loaded,
+                         [('other.mp4', 'replace', None, {'start': 12.5})])
+        self.assertEqual(self.player.played, [])
 
     def test_apply_model_sets_vf_and_deduplicates(self):
         model = EditModel(crop_w=400, crop_h=200, rotate=90)

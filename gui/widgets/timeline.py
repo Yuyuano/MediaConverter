@@ -28,7 +28,7 @@ from typing import List, Optional, Tuple
 
 from PyQt6.QtCore import QPointF, QRectF, Qt, pyqtSignal
 from PyQt6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QPixmap
-from PyQt6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView
+from PyQt6.QtWidgets import QFrame, QGraphicsScene, QGraphicsView, QMenu
 
 from core.sprites import SpriteIndex
 from gui import design as D
@@ -106,6 +106,7 @@ class TimelineView(QGraphicsView):
         clip_selected: 选中的是第几段（-1 = 无）
         clip_trim_changed: 选中段的入/出点被拖动，携带 ``(段序号, 源内入点, 源内出点)``
         clip_dropped: 从视频池拖入视频，携带 ``(源路径, 插入序号)``
+        clip_delete_requested: 右键菜单里点了「删除片段」，携带段序号
         scrub_started / scrub_finished: 拖动开始 / 结束（其间可暂停预览刷新）
     """
     seek_requested = pyqtSignal(float)
@@ -113,6 +114,7 @@ class TimelineView(QGraphicsView):
     clip_selected = pyqtSignal(int)
     clip_trim_changed = pyqtSignal(int, float, float)
     clip_dropped = pyqtSignal(str, int)
+    clip_delete_requested = pyqtSignal(int)
     scrub_started = pyqtSignal()
     scrub_finished = pyqtSignal()
     zoom_changed = pyqtSignal(float)      # 每秒像素数变化（右下缩放条同步用）
@@ -649,16 +651,22 @@ class TimelineView(QGraphicsView):
             painter.restore()
 
     def _clip_at(self, scene_x: float) -> int:
-        """场景 x 落在第几段（按段中点判断；超出返回最后/第一段）"""
+        """场景 x 落在第几段（按真实段区间判断，与时间轴绘制一致）
+
+        段与段的边界归**后一段**（与 :meth:`core.sequence.Sequence.locate`
+        相同）；序列左侧之外返回第 0 段、右侧之外返回最后一段。不能按段中点
+        判断——那会让第一段后半段被误判成第二段（点击 seek 时就会错误切源）。
+        """
         if not self._clips:
             return -1
         time = self.x_to_time(scene_x)
         total = 0.0
+        last = len(self._clips) - 1
         for position, clip in enumerate(self._clips):
-            if time < total + clip.span / 2.0:
+            if time < total + clip.span or position == last:
                 return position
             total += clip.span
-        return len(self._clips) - 1
+        return last
 
     def _insert_index(self, scene_x: float) -> int:
         """拖放插入序号：按段中点判断插入到哪一段之前"""
@@ -811,6 +819,37 @@ class TimelineView(QGraphicsView):
             return 'end'
         return 'playhead'
 
+    # ── 右键菜单 ────────────────────────────────────────
+    def build_clip_menu(self, index: int) -> QMenu:
+        """某一段素材的右键菜单（当前只有「删除片段」）"""
+        menu = QMenu(self)
+        if 0 <= index < len(self._clips):
+            name = self._clips[index].name or f'片段 {index + 1}'
+            menu.setToolTipsVisible(True)
+            delete_action = menu.addAction('删除片段')
+            delete_action.setToolTip(f'从时间轴移除 {name}（Delete）')
+            delete_action.triggered.connect(
+                lambda _checked=False, position=index:
+                self.clip_delete_requested.emit(position))
+        return menu
+
+    def contextMenuEvent(self, event):             # noqa: N802 (Qt 接口)
+        """右键素材块：先选中它，再弹出删除菜单（空轨道交给默认处理）"""
+        if not self._clips or self.duration <= 0:
+            super().contextMenuEvent(event)
+            return
+        position = self.mapToScene(event.pos())
+        index = self._clip_at(position.x())
+        if index < 0:
+            super().contextMenuEvent(event)
+            return
+        if index != self._selected:
+            self.set_selected_clip(index)
+            self.clip_selected.emit(index)
+            self.viewport().update()
+        self.build_clip_menu(index).exec(event.globalPos())
+        event.accept()
+
     def mousePressEvent(self, event):              # noqa: N802 (Qt 接口)
         if event.button() != Qt.MouseButton.LeftButton or self.duration <= 0:
             super().mousePressEvent(event)
@@ -823,8 +862,10 @@ class TimelineView(QGraphicsView):
         if mode == 'playhead' and self._clips:
             index = self._clip_at(position.x())
             if index >= 0 and index != self._selected:
+                # 选中交给 seek_requested 的接收方（页面）处理：页面需要把
+                # 「切段 + 定位」合并成一次 loadfile(start=...)，否则 mpv 异步
+                # 加载期间单独发的 seek 会被丢掉，点击其它段会停在片段开头。
                 self._selected = index
-                self.clip_selected.emit(index)
                 self.viewport().update()
         self._drag_mode = mode
         self._scrubbing = True

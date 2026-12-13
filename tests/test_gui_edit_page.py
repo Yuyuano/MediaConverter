@@ -47,6 +47,72 @@ class _StubConverter:
         return []
 
 
+class _FakePipeline:
+    """预览管线替身：只实现 EditPage 会调用的 PreviewPipeline 接口。
+
+    真实 libmpv 的播放时序（ab-loop 回绕 / 异步 loadfile）无法在 offscreen
+    单测里复现，这里用可手动设置的 ``position`` 模拟 time_pos 的推进。
+    """
+
+    def __init__(self, position: float = 0.0, paused: bool = True):
+        self.position = float(position)
+        self.paused = bool(paused)
+        self.closed = False
+        self.idle_active = False
+        self.opened = []
+        self.starts = []
+        self.seeks = []
+        self.ab_loops = []
+        self.quality_calls = []
+        self.model_calls = []
+
+    @property
+    def time_pos(self):
+        return self.position
+
+    @property
+    def duration(self):
+        return 0.0
+
+    def open(self, path, start=None):
+        self.opened.append(path)
+        self.starts.append(start)
+        if start is not None:
+            self.position = float(start)
+        return True
+
+    def close(self):
+        self.closed = True
+
+    def set_paused(self, paused):
+        self.paused = bool(paused)
+        return True
+
+    def toggle_pause(self):
+        return self.set_paused(not self.paused)
+
+    def seek(self, seconds, exact=True):
+        self.position = float(seconds)
+        self.seeks.append((self.position, exact))
+        return True
+
+    def frame_step(self, direction=1):
+        return True
+
+    def apply_quality(self, quality):
+        self.quality_calls.append(quality)
+        return True
+
+    def apply_model(self, model, width=1280, height=720, *,
+                    quality='original'):
+        self.model_calls.append((model, width, height, quality))
+        return True
+
+    def set_ab_loop(self, start, end):
+        self.ab_loops.append((start, end))
+        return True
+
+
 class _Base(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -550,6 +616,220 @@ class TestMultiClip(_Base):
         self.assertAlmostEqual(clip.end, 3.0)
         self.assertAlmostEqual(self.page.timeline.selection[1],
                               self.page._clip_offset(1) + 3.0)
+
+
+class TestPlaybackSequence(_Base):
+    """多段预览：跨段续接 / 第一段点击 seek / 右键删除片段。"""
+
+    def _add_clip(self, name: str, duration: float, width: int = 1280,
+                  height: int = 720, fps: float = 30.0, audio: bool = True):
+        path = str(self.dir / name)
+        Path(path).write_bytes(b'x')
+        self.page._pool_info[path] = {
+            'valid': True, 'duration': duration, 'width': width,
+            'height': height, 'fps': fps,
+            'audio_codec': 'aac' if audio else '',
+        }
+        self.page.media_pool.add_paths([path])
+        self.assertTrue(self.page._append_clip(path), name)
+        return path
+
+    def _install_pipeline(self, position: float = 0.0,
+                          paused: bool = True) -> _FakePipeline:
+        pipeline = _FakePipeline(position, paused)
+        self.page._pipeline = pipeline
+        self.page._pipeline_source = self.page._current_clip().source
+        self.addCleanup(self._drop_pipeline)
+        return pipeline
+
+    def _drop_pipeline(self):
+        try:
+            self.page._play_timer.stop()
+            self.page._pipeline = None
+            self.page._pipeline_source = ''
+        except RuntimeError:
+            pass
+
+    def _drag_playhead_to(self, seconds: float):
+        """模拟时间轴点击（与 mousePressEvent → seek_requested 同一条路径）"""
+        x = self.page.timeline.time_to_x(seconds)
+        self.page.timeline._drag_mode = 'playhead'
+        try:
+            self.page.timeline._apply_drag(x)
+        finally:
+            self.page.timeline._drag_mode = ''
+        return x
+
+    def test_playback_advances_to_next_clip(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=9.95, paused=False)
+        pipeline.seeks.clear()
+        pipeline.opened.clear()
+
+        self.page._on_play_tick()
+
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(pipeline.opened, [second])
+        self.assertEqual(pipeline.starts, [0.0])
+        self.assertEqual(pipeline.seeks[-1], (0.0, True))
+        self.assertFalse(pipeline.paused)
+        self.assertTrue(self.page._play_timer.isActive())
+        self.assertEqual(self.page.btn_play.text(), "暂停")
+        self.assertNotEqual(first, second)
+
+    def test_playback_advances_when_ab_loop_wraps(self):
+        """轮询没采到段尾时，用 time_pos 倒退（ab-loop 回绕）兜底续接。"""
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=9.5, paused=False)
+        self.page._on_play_tick()
+        self.assertEqual(self.page._selected, 0)
+
+        pipeline.position = 0.1          # mpv ab-loop 回绕到入点
+        self.page._on_play_tick()
+        self.assertEqual(self.page._selected, 1)
+
+    def test_playback_advances_between_clips_of_same_source(self):
+        """同一素材拖两次：切源是空操作，ab-loop 也要换到下一段范围。"""
+        path = self._add_clip('a.mp4', 10.0)
+        self.assertTrue(self.page._append_clip(path))
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=9.95, paused=False)
+        pipeline.opened.clear()
+
+        self.page._on_play_tick()
+
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(pipeline.opened, [])
+        self.assertEqual(pipeline.ab_loops[-1], (0.0, 10.0))
+        self.assertEqual(pipeline.seeks[-1], (0.0, True))
+
+    def test_last_clip_keeps_looping(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        pipeline = self._install_pipeline(position=4.95, paused=False)
+        pipeline.opened.clear()
+        self.page._on_play_tick()
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(pipeline.opened, [])
+        self.assertAlmostEqual(self.page.timeline.playhead, 14.95, places=2)
+
+    def test_stale_position_after_switch_does_not_skip_clip(self):
+        """切源后旧素材的段尾 time_pos 不能把播放再跳到第三段。"""
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 10.0)
+        self._add_clip('c.mp4', 10.0)
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=9.95, paused=False)
+
+        self.page._on_play_tick()        # 第一段 → 第二段
+        self.assertEqual(self.page._selected, 1)
+
+        pipeline.position = 9.9          # 旧源残留的段尾值
+        self.page._on_play_tick()
+        self.page._on_play_tick()
+        self.assertEqual(self.page._selected, 1)
+
+        pipeline.position = 0.05         # 新素材真正开始播放 → 重新武装
+        self.page._on_play_tick()
+        self.assertEqual(self.page._selected, 1)
+
+        pipeline.position = 9.95         # 第二段播完 → 正常进入第三段
+        self.page._on_play_tick()
+        self.assertEqual(self.page._selected, 2)
+
+    def test_click_second_half_of_first_clip_seeks(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 5.0)
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=0.0, paused=True)
+        pipeline.seeks.clear()
+        pipeline.opened.clear()
+        target = 7.0
+
+        x = self.page.timeline.time_to_x(target)
+        self.assertEqual(self.page.timeline._clip_at(x), 0)
+        self._drag_playhead_to(target)
+
+        self.assertEqual(self.page._selected, 0)
+        self.assertEqual(pipeline.opened, [])          # 不应重新加载源
+        self.assertAlmostEqual(pipeline.seeks[-1][0], target, places=6)
+        self.assertTrue(pipeline.seeks[-1][1])
+        self.assertAlmostEqual(self.page._pipeline.time_pos, target, places=6)
+        self.assertAlmostEqual(self.page.timeline.playhead, target, places=6)
+
+    def test_click_on_other_clip_switches_source_and_seeks(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=0.0, paused=True)
+        pipeline.seeks.clear()
+        pipeline.opened.clear()
+
+        self._drag_playhead_to(12.0)     # 第二段第 2 秒
+
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(pipeline.opened, [second])
+        self.assertEqual(self.page._pipeline_source, second)
+        # 切源与定位合并成 loadfile(start=...)，避免异步加载丢掉 seek
+        self.assertEqual(pipeline.starts, [2.0])
+        self.assertAlmostEqual(self.page._pipeline.time_pos, 2.0, places=6)
+        self.assertNotEqual(first, second)
+
+    def test_clip_selected_switches_and_keeps_playing(self):
+        """右键菜单等程序化选段：切到段起点且不打断正在播放的预览。"""
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 10.0)
+        self.page._select_sequence_clip(0)
+        pipeline = self._install_pipeline(position=3.0, paused=False)
+        pipeline.opened.clear()
+        pipeline.starts.clear()
+        self.page._play_timer.start()
+
+        self.page.timeline.clip_selected.emit(1)
+
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(pipeline.opened, [second])
+        self.assertEqual(pipeline.starts, [0.0])
+        self.assertFalse(pipeline.paused)
+        self.assertTrue(self.page._play_timer.isActive())
+        self.assertAlmostEqual(self.page._pipeline.time_pos, 0.0, places=6)
+        self.assertAlmostEqual(self.page.timeline.playhead, 10.0, places=6)
+        self.assertNotEqual(first, second)
+
+    def test_context_menu_delete_removes_clip(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        pipeline = self._install_pipeline(position=0.0, paused=False)
+        self.page._play_timer.start()
+
+        self.page.timeline.clip_delete_requested.emit(0)
+
+        self.assertEqual([clip.source for clip in self.page._sequence.clips],
+                         [second])
+        self.assertEqual(self.page._selected, 0)
+        self.assertEqual(self.page._current_clip().source, second)
+        self.assertAlmostEqual(self.page.timeline.duration, 5.0)
+        self.assertFalse(self.page._play_timer.isActive())
+        self.assertTrue(pipeline.paused)
+        self.assertEqual(self.page.btn_play.text(), "播放")
+        self.assertNotEqual(first, second)
+
+    def test_remove_non_selected_clip_keeps_selection(self):
+        self._add_clip('a.mp4', 10.0)
+        self._add_clip('b.mp4', 10.0)
+        third = self._add_clip('c.mp4', 10.0)
+        self.assertEqual(self.page._selected, 2)
+
+        self.page._remove_clip_at(0)
+
+        self.assertEqual([clip.source for clip in self.page._sequence.clips],
+                         [str(self.dir / 'b.mp4'), third])
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(self.page._current_clip().source, third)
 
 
 class TestPreviewQualityProxy(_Base):
