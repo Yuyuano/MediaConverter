@@ -915,5 +915,125 @@ class TestCpuFallbackAfterGpuFailure(unittest.TestCase):
         self.assertEqual(keep.codec, 'libx265')
 
 
+class TestCallbackOwnership(unittest.TestCase):
+    """取消超时后旧线程的 reset 不能清掉新 worker 的回调（代际防护）"""
+
+    def test_reset_by_non_owner_keeps_callbacks(self):
+        conv = MediaConverter()
+        owner_a, owner_b = object(), object()
+        conv.set_callbacks(on_progress=lambda msg: None, owner=owner_a)
+        conv.reset_callbacks(owner=owner_b)
+        self.assertIs(conv._callbacks_owner, owner_a)
+        conv.reset_callbacks(owner=owner_a)
+        self.assertIsNone(conv._callbacks_owner)
+
+    def test_reset_without_owner_always_clears(self):
+        conv = MediaConverter()
+        conv.set_callbacks(on_log=lambda lvl, msg: None, owner=object())
+        conv.reset_callbacks()
+        self.assertIsNone(conv._callbacks_owner)
+
+
+class TestProgressDurationBaseline(unittest.TestCase):
+    """高级 / 多段导出按真实输出时长算进度，而非源全时长"""
+
+    def setUp(self):
+        self.conv = MediaConverter()
+        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+        self.conv.history = MagicMock()
+
+    def _proc(self):
+        proc = MagicMock()
+        proc.stdout = iter(['frame=100 time=00:00:05.00 speed=1.0x\n'])
+        proc.wait.return_value = None
+        proc.returncode = 0
+        proc.poll.return_value = 0
+        return proc
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_progress_duration_overrides_source_duration(self, mock_dur, mock_popen):
+        mock_popen.return_value = self._proc()
+        pct = []
+        self.conv.set_callbacks(on_progress_pct=lambda p: pct.append(p))
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
+        self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4',
+                              ConvertOptions(), progress_duration=10.0)
+        self.assertTrue(pct)
+        self.assertEqual(pct[0], 50)
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_without_progress_duration_uses_source(self, mock_dur, mock_popen):
+        mock_popen.return_value = self._proc()
+        pct = []
+        self.conv.set_callbacks(on_progress_pct=lambda p: pct.append(p))
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
+        self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4', ConvertOptions())
+        self.assertTrue(pct)
+        self.assertLess(pct[0], 20)
+
+
+class TestSubprocessTimeoutKills(unittest.TestCase):
+    """超时分支必须 kill 收尸，不能留下孤儿 ffmpeg"""
+
+    def setUp(self):
+        self.conv = MediaConverter()
+        self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+
+    @patch('subprocess.Popen')
+    def test_extract_subtitles_timeout_kills(self, mock_popen):
+        proc = MagicMock()
+        proc.communicate.side_effect = subprocess.TimeoutExpired('x', 1)
+        mock_popen.return_value = proc
+        self.assertFalse(self.conv.extract_subtitles('in.mp4', 0, 'out.srt'))
+        proc.kill.assert_called_once()
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=10.0)
+    def test_split_segments_timeout_kills(self, mock_dur, mock_popen):
+        proc = MagicMock()
+        proc.communicate.side_effect = subprocess.TimeoutExpired('x', 1)
+        mock_popen.return_value = proc
+        with tempfile.TemporaryDirectory() as tmp:
+            source = os.path.join(tmp, 'in.mp4')
+            with open(source, 'wb') as fh:
+                fh.write(b'x')
+            self.assertEqual(self.conv.split_segments(source, tmp, 2), [])
+        proc.kill.assert_called_once()
+
+
+class TestProbeCancel(unittest.TestCase):
+    """退出 / 切视频时探测子进程必须能被终止（雪碧图线程卡 communicate 崩溃）"""
+
+    @patch('subprocess.Popen')
+    def test_probe_cancel_active_kills_running(self, mock_popen):
+        from core.probe import MediaProbe
+        proc = MagicMock()
+        proc.communicate.return_value = ('', '')
+        proc.returncode = 0
+        mock_popen.return_value = proc
+        probe = MediaProbe(MagicMock())
+        probe._run_capture(['ffprobe'], 5)
+        # 运行中再发一个阻塞调用，cancel 应能 kill 它
+        blocking = MagicMock()
+        blocking.communicate.side_effect = subprocess.TimeoutExpired('x', 1)
+        mock_popen.return_value = blocking
+        import threading
+        thread = threading.Thread(
+            target=lambda: probe._run_capture(['ffprobe'], 5))
+        thread.start()
+        probe.cancel_active()
+        thread.join(timeout=5)
+        self.assertFalse(thread.is_alive())
+        blocking.kill.assert_called()
+
+    def test_converter_cancel_probes_delegates(self):
+        conv = MediaConverter()
+        conv._probe = MagicMock()
+        conv.cancel_probes()
+        conv._probe.cancel_active.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()

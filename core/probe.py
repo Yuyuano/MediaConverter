@@ -111,6 +111,18 @@ class MediaProbe:
         # 否则退出应用后它们会变成孤儿进程继续占 CPU。
         self._process_start = process_start
         self._process_end = process_end
+        self._active_lock = threading.Lock()
+        self._active_processes: set = set()
+
+    def cancel_active(self) -> None:
+        """终止本探测实例正在运行的 ffprobe/ffmpeg（退出 / 切视频时收尸）"""
+        with self._active_lock:
+            processes = list(self._active_processes)
+        for process in processes:
+            try:
+                process.kill()
+            except OSError:
+                pass
 
     @property
     def _ffmpeg_path(self) -> Optional[str]:
@@ -383,6 +395,8 @@ class MediaProbe:
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding='utf-8', errors='replace',
             **pc.no_window_kwargs())
+        with self._active_lock:
+            self._active_processes.add(process)
         if self._process_start is not None:
             self._process_start(process)
         try:
@@ -393,6 +407,8 @@ class MediaProbe:
                 stdout, stderr = process.communicate()
             return process.returncode, stdout or '', stderr or ''
         finally:
+            with self._active_lock:
+                self._active_processes.discard(process)
             if self._process_end is not None:
                 self._process_end(process)
 

@@ -52,7 +52,8 @@ class EditExportWorker(MediaWorker):
 
             check_path = self.plan.produce_check_path
             success = self.converter.run_command(
-                self.plan.cmd, self.input_file, check_path)
+                self.plan.cmd, self.input_file, check_path,
+                progress_duration=self.plan.duration)
             if success and self.plan.segment_pattern:
                 pattern = self.plan.segment_pattern
                 directory = Path(pattern).parent
@@ -73,7 +74,7 @@ class EditExportWorker(MediaWorker):
             self.done.emit(False, '')
         finally:
             cleanup_plan(self.plan)
-            self.converter.reset_callbacks()
+            self.converter.reset_callbacks(owner=self)
 
     def output_directory(self) -> str:
         """本次导出的输出目录（托盘「打开输出目录」用）"""

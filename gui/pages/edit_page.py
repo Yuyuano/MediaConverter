@@ -31,12 +31,13 @@
 import logging
 import math
 import os
+import shutil
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QShortcut
+from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
@@ -53,6 +54,7 @@ from core.edit import EditModel, format_timecode, parse_timecode
 from core.export_plan import build_export_plan
 from core.options import MAX_LOOKAHEAD, RATE_CONTROLS, ConvertOptions
 from core.options_builder import merge_options
+from core.paths import tmp_dir
 from core.preview_pipeline import (
     MISSING_LIBRARY_HINT, PreviewPipeline, PreviewUnavailable,
 )
@@ -62,6 +64,7 @@ from core.sprites import cleanup_sprites
 from gui import design as D
 from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader, field_label
+from gui.widgets.crop_overlay import CropOverlay
 from gui.widgets.edit_advanced import AdvancedPanel
 from gui.widgets.media_pool import MediaPool
 from gui.widgets.preview_stage import PreviewStage
@@ -71,7 +74,7 @@ from gui.widgets.timeline import TimelineClip, TimelineView
 from gui.workers.analysis_worker import AnalysisWorker, StreamsWorker
 from gui.workers.convert_worker import ConvertWorker
 from gui.workers.edit_export_worker import EditExportWorker
-from gui.workers.edit_workers import KeyframeWorker, SpriteWorker
+from gui.workers.edit_workers import FrameGrabWorker, KeyframeWorker, SpriteWorker
 from gui.workers.info_worker import InfoWorker
 from gui.workers.proxy_worker import ProxyWorker
 
@@ -195,6 +198,11 @@ class EditPage(QWidget):
         self._hardware_acceleration = True
         self._stacked = False
         self._syncing = False
+        # 交互式框选裁剪：模式 / 进入时数值快照 / 应用标志 / 截帧 worker
+        self._crop_mode = False
+        self._crop_entry = None
+        self._crop_apply = False
+        self._crop_worker = None
         self.setObjectName("pageRoot")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._preview_timer = QTimer(self)
@@ -318,6 +326,9 @@ class EditPage(QWidget):
         self.preview_placeholder.setMinimumHeight(240)
         self.preview_stack.addWidget(self.preview_placeholder)
         self.preview_stack.setCurrentWidget(self.preview_placeholder)
+        # 框选裁剪覆盖层（源画面定格帧 + 8 手柄裁剪框）
+        self.crop_overlay = CropOverlay()
+        self.preview_stack.addWidget(self.crop_overlay)
         card.add(self.preview_stack)
 
         # 代理生成进度（智能档、>1080p 素材时出现；就绪后异步切源）
@@ -432,6 +443,16 @@ class EditPage(QWidget):
         self.label_crop_hint.setObjectName("dialogHint")
         self.label_crop_hint.setWordWrap(True)
         pic_card.add(self.label_crop_hint)
+        self.btn_crop_box = QPushButton("框选裁剪")
+        self.btn_crop_box.setObjectName("primaryBtn")
+        self.btn_crop_box.setCheckable(True)
+        self.btn_crop_box.setSizePolicy(QSizePolicy.Policy.Fixed,
+                                        QSizePolicy.Policy.Fixed)
+        D.apply_control_height(self.btn_crop_box, D.H_BUTTON)
+        self.btn_crop_box.setToolTip(
+            "在预览画面上拖拽框选裁剪区域（Ctrl+Shift+C）；回车应用 / Esc 取消")
+        self.btn_crop_box.toggled.connect(self._on_crop_mode_toggled)
+        pic_card.add(self.btn_crop_box)
 
         self.combo_rotate = self._compact_combo(QComboBox())
         for angle in (0, 90, 180, 270):
@@ -585,9 +606,12 @@ class EditPage(QWidget):
         return combo
 
     def _build_timeline_card(self) -> Card:
-        card = Card("时间轴", "从视频池拖入 · 滚轮缩放 · 拖动手柄 · Shift 吸附关键帧")
+        card = Card("时间轴", "从视频池拖入 · 拖动换位 · 滚轮缩放 · 拖动手柄 · Shift 吸附关键帧")
         self.timeline = TimelineView()
         self.timeline.setMinimumWidth(D.TIMELINE_MIN_W)
+        self.timeline.setToolTip(
+            "滚轮缩放；拖动入/出点手柄；Shift 吸附关键帧；"
+            "从视频池拖入素材；拖动素材块换位")
         card.add(self.timeline)
 
         bottom = QHBoxLayout()
@@ -600,6 +624,7 @@ class EditPage(QWidget):
         bottom.addWidget(self.btn_remove_clip)
         self.label_timeline_hint = QLabel(
             "拖入视频后点选片段；拖动左右手柄设置入点/出点；点击轨道定位；"
+            "拖动素材块与其他片段换位；"
             "时间轴聚焦时 ←/→ 逐帧、Shift+←/→ 逐关键帧；Alt+I / Alt+O 设入/出点")
         self.label_timeline_hint.setObjectName("dialogHint")
         self.label_timeline_hint.setWordWrap(True)
@@ -682,6 +707,7 @@ class EditPage(QWidget):
         self.timeline.clip_trim_changed.connect(self._on_clip_trim_changed)
         self.timeline.clip_dropped.connect(self._on_clip_dropped)
         self.timeline.clip_delete_requested.connect(self._remove_clip_at)
+        self.timeline.clip_moved.connect(self._on_clip_moved)
         self.progress_panel.cancel_requested.connect(self._on_cancel)
         self.slider_zoom.valueChanged.connect(self._on_zoom_slider)
         self.btn_zoom_fit.clicked.connect(self.timeline.fit_to_width)
@@ -689,6 +715,9 @@ class EditPage(QWidget):
         self.advanced.changed.connect(self._on_advanced_changed)
         self.advanced.analysis_requested.connect(self._on_analysis_requested)
         self.advanced.keyframe_jump_requested.connect(self._on_seek_requested)
+        self.crop_overlay.crop_changed.connect(self._on_crop_box_changed)
+        self.crop_overlay.applied.connect(self._on_crop_applied)
+        self.crop_overlay.cancelled.connect(self._on_crop_cancelled)
 
     # ── 时间轴缩放 ──────────────────────────────────────
     def _on_zoom_slider(self, value: int):
@@ -735,6 +764,7 @@ class EditPage(QWidget):
         # Alt 组合避免与时间码输入框里的普通字符输入冲突
         bind("Alt+I", lambda: self._set_cut('start'))
         bind("Alt+O", lambda: self._set_cut('end'))
+        bind("Ctrl+Shift+C", lambda: self.btn_crop_box.toggle())
         bind("Delete", self._remove_selected_clip,
              Qt.ShortcutContext.WidgetWithChildrenShortcut, self.timeline)
 
@@ -896,6 +926,9 @@ class EditPage(QWidget):
     def _reset_sequence_state(self):
         """清空时间轴与当前选段（视频池保留）"""
         self._cancel_proxy_workers()
+        if self._crop_mode:
+            self._crop_apply = False
+            self.btn_crop_box.setChecked(False)
         self._sequence = Sequence()
         self._selected = -1
         self._last_play_pos = None
@@ -1052,6 +1085,10 @@ class EditPage(QWidget):
             self._selected = -1
             self._media_path = ''
             return
+        if self._crop_mode:
+            # 切段后定格帧失效：按取消语义退出框选
+            self._crop_apply = False
+            self.btn_crop_box.setChecked(False)
         index = max(0, min(int(index), len(clips) - 1))
         previous_source = self._media_path
         clip = clips[index]
@@ -1150,13 +1187,44 @@ class EditPage(QWidget):
         self.status_message.emit(f"已移除片段: {Path(removed.source).name}")
 
     def _stop_playback_for_edit(self):
-        """编辑序列（加段 / 删段）前停掉播放，并清空段尾判定基准"""
+        """编辑序列（加段 / 删段 / 换位）前停掉播放，并清空段尾判定基准"""
         if self._pipeline is not None and not self._pipeline.closed:
             self._pipeline.set_paused(True)
         self._play_timer.stop()
         self._last_play_pos = None
         self._play_armed = True
         self.btn_play.setText("播放")
+
+    def _on_clip_moved(self, from_index: int, to_index: int):
+        """时间轴拖拽换位：插入序号 → ``Sequence.move`` 的最终下标
+
+        时间轴 ``clip_moved(from, insert)`` 的 insert 是「插到第几段之前」
+        （当前列表语义）；``Sequence.move`` 的 to 是移动后的最终下标，
+        向右移时 insert 需减 1。换位后选中被移动的段并保持缩放。
+        """
+        clips = self._sequence.clips
+        try:
+            source = int(from_index)
+            target = int(to_index)
+        except (TypeError, ValueError):
+            return
+        if not (0 <= source < len(clips)):
+            return
+        target = max(0, min(target, len(clips)))
+        final = target - 1 if target > source else target
+        if final == source:
+            return
+        self._stop_playback_for_edit()
+        if not self._sequence.move(source, final):
+            return
+        self._selected = final
+        self._refresh_timeline()
+        self._select_sequence_clip(final)
+        self._start_timeline_workers()
+        self._update_export_preview()
+        self.status_message.emit(
+            f"已调整片段顺序：{Path(clips[final].source).name} → "
+            f"第 {final + 1} 段")
 
     def _global_playhead(self) -> float:
         """当前播放游标的序列时间（选段内偏移 + 段起点）"""
@@ -1501,7 +1569,14 @@ class EditPage(QWidget):
         for worker in workers:
             try:
                 worker.cancel()
-                worker.wait(2000)
+                if worker.isRunning() and not worker.wait(2000):
+                    # 超时未退出：挂 pending 由原生 finished 驱动清理；
+                    # 对仍在运行的 QThread 直接 deleteLater 会 abort
+                    self._pending_workers.append(worker)
+                    worker.finished.connect(
+                        lambda w=worker: self._release_pending_worker(w))
+                    worker.finished.connect(worker.deleteLater)
+                    continue
             except RuntimeError:
                 pass
             try:
@@ -1771,6 +1846,7 @@ class EditPage(QWidget):
                     model.end if model.end is not None else self._duration)
         finally:
             self._syncing = False
+        self._push_crop_to_overlay()
         self._update_preview_aspect()
 
     def _on_picture_changed(self, *_args):
@@ -1788,8 +1864,122 @@ class EditPage(QWidget):
             height=self.spin_height.value() or None,
             fps=self.combo_fps.currentData(),
         )
+        self._push_crop_to_overlay()
         self._update_preview_aspect()
         self._schedule_preview()
+
+    # ── 交互式框选裁剪 ────────────────────────────────────
+    def _on_crop_mode_toggled(self, checked: bool):
+        """进入：暂停播放 + 截源帧替换预览；退出：应用保留 / 取消恢复快照"""
+        if checked:
+            if not self._media_path or self._duration <= 0:
+                QMessageBox.warning(self, "提示", "请先打开视频再使用框选裁剪")
+                self.btn_crop_box.blockSignals(True)
+                self.btn_crop_box.setChecked(False)
+                self.btn_crop_box.blockSignals(False)
+                return
+            self._crop_entry = (self.spin_crop_x.value(),
+                                self.spin_crop_y.value(),
+                                self.spin_crop_w.value(),
+                                self.spin_crop_h.value())
+            self._crop_apply = False
+            self._crop_mode = True
+            if self._pipeline is not None and not self._pipeline.closed:
+                self._pipeline.set_paused(True)
+                self._play_timer.stop()
+                self.btn_play.setText("播放")
+            position = (self._pipeline.time_pos
+                        if self._pipeline is not None
+                        and not self._pipeline.closed
+                        else self._model.start)
+            self.crop_overlay.set_busy("正在截取当前画面…")
+            self.preview_stack.setCurrentWidget(self.crop_overlay)
+            worker = FrameGrabWorker(self._converter, self._media_path,
+                                     position)
+            worker.frame_ready.connect(self._on_crop_frame_ready)
+            worker.finished.connect(worker.deleteLater)
+            worker.finished.connect(
+                lambda w=worker: self._forget_crop_worker(w))
+            self._crop_worker = worker
+            worker.start()
+            return
+        self._crop_mode = False
+        worker = self._crop_worker
+        self._crop_worker = None
+        if worker is not None:
+            try:
+                worker.cancel()
+            except RuntimeError:
+                pass  # worker 已 finished 并被 deleteLater，C++ 对象已销毁
+        if not self._crop_apply and self._crop_entry is not None:
+            x, y, w, h = self._crop_entry
+            for spin, value in ((self.spin_crop_x, x), (self.spin_crop_y, y),
+                                (self.spin_crop_w, w), (self.spin_crop_h, h)):
+                spin.blockSignals(True)
+                spin.setValue(value)
+                spin.blockSignals(False)
+            self._on_picture_changed()
+        self._crop_entry = None
+        if self._pipeline is not None and not self._pipeline.closed:
+            self.preview_stack.setCurrentWidget(self.preview_stage)
+            self._apply_preview(force=True)
+        else:
+            self.preview_stack.setCurrentWidget(self.preview_placeholder)
+        self._update_preview_aspect()
+
+    def _on_crop_frame_ready(self, source: str, path: str):
+        if not self._crop_mode or source != self._media_path:
+            return
+        pixmap = QPixmap(path) if path else QPixmap()
+        if pixmap.isNull():
+            self.status_message.emit("截取当前画面失败，框选裁剪不可用")
+            self._exit_crop_mode(apply=False)
+            return
+        crop = self._model.crop()
+        box = (crop[2], crop[3], crop[0], crop[1]) if crop else None
+        self.crop_overlay.set_frame(pixmap, box)
+        self.preview_stack.setCurrentWidget(self.crop_overlay)
+
+    def _on_crop_box_changed(self, x: int, y: int, w: int, h: int):
+        """覆盖层 → 数值框 / 模型（blockSignals 防回环，再走统一更新路径）"""
+        if not self._crop_mode:
+            return
+        for spin, value in ((self.spin_crop_x, x), (self.spin_crop_y, y),
+                            (self.spin_crop_w, w), (self.spin_crop_h, h)):
+            spin.blockSignals(True)
+            spin.setValue(int(value))
+            spin.blockSignals(False)
+        self._on_picture_changed()
+
+    def _on_crop_applied(self):
+        self._crop_apply = True
+        self._exit_crop_mode(apply=True)
+        self.status_message.emit("已应用框选裁剪")
+
+    def _on_crop_cancelled(self):
+        self._crop_apply = False
+        self._exit_crop_mode(apply=False)
+
+    def _forget_crop_worker(self, worker):
+        """worker 自然结束后清引用，避免退出时对已销毁对象调 cancel()"""
+        if self._crop_worker is worker:
+            self._crop_worker = None
+
+    def _exit_crop_mode(self, apply: bool):
+        """按钮未按下（程序化路径）时直接走退出逻辑，避免 toggled 不触发"""
+        self._crop_apply = apply
+        if self.btn_crop_box.isChecked():
+            self.btn_crop_box.setChecked(False)
+        else:
+            self._on_crop_mode_toggled(False)
+
+    def _push_crop_to_overlay(self):
+        """数值框 / 模型 → 覆盖层（程序化回填，不发消息）"""
+        if not self._crop_mode:
+            return
+        crop = self._model.crop()
+        self.crop_overlay.set_crop(
+            (crop[2], crop[3], crop[0], crop[1]) if crop else None)
 
     def _on_start_edited(self):
         self._apply_cut_from_text('start')
@@ -2379,6 +2569,8 @@ class EditPage(QWidget):
         if self.is_converting():
             self.converter_cleanup_for_new_task()
         self._prepare_export_start()
+        # 普通单段导出不清空旧分段记录会让 _on_export_done 误报上一次分段目录
+        self._last_segments = []
         self._worker = ConvertWorker(
             self._converter, self._media_path, output_file, opts)
         self._wire_export_worker(self._worker)
@@ -2579,6 +2771,10 @@ class EditPage(QWidget):
         workers.extend(self._info_workers)
         self._sprite_workers.clear()
         self._info_workers = []
+        # 探测 ffprobe 由 converter 探测实例持有，worker.cancel 之外再联动收尸
+        cancel_probes = getattr(self._converter, 'cancel_probes', None)
+        if callable(cancel_probes):
+            cancel_probes()
         for worker in workers:
             if worker is None:
                 continue
@@ -2648,6 +2844,15 @@ class EditPage(QWidget):
         self._stop_analysis()
         self._stop_preview_workers()
         self._cancel_proxy_workers()
+        crop_worker = self._crop_worker
+        self._crop_worker = None
+        if crop_worker is not None:
+            try:
+                crop_worker.cancel()
+                crop_worker.wait(2000)
+            except RuntimeError:
+                pass
+        shutil.rmtree(tmp_dir() / 'crop', ignore_errors=True)
         if self._proxy_cache_mode == 'off':
             proxy_cache.clear()
         if self._worker is not None:

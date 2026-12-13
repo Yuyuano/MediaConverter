@@ -1,11 +1,13 @@
 """预览管线（core/preview_pipeline.py）测试：不依赖真实 libmpv。"""
+import inspect
 import unittest
 from unittest.mock import patch
 
+from core import preview_pipeline as preview_module
 from core.edit import EditModel
 from core.preview_pipeline import (
     MISSING_LIBRARY_HINT, PreviewPipeline, PreviewUnavailable,
-    mpv_available,
+    _libmpv_names, mpv_available,
 )
 from core.preview_quality import (
     QUALITY_ORIGINAL, QUALITY_SMART, QUALITY_SMOOTH,
@@ -73,6 +75,37 @@ class TestAvailability(unittest.TestCase):
     def test_missing_library_hint_is_actionable(self):
         self.assertIn('libmpv', MISSING_LIBRARY_HINT)
         self.assertIn('预览', MISSING_LIBRARY_HINT)
+
+
+class TestLibmpvNames(unittest.TestCase):
+    """libmpv 运行库文件名必须委托 platform_compat（契约 S2：不在业务模块里判平台）"""
+
+    def test_delegates_to_platform_compat(self):
+        with patch('core.preview_pipeline.pc.libmpv_names',
+                   return_value=('sentinel.so',)) as names:
+            self.assertEqual(_libmpv_names(), ('sentinel.so',))
+        names.assert_called_once_with()
+
+    def test_names_follow_platform_compat_per_platform(self):
+        from core import platform_compat as pc
+        cases = (
+            (True, False, False, ('libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll')),
+            (False, True, False, ('libmpv.dylib',)),
+            (False, False, True, ('libmpv.so', 'libmpv.so.2', 'libmpv.so.1')),
+        )
+        for is_windows, is_macos, is_linux, expected in cases:
+            with self.subTest(windows=is_windows, macos=is_macos):
+                with patch.object(pc, 'IS_WINDOWS', is_windows), \
+                        patch.object(pc, 'IS_MACOS', is_macos), \
+                        patch.object(pc, 'IS_LINUX', is_linux):
+                    self.assertEqual(_libmpv_names(), expected)
+
+    def test_source_has_no_inline_platform_branch(self):
+        """平台判断只能出现在 core.platform_compat（源码级契约回归）"""
+        source = inspect.getsource(preview_module)
+        self.assertNotIn('os.name ==', source)
+        self.assertNotIn('os.uname', source)
+        self.assertIn('pc.libmpv_names()', source)
 
 
 class TestPreviewPipeline(unittest.TestCase):
@@ -301,6 +334,8 @@ class TestCreate(unittest.TestCase):
             pipeline = PreviewPipeline.create(12345)
         self.assertEqual(captured['wid'], '12345')
         self.assertEqual(captured['vo'], 'gpu')
+        # 嵌入式 GUI 抑制 mpv 终端 warn/info 日志（timescale not set 等噪音）
+        self.assertEqual(captured['msg_level'], 'all=error')
         self.assertTrue(pipeline.paused, '创建后应保持暂停，等用户点播放')
 
     def test_create_maps_errors_to_preview_unavailable(self):

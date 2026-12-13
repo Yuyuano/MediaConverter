@@ -25,10 +25,11 @@
 | `core/sprites.py` | 时间轴雪碧图：默认**关键帧快路径**（`ffprobe -skip_frame nokey` + `plan_keyframe_samples()` 抽稀 + `select` / `tile` + `-fps_mode passthrough`；`SpriteIndex.times` 记录每个 tile 实际时间、bisect 查询；关键帧 < 8 / 探测失败回退 `fps+scale+tile`）；`SpriteGenerator` 单条命令（可取消与临时目录清理）、`image_size()` 纯 Python JPEG 解析 |
 | `core/probe.py` | `get_keyframes()`：ffprobe `-skip_frame nokey` 拿 I 帧时间戳（缓存 50 条，与雪碧图 / 关键帧列表共用）；`get_streams()`：音轨 / 字幕轨列表（多轨选择） |
 | `gui/widgets/media_pool.py` | 视频池 `MediaPool`：添加 / 移除 / 清空、两行条目（文件名 + `时长 · 分辨率 · 状态`）、空状态提示、双击 `clip_activated(str)`、`files_added(list[str])`、`selection_changed(str)`；条目两行都用 `ElidedLabel`（文件名**中间省略**保留扩展名、信息行右省略），完整文件名 / 绝对路径 / 完整信息行在悬停提示里；拖拽输出 `application/x-mediaconverter-clip`（JSON：`source` / `duration`? / `width`? / `height`? / `fps`? / `has_audio`?）+ `text/uri-list`；`add_paths` / `set_clip_info` / `remove_selected` / `clear` / `paths` / `count` / `selected_path` |
-| `gui/widgets/timeline.py` | `QGraphicsView` 多段时间轴：每段胶片条 + 2px 段间分隔、刻度、播放游标、选中段描边 / 入出点手柄 / 段名 chip、滚轮缩放、Shift 吸附关键帧；拖放视频池条目按鼠标 x 计算插入序号；右键素材块弹出「删除片段」菜单（`clip_delete_requested(index)`）；`_clip_at()` 按**真实段区间**命中（边界归后一段，不能按段中点判断）；总时长 = Σ 段 `span`，最小缩放 0.2px/s；底部缩放滑条通过 `zoom_changed` / `fit_to_width()` 同步 |
+| `gui/widgets/timeline.py` | `QGraphicsView` 多段时间轴：每段胶片条 + 2px 段间分隔、刻度、播放游标、选中段描边 / 入出点手柄 / 段名 chip、滚轮缩放、Shift 吸附关键帧；拖放视频池条目按鼠标 x 计算插入序号；**按住素材块水平拖动超 `TIMELINE_REORDER_PX` 换位**（`clip_moved(from, insert)`，插入指示线 + 被拖段遮罩；点击定位 / 刻度尺 scrub 不受影响）；右键素材块弹出「删除片段」菜单（`clip_delete_requested(index)`）；`_clip_at()` 按**真实段区间**命中（边界归后一段，不能按段中点判断）；总时长 = Σ 段 `span`，最小缩放 0.2px/s；`set_sequence()` 总时长不变时保留缩放（换位不跳 zoom）；底部缩放滑条通过 `zoom_changed` / `fit_to_width()` 同步 |
+| `gui/widgets/crop_overlay.py` | 交互式框选裁剪覆盖层：源画面定格帧（`FrameGrabWorker` 截帧，只落 `tmp/crop/`）+ 新建框 / 整体移动 / 8 手柄缩放 + 框外暗化 + 比例锁定 + 实时 X/Y/W/H + 回车应用 / Esc 取消；只发 `crop_changed` / `applied` / `cancelled`，`set_crop()` 程序化回填不发信号；坐标在**源像素**系（crop 先于 rotate） |
+| `gui/workers/edit_workers.py` | `SpriteWorker` / `KeyframeWorker`（共用 `converter.get_keyframes()` 缓存）/ `FrameGrabWorker`（QThread，可取消；截帧 20s 超时 kill，失败发空路径由页面降级退出框选） |
 | `gui/widgets/edit_advanced.py` | 高级处理面板：速度/降噪/补帧/响度/静音、分析按钮、关键帧列表、音轨/字幕轨、烧录字幕、文字/图片/视频水印与画中画、元数据/封面/分段；只收集界面值并发信号 |
 | `gui/pages/edit_page.py` | 剪辑页：预览卡 + 参数栏 + 下半区「视频池 + 时间轴」双窗口 + 动作条；导入只进池，双击 / 拖入才上轨；单段导出走 `ConvertWorker` / `build_export_plan`，多段走 `build_sequence_plan` + `EditExportWorker` |
-| `gui/workers/edit_workers.py` | `SpriteWorker` / `KeyframeWorker`（QThread，可取消；共用 `converter.get_keyframes()` 缓存） |
 | `gui/workers/analysis_worker.py` | `AnalysisWorker`：顺序执行分析命令并解析报告，支持 `auto_trim`（黑场+静音 → 片头/片尾修剪）；`StreamsWorker`：读取音轨 / 字幕轨列表 |
 | `gui/workers/edit_export_worker.py` | `EditExportWorker`：执行 `ExportPlan`（先抽取内嵌字幕、再跑命令、收集分段文件、清理临时文件） |
 | `scripts/mpv_smoke.py` | 真实 libmpv 冒烟（无运行库时 SKIP 返回 0）；`--check` 只探测可用性，`--lib-dir` / `MC_MPV_LIB_DIR` 指定运行库目录；CI 未接入 |
@@ -40,7 +41,7 @@
 - **条目高度 / 垂直裁切（易踩坑）**：条目是 `setItemWidget` 的两行控件，QSS `QListWidget::item` 的 `padding` 会直接吃掉控件上下各 8px，导致两行文字上下被裁；`material.qss` 因此对 `#mediaPoolList::item` 显式 `padding: 0`，内边距 / 行距由 `_ClipItemWidget` 控制。行高 `sizeHint` 还要加 1px 给 QSS `border-bottom`（内容区 = 行高 − 1px）。回归测试 `tests/test_media_pool.py::TestItemVerticalLayout`。
 - **上轨**：双击池条目（`clip_activated` → 追加到序列末尾）或把条目拖到时间轴（`clip_dropped(source, index)`，按鼠标 x 计算插入序号）。`open_file()` 外部入口（主窗口 / 历史回放）仍直接加一段，保持兼容。
 - **序列状态**：`EditPage._sequence`（`core.sequence.Sequence`）是唯一序列事实来源；`locate(seconds)` 把时间轴时间映射为「第几段 + 段内时间」，**段边界归后一段**、超出末尾返回最后一段；总时长 = Σ `span`。
-- **编辑**：入 / 出点按「当前选中段」的源内时间；`Delete` /「移除片段」删除当前段；右键时间轴素材块弹出「删除片段」菜单（`clip_delete_requested` → `EditPage._remove_clip_at()`，删除前自动暂停播放并按删除位置修正选中段）；从视频池拖入可插入到任意段之间（`Sequence.move()` 仅模型能力，当前时间轴 UI 不支持拖动已有段重排）；空轨道提示「从左侧视频池把视频拖到这里」。
+- **编辑**：入 / 出点按「当前选中段」的源内时间；`Delete` /「移除片段」删除当前段；右键时间轴素材块弹出「删除片段」菜单（`clip_delete_requested` → `EditPage._remove_clip_at()`，删除前自动暂停播放并按删除位置修正选中段）；从视频池拖入可插入到任意段之间；**已有段可拖拽换位**：`clip_moved(from, insert)` → `EditPage._on_clip_moved()` 把插入序号换算成 `Sequence.move()` 的最终下标（右移减 1），换位后选中被移动段、保留缩放；空轨道提示「从左侧视频池把视频拖到这里」。
 - **预览**：跨段播放时自动切换 mpv 源（当前段结束 → 选中下一段继续）。段尾判定基于源内出点 `clip.out_point - _PLAY_END_GUARD`（0.12s；60ms 轮询必须留提前量，旧实现用 0.02s，`ab-loop` 在轮询采到段尾前就回绕，表现为第一段播完直接重播开头）；轮询错过时用 `time_pos` 明显倒退（`_PLAY_WRAP_GUARD`）兜底；切源后 `_play_armed=False`，等新素材 `time_pos` 落回段内再做段尾判定，避免旧源残留时间连续跳段。点击其它段走 `loadfile(start=...)` 一次完成「切源 + 定位」（页面 `_select_sequence_clip(index, position=...)`），异步加载期间单独 `seek` 会丢，表现为点击后画面停在片段开头。
 - **导出**：
   - 单段：走原 `ConvertWorker` / `core/export_plan.build_export_plan()`，支持高级处理与流复制（关键帧校验）；「码率控制 / lookahead」从剪辑页导出设置透传到 `ConvertOptions`。
@@ -84,9 +85,18 @@
 
 - **多段序列**：每段一条等比分格胶片条，段与段之间画 2px 分隔线，不再每帧套边框 / 细条；选中段有强调描边、入 / 出点手柄与段名 chip。
 - 每帧显示宽度 = 轨道高度 × 源宽高比（`TimelineView.frame_width()` / `_clip_frame_width()`，下限 `gui.design.TIMELINE_MIN_FRAME_W`）；相邻帧首尾相接，右边缘多画 1px 由下一帧覆盖，**不画边框 / 分隔线**；刻度线只画在刻度尺内，不穿过缩略图；空轨道显示引导文案。
+- **边界裁剪（clipping 语义）**：被段尾 / 片尾截断的格子按可见宽度等比裁剪源矩形（`_scaled_source_rect()`），宽高比恒等于源比例，绝不把整格挤进剩余宽度（旧实现会让尾部缩略图横向压缩，拖入/出点时实时变形）；取样用**完整格中心**，拖动入/出点时格子身份稳定、只改变可见区域，与 Resolve / Premiere 胶片条一致。
+- **坐标系唯一**：片段矩形 = 保留 span（左缘入点 / 右缘出点），`selection` / `_hit_test` / 手柄 / 选区高亮全部用这套坐标，与胶片条严格对齐（旧实现手柄用 `offset+源内时间`，入点 > 0 时与胶片条错位）。入/出点拖拽 = 相对按下锚点（`_trim_anchor`，无锚点时相对当前手柄）的**位移**改源内入出点；`_apply_drag()` 对 start/end 走 `_trim_drag_time()` 原始时间（不钳序列总时长、允许负位移），上限按手柄钳制（入点 ≤ 出点-0.01、出点 ≤ 源时长）——拖短后仍能拉回原长度。Shift 吸附经 `snap_time(max_time=…)` 放宽到选段源时长；播放游标仍钳制总时长。序列模式只发 `clip_trim_changed`（`range_changed` 仅单段模式），页面单处理器写模型，避免双写。
+- **交互式框选裁剪**：画面卡「框选裁剪」（Ctrl+Shift+C）进入模式：暂停播放 → `FrameGrabWorker` 从**原片**截当前帧 → 覆盖层替换预览（缺 libmpv 的降级环境同样可用）；空白拖拽新建框（全幅框时框内拖拽也视为新建）、框内移动、8 手柄缩放、「锁定比例」保持启用瞬间宽高比；`crop_changed` → 数值框（blockSignals 防回环）→ `_on_picture_changed()` 统一更新模型；数值框改动经 `_push_crop_to_overlay()` 回填；回车 / 应用保留数值，Esc / 取消恢复进入时快照；切段 / 清空序列自动按取消退出；`cleanup()` 清理 `tmp/crop/`。回归测试 `tests/test_crop_overlay.py` / `tests/test_gui_edit_page.py::TestCropBox`。
+- **取消 / 退出防崩**：`FrameGrabWorker` finished 后 `_forget_crop_worker()` 清引用，退出路径对已 deleteLater 的 worker `cancel()` 包 `RuntimeError`（否则「wrapped C/C++ object has been deleted」弹窗）；`_stop_preview_workers()` 联动 `converter.cancel_probes()` 终止探测 ffprobe（`MediaProbe.cancel_active()`），避免退出时雪碧图 / 关键帧线程卡在 `communicate` 导致 access violation。
+
+![框选裁剪覆盖层](../screenshots/gui-crop-overlay.png)
+
+示例图抓取：`scripts/capture_crop_screenshot.py`（桌面会话 + 真实字体，隐藏控件 grab，不抢焦点；素材 `tmp/demo/MIKU_EXPO_10th.mp4` 85s 帧）。
 - 取样时间为格子中心 → 帧数随缩放变化（同 DaVinci Resolve Filmstrip 语义）。总时长 = Σ 段 `span`；最小缩放 `design.TIMELINE_MIN_PX_PER_SEC = 0.2`（长序列「适应」也能整段可见），最大 `TIMELINE_MAX_PX_PER_SEC = 400`。
 - 缩略图渲染：时间轴时间 →（`Sequence.locate`）段内时间 → `SpriteIndex.tile_for_time()` 取雪碧图格子。
-- 时间轴只发信号（`seek_requested` / `range_changed` / `clip_selected` / `clip_trim_changed` / `clip_dropped` / `clip_delete_requested` / `scrub_started/finished` / `zoom_changed`），页面负责写 `Sequence` / `EditModel`；点击素材块时**不单独发 `clip_selected`**，由 `seek_requested` 的接收方统一做「选中 + 切源 + 定位」（否则会先无定位地切一次源，第二次 seek 被异步加载吞掉）。回归测试 `tests/test_timeline.py::TestTimelineFilmstrip` / `TestTimelineSequence` / `tests/test_gui_edit_page.py::TestPlaybackSequence`。
+- 回归测试：`tests/test_timeline.py::TestTrimRestore`（拖短后拉回 / 上限 / Shift 吸附）、`TestFilmstripPartialAspect`（截断格灰块宽高比 ≈ 1 的像素级测量）。
+- 时间轴只发信号（`seek_requested` / `range_changed` / `clip_selected` / `clip_trim_changed` / `clip_dropped` / `clip_delete_requested` / `clip_moved` / `scrub_started/finished` / `zoom_changed`），页面负责写 `Sequence` / `EditModel`；点击素材块时**不单独发 `clip_selected`**，由 `seek_requested` 的接收方统一做「选中 + 切源 + 定位」（否则会先无定位地切一次源，第二次 seek 被异步加载吞掉）。回归测试 `tests/test_timeline.py::TestTimelineFilmstrip` / `TestTimelineSequence` / `TestReorder` / `tests/test_gui_edit_page.py::TestPlaybackSequence` / `TestMultiClip`（换位）。
 
 ### 缩略图生成（关键帧快路径）
 

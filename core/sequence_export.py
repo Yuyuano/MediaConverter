@@ -301,4 +301,5 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
     return ExportPlan(cmd=cmd, output_file=output_file,
                       segment_pattern=segment_pattern,
                       segment_seconds=segment_seconds,
-                      cleanup_files=[], notes=notes)
+                      cleanup_files=[], notes=notes,
+                      duration=total_duration)

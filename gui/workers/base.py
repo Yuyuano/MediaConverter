@@ -28,5 +28,6 @@ class MediaWorker(QThread):
             on_log=lambda lvl, msg: self.log.emit(lvl, msg),
             on_progress=lambda msg: self.progress.emit(msg),
             on_progress_pct=lambda pct: self.progress_pct.emit(pct),
-            on_eta=lambda eta: self.eta.emit(eta)
+            on_eta=lambda eta: self.eta.emit(eta),
+            owner=self,
         )

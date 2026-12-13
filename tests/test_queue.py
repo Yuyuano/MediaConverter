@@ -119,6 +119,27 @@ class TestConversionQueue(unittest.TestCase):
         self.assertEqual(done, [None, None])
         self.assertEqual(q.cancelled_count, 2)
 
+    def test_cancelled_while_running_is_none_not_failure(self):
+        """运行中被取消（converter 返回 False）也要回 None，不能算失败。"""
+        done = []
+        q = ConversionQueue(
+            self.converter, max_workers=1,
+            on_task_done=lambda task, result: done.append((task.status, result)))
+
+        def cancel_then_fail(*_args, **_kwargs):
+            q.cancel()
+            return False
+
+        self.converter.convert.side_effect = cancel_then_fail
+        q.add_task("in.mp4", "out.mp4", ConvertOptions())
+        results = q.process()
+        self.assertEqual(results, [None])
+        self.assertEqual(done, [('cancelled', None)])
+        self.assertEqual(q.tasks[0].status, 'cancelled')
+        self.assertIsNone(q.tasks[0].result)
+        self.assertEqual(q.cancelled_count, 1)
+        self.assertTrue(self.converter.cleanup.called)
+
     def test_process_converter_exception(self):
         self.converter.convert.side_effect = OSError("disk full")
         q = ConversionQueue(self.converter)

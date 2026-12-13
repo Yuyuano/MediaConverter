@@ -13,7 +13,7 @@
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QComboBox, QSlider,
     QSpinBox, QLineEdit, QPushButton, QFileDialog, QGroupBox, QCheckBox,
-    QScrollArea, QInputDialog, QMessageBox,
+    QScrollArea, QInputDialog, QMessageBox, QSizePolicy,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
 from pathlib import Path
@@ -84,6 +84,8 @@ _GPU_CODEC_IDS = frozenset(
 class ParamPanel(QWidget):
 
     crop_detect_requested = pyqtSignal(str)
+    #: 用户点击「画面裁剪 → 框选裁剪」；参数为当前媒体类型（video / image）
+    box_crop_requested = pyqtSignal(str)
     #: 用户从预设下拉框应用了一个方案（参数已写入控件；页面可用它同步输出格式）
     preset_applied = pyqtSignal(dict)
 
@@ -430,7 +432,22 @@ class ParamPanel(QWidget):
         D.apply_control_height(self.btn_auto_crop, D.H_BUTTON)
         self.btn_auto_crop.clicked.connect(self._on_auto_crop)
         crop_layout.addWidget(self.btn_auto_crop)
-        al.addWidget(crop_group)
+        self.btn_box_crop = QPushButton("框选裁剪")
+        self.btn_box_crop.setObjectName("primaryBtn")
+        self.btn_box_crop.setSizePolicy(QSizePolicy.Policy.Fixed,
+                                        QSizePolicy.Policy.Fixed)
+        D.apply_control_height(self.btn_box_crop, D.H_BUTTON)
+        self.btn_box_crop.setToolTip("在画面上直接框选裁剪区域")
+        self.btn_box_crop.clicked.connect(self._on_box_crop)
+        crop_layout.addWidget(self.btn_box_crop)
+
+        # 「画面裁剪」在视频 / 图片两种模式都要可用（音频隐藏），所以不再挂在
+        # 视频面板的「音频 · 画面 · 压缩」折叠区里，而是放进共享容器。
+        self._crop_panel = QWidget()
+        crop_panel_layout = QVBoxLayout(self._crop_panel)
+        crop_panel_layout.setContentsMargins(0, 0, 0, 0)
+        crop_panel_layout.setSpacing(D.SPACE_SM)
+        crop_panel_layout.addWidget(crop_group)
 
         rotate_group = QGroupBox("旋转 / 翻转")
         rotate_layout = QHBoxLayout(rotate_group)
@@ -638,6 +655,7 @@ class ParamPanel(QWidget):
         layout.addWidget(self._video_panel)
         layout.addWidget(self._image_panel)
         layout.addWidget(self._audio_panel)
+        layout.addWidget(self._crop_panel)
         layout.addStretch()
         scroll.setWidget(content)
         outer.addWidget(scroll)
@@ -645,6 +663,7 @@ class ParamPanel(QWidget):
         self._video_panel.hide()
         self._image_panel.hide()
         self._audio_panel.hide()
+        self._crop_panel.hide()
 
     # ═══════ 模式切换 ═══════
     def set_media_type(self, media_type: str):
@@ -653,6 +672,11 @@ class ParamPanel(QWidget):
         self._video_panel.setVisible(media_type == 'video')
         self._image_panel.setVisible(media_type == 'image')
         self._audio_panel.setVisible(media_type == 'audio')
+        # 画面裁剪组对视频 / 图片都可见；黑边自动检测只支持视频。
+        self._crop_panel.setVisible(media_type in ('video', 'image'))
+        self.btn_auto_crop.setEnabled(media_type == 'video')
+        self.btn_auto_crop.setToolTip(
+            '' if media_type == 'video' else '图片模式请使用「框选裁剪」')
         self.refresh_presets()
 
     def set_output_format(self, fmt: str):
@@ -972,16 +996,23 @@ class ParamPanel(QWidget):
             self.btn_auto_crop.setText("检测中...")
             self.crop_detect_requested.emit('video')
 
+    def _on_box_crop(self):
+        """「框选裁剪」按钮 → 页面打开对话框（视频 / 图片共用）。"""
+        media_type = self._media_type or 'video'
+        if media_type not in ('video', 'image'):
+            return
+        self.box_crop_requested.emit(media_type)
+
     def set_crop_result(self, w: int, h: int, x: int, y: int):
         self.spin_crop_w.setValue(w)
         self.spin_crop_h.setValue(h)
         self.spin_crop_x.setValue(x)
         self.spin_crop_y.setValue(y)
-        self.btn_auto_crop.setEnabled(True)
+        self.btn_auto_crop.setEnabled(self._media_type == 'video')
         self.btn_auto_crop.setText("自动检测黑边")
 
     def set_crop_error(self):
-        self.btn_auto_crop.setEnabled(True)
+        self.btn_auto_crop.setEnabled(self._media_type == 'video')
         self.btn_auto_crop.setText("自动检测黑边")
 
     def refresh_icons(self):
@@ -1177,6 +1208,9 @@ class ParamPanel(QWidget):
             self.spin_img_quality.setValue(85)
             self.spin_img_width.setValue(0)
             self.spin_img_height.setValue(0)
+            for spin in (self.spin_crop_w, self.spin_crop_h,
+                         self.spin_crop_x, self.spin_crop_y):
+                spin.setValue(0)
         elif self._media_type == 'audio':
             self.combo_audio_only_codec.setCurrentIndex(0)
             self.combo_audio_only_bitrate.setCurrentText("192k")
@@ -1277,6 +1311,18 @@ class ParamPanel(QWidget):
             h = options.get('height')
             if h:
                 self.spin_img_height.setValue(h)
+            cw = options.get('crop_w')
+            if cw:
+                self.spin_crop_w.setValue(cw)
+                ch = options.get('crop_h', 0)
+                if ch:
+                    self.spin_crop_h.setValue(ch)
+                cx = options.get('crop_x', 0)
+                if cx:
+                    self.spin_crop_x.setValue(cx)
+                cy = options.get('crop_y', 0)
+                if cy:
+                    self.spin_crop_y.setValue(cy)
         elif self._media_type == 'audio':
             codec = options.get('audio_codec') or options.get('codec')
             if codec and hasattr(self, 'combo_audio_only_codec'):
@@ -1378,6 +1424,13 @@ class ParamPanel(QWidget):
                 opts.width = w
             if h > 0:
                 opts.height = h
+            cw = self.spin_crop_w.value()
+            ch = self.spin_crop_h.value()
+            if cw > 0 and ch > 0:
+                opts.crop_w = cw
+                opts.crop_h = ch
+                opts.crop_x = self.spin_crop_x.value()
+                opts.crop_y = self.spin_crop_y.value()
 
         elif self._media_type == 'audio':
             ac = self.combo_audio_only_codec.currentData()

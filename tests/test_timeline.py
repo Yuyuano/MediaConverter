@@ -8,8 +8,8 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 from unittest.mock import patch  # noqa: E402
 
-from PyQt6.QtCore import QPoint, QPointF, QRectF  # noqa: E402
-from PyQt6.QtGui import QContextMenuEvent, QPalette  # noqa: E402
+from PyQt6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt  # noqa: E402
+from PyQt6.QtGui import QContextMenuEvent, QMouseEvent, QPalette  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QGraphicsView, QMenu  # noqa: E402
 
 from core.sprites import SpriteIndex  # noqa: E402
@@ -217,11 +217,38 @@ class TestTimelineSequence(_Base):
         self.assertAlmostEqual(self.view.duration, 16.0)
         self.assertEqual(self.view.selected_index, 1)
         start, end = self.view.selection
-        self.assertAlmostEqual(start, 12.0)
-        self.assertAlmostEqual(end, 18.0)
+        # 片段矩形 = 保留 span：第二段 offset=10、span=6（入点 2 不再叠加）
+        self.assertAlmostEqual(start, 10.0)
+        self.assertAlmostEqual(end, 16.0)
         # 跨段播放头定位：第二段起点之后
         self.view.set_playhead(13.0)
         self.assertAlmostEqual(self.view.playhead, 13.0)
+
+    def test_handles_and_selection_align_with_clip_edges(self):
+        self.view.set_sequence(self._clips(), selected=1)
+        self.view.set_px_per_sec(20.0)
+        self.assertEqual(self.view.selection, (10.0, 16.0))
+        self.assertEqual(self.view._hit_test(self.view.time_to_x(10.0)), 'start')
+        self.assertEqual(self.view._hit_test(self.view.time_to_x(16.0)), 'end')
+        self.assertEqual(self.view._hit_test(self.view.time_to_x(13.0)), 'playhead')
+
+    def test_trim_with_in_point_moves_source_relatively(self):
+        from gui.widgets.timeline import TimelineClip
+        self.view.set_sequence([
+            TimelineClip(source='a.mp4', name='a', start=0.0,
+                         end=10.0, duration=10.0),
+            # 源时长 10、出点 8：留有 2s 余量供右拖
+            TimelineClip(source='b.mp4', name='b', start=2.0,
+                         end=8.0, duration=10.0),
+        ], selected=1)
+        self.view.set_px_per_sec(20.0)
+        self.view._drag_mode = 'end'
+        # 出点手柄在 16s（片段右缘），右拖 2s → 源内出点 8→10，入点不变
+        # 用原始坐标：time_to_x 会被序列总时长(16s)钳制
+        self.view._apply_drag(D.TIMELINE_MARGIN + 18.0 * 20.0)
+        self.assertAlmostEqual(self.view.clips[1].end, 10.0)
+        self.assertAlmostEqual(self.view.clips[1].start, 2.0)
+        self.view._drag_mode = ''
 
     def test_insert_index_uses_clip_midpoints(self):
         self.view.set_sequence(self._clips(), selected=0)
@@ -386,6 +413,234 @@ class TestTimelinePainting(_Base):
 
     def test_is_qgraphics_view(self):
         self.assertIsInstance(self.view, QGraphicsView)
+
+
+class TestTrimRestore(_Base):
+    """入/出点拖短后必须能拉回源时长（回归：原始时间不被序列总时长钳制）"""
+
+    def _single(self, duration=100.0):
+        from gui.widgets.timeline import TimelineClip
+        self.view.set_sequence([
+            TimelineClip(source='a.mp4', name='a', start=0.0,
+                         end=duration, duration=duration)], selected=0)
+        self.view.set_px_per_sec(20.0)
+
+    def test_end_handle_restores_to_source_duration(self):
+        self._single()
+        self.view._drag_mode = 'end'
+        self.view._apply_drag(self.view.time_to_x(50.0))
+        self.assertAlmostEqual(self.view.selected_clip.span, 50.0)
+        self.assertAlmostEqual(self.view.duration, 50.0)
+        # 总时长已缩到 50：拖回 100 不能被 x_to_time 的总时长钳制锁死
+        self.view._apply_drag(D.TIMELINE_MARGIN + 100.0 * 20.0)
+        self.assertAlmostEqual(self.view.selected_clip.end, 100.0)
+        self.assertAlmostEqual(self.view.duration, 100.0)
+        # 上限 = 源时长，超出不再增长
+        self.view._apply_drag(D.TIMELINE_MARGIN + 999.0 * 20.0)
+        self.assertAlmostEqual(self.view.selected_clip.end, 100.0)
+        self.view._drag_mode = ''
+
+    def test_start_handle_restores_to_zero(self):
+        self._single()
+        self.view._drag_mode = 'start'
+        self.view._apply_drag(self.view.time_to_x(20.0))
+        self.assertAlmostEqual(self.view.selected_clip.start, 20.0)
+        self.view._apply_drag(D.TIMELINE_MARGIN - 500.0)
+        self.assertAlmostEqual(self.view.selected_clip.start, 0.0)
+        self.assertAlmostEqual(self.view.selected_clip.span, 100.0)
+        self.view._drag_mode = ''
+
+    def test_end_handle_unknown_duration_keeps_current(self):
+        from gui.widgets.timeline import TimelineClip
+        self.view.set_sequence([
+            TimelineClip(source='a.mp4', name='a', start=0.0,
+                         end=10.0, duration=0.0)], selected=0)
+        self.view.set_px_per_sec(20.0)
+        self.view._drag_mode = 'end'
+        self.view._apply_drag(D.TIMELINE_MARGIN + 999.0 * 20.0)
+        self.assertAlmostEqual(self.view.selected_clip.end, 10.0)
+        self.view._drag_mode = ''
+
+    def test_playhead_drag_still_clamped(self):
+        self._single()
+        self.view._drag_mode = 'playhead'
+        self.view._apply_drag(D.TIMELINE_MARGIN + 999.0 * 20.0)
+        self.assertAlmostEqual(self.view.playhead, 100.0)
+        self.view._drag_mode = ''
+
+    def test_shift_snap_restores_end_to_keyframe(self):
+        self._single()
+        self.view.set_keyframes([0.0, 50.0, 100.0])
+        self.view._drag_mode = 'end'
+        self.view._apply_drag(self.view.time_to_x(50.0))
+        self.view._apply_drag(D.TIMELINE_MARGIN + 99.9 * 20.0, snap=True)
+        self.assertAlmostEqual(self.view.selected_clip.end, 100.0)
+        self.view._drag_mode = ''
+
+    def test_multi_clip_end_restore_moves_boundary(self):
+        from gui.widgets.timeline import TimelineClip
+        self.view.set_sequence([
+            TimelineClip(source='a.mp4', name='a', start=0.0,
+                         end=10.0, duration=10.0),
+            TimelineClip(source='b.mp4', name='b', start=0.0,
+                         end=6.0, duration=6.0),
+        ], selected=0)
+        self.view.set_px_per_sec(20.0)
+        self.view._drag_mode = 'end'
+        self.view._apply_drag(self.view.time_to_x(5.0))
+        self.assertAlmostEqual(self.view.duration, 11.0)
+        self.view._apply_drag(D.TIMELINE_MARGIN + 10.0 * 20.0)
+        self.assertAlmostEqual(self.view.clips[0].end, 10.0)
+        self.assertAlmostEqual(self.view.duration, 16.0)
+        self.view._drag_mode = ''
+
+
+class TestFilmstripPartialAspect(_Base):
+    """截断格等比裁剪源矩形，宽高比恒正确（回归：尾格整格挤压变形）"""
+
+    def _square_sheet(self):
+        from PyQt6.QtGui import QColor, QPainter, QPixmap
+        path = str(self.dir / 'square_sheet.jpg')
+        pixmap = QPixmap(800, 450)
+        pixmap.fill(QColor('#ffffff'))
+        painter = QPainter(pixmap)
+        painter.fillRect(10, 25, 40, 40, QColor('#808080'))
+        painter.end()
+        self.assertTrue(pixmap.save(path, 'JPG'))
+        # interval 取大值保证截断格取样落在第 0 格（灰色方块所在格）
+        return SpriteIndex(files=(path,), duration=300.0, interval=100.0,
+                           grid=(5, 5), thumb_w=160, thumb_h=90,
+                           source='in.mp4', root=str(self.dir))
+
+    def test_scaled_source_rect_keeps_aspect(self):
+        index = self._square_sheet()
+        full = self.view._scaled_source_rect(index, (0, 0, 0), 129.0, 128)
+        self.assertAlmostEqual(full.width(), 160.0)
+        self.assertAlmostEqual(full.height(), 90.0)
+        partial = self.view._scaled_source_rect(index, (0, 0, 0), 64.5, 128)
+        self.assertAlmostEqual(partial.width(), 80.0)
+        self.assertAlmostEqual(partial.height(), 90.0)
+
+    def _gray_ratio(self, image):
+        # 只扫轨道内部、避开手柄/游标/边框；选区叠色后灰块仍明显暗于白底
+        xs, ys = [], []
+        for y in range(D.TIMELINE_RULER_H + 2,
+                       D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H - 2):
+            # 避开左/右手柄与游标（出点手柄在 x≈63..73，会污染测量）
+            for x in range(14, 60):
+                c = image.pixelColor(x, y)
+                if c.red() < 160 and c.green() < 180:
+                    xs.append(x)
+                    ys.append(y)
+        self.assertTrue(xs, '灰色方块未被绘制')
+        return (max(xs) - min(xs) + 1) / (max(ys) - min(ys) + 1)
+
+    def test_truncated_last_tile_not_squeezed_sequence(self):
+        from gui.widgets.timeline import TimelineClip
+        self.view.set_sequence([
+            TimelineClip(source='a.mp4', name='a', start=0.0, end=40.0,
+                         duration=300.0, sprites=self._square_sheet())],
+            selected=0)
+        self.view.set_px_per_sec(1.5)   # 格宽 128px≈85s，40s 在格中间截断
+        self.view.resize(800, 140)
+        ratio = self._gray_ratio(self.view.grab().toImage())
+        self.assertGreater(ratio, 0.85)
+        self.assertLess(ratio, 1.15)
+
+    def test_truncated_last_tile_not_squeezed_legacy(self):
+        self.view.set_duration(40.0)
+        self.view.set_sprites(self._square_sheet())
+        self.view.set_range(0.0, 0.0)   # 去掉选区叠色，纯灰块测量
+        self.view.set_px_per_sec(1.5)
+        self.view.resize(800, 140)
+        ratio = self._gray_ratio(self.view.grab().toImage())
+        self.assertGreater(ratio, 0.85)
+        self.assertLess(ratio, 1.15)
+
+
+class TestReorder(_Base):
+    """素材块拖拽换位：点击定位 / 刻度尺 scrub 不受影响"""
+
+    def _clips(self):
+        from gui.widgets.timeline import TimelineClip
+        return [
+            TimelineClip(source='a.mp4', name='a', start=0.0,
+                         end=10.0, duration=10.0),
+            TimelineClip(source='b.mp4', name='b', start=0.0,
+                         end=6.0, duration=6.0),
+            TimelineClip(source='c.mp4', name='c', start=0.0,
+                         end=4.0, duration=4.0),
+        ]
+
+    def _event(self, kind, scene_x, scene_y, buttons):
+        point = self.view.mapFromScene(QPointF(scene_x, scene_y))
+        button = (Qt.MouseButton.NoButton
+                  if kind == QEvent.Type.MouseMove
+                  else Qt.MouseButton.LeftButton)
+        return QMouseEvent(kind, QPointF(point),
+                           QPointF(self.view.mapToGlobal(point)),
+                           button, buttons, Qt.KeyboardModifier.NoModifier)
+
+    def _prepare(self):
+        self.view.set_sequence(self._clips(), selected=0)
+        self.view.set_px_per_sec(20.0)
+        self.view.resize(800, 140)
+        self.view.show()
+        QApplication.processEvents()
+
+    def test_drag_clip_body_reorders(self):
+        self._prepare()
+        captured = []
+        self.view.clip_moved.connect(lambda f, t: captured.append((f, t)))
+        y = D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H / 2
+        self.view.mousePressEvent(self._event(
+            QEvent.Type.MouseButtonPress, self.view.time_to_x(2.0), y,
+            Qt.MouseButton.LeftButton))
+        self.view.mouseMoveEvent(self._event(
+            QEvent.Type.MouseMove, self.view.time_to_x(13.0), y,
+            Qt.MouseButton.LeftButton))
+        self.view.grab()   # 换位指示器绘制不崩溃
+        self.view.mouseReleaseEvent(self._event(
+            QEvent.Type.MouseButtonRelease, self.view.time_to_x(13.0), y,
+            Qt.MouseButton.NoButton))
+        self.assertEqual(captured, [(0, 2)])
+
+    def test_click_without_drag_seeks_not_reorders(self):
+        self._prepare()
+        moved, seeks = [], []
+        self.view.clip_moved.connect(lambda f, t: moved.append((f, t)))
+        self.view.seek_requested.connect(seeks.append)
+        y = D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H / 2
+        self.view.mousePressEvent(self._event(
+            QEvent.Type.MouseButtonPress, self.view.time_to_x(2.0), y,
+            Qt.MouseButton.LeftButton))
+        self.view.mouseReleaseEvent(self._event(
+            QEvent.Type.MouseButtonRelease, self.view.time_to_x(2.0), y,
+            Qt.MouseButton.NoButton))
+        self.assertEqual(moved, [])
+        self.assertTrue(seeks)
+
+    def test_ruler_drag_scrubs_not_reorders(self):
+        self._prepare()
+        moved = []
+        self.view.clip_moved.connect(lambda f, t: moved.append((f, t)))
+        self.view.mousePressEvent(self._event(
+            QEvent.Type.MouseButtonPress, self.view.time_to_x(2.0), 10.0,
+            Qt.MouseButton.LeftButton))
+        self.view.mouseMoveEvent(self._event(
+            QEvent.Type.MouseMove, self.view.time_to_x(8.0), 10.0,
+            Qt.MouseButton.LeftButton))
+        self.view.mouseReleaseEvent(self._event(
+            QEvent.Type.MouseButtonRelease, self.view.time_to_x(8.0), 10.0,
+            Qt.MouseButton.NoButton))
+        self.assertEqual(moved, [])
+        self.assertAlmostEqual(self.view.playhead, 8.0)
+
+    def test_reorder_keeps_zoom_when_total_unchanged(self):
+        self.view.set_sequence(self._clips(), selected=0)
+        self.view.set_px_per_sec(30.0)
+        self.view.set_sequence(list(reversed(self._clips())), selected=0)
+        self.assertAlmostEqual(self.view.px_per_sec, 30.0)
 
 
 if __name__ == '__main__':

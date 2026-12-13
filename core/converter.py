@@ -160,6 +160,7 @@ class MediaConverter:
         self._active_processes: set = set()
         self._process_lock = threading.Lock()
         self._callback_lock = threading.Lock()
+        self._callbacks_owner = None
         self._cancel_event = threading.Event()
         self._cancel_gen = 0
         self._gpu_warned = False
@@ -188,7 +189,9 @@ class MediaConverter:
         """子进程自然结束后注销登记（公开接口）"""
         self._unregister_process(process)
 
-    def set_callbacks(self, on_log=None, on_progress=None, on_progress_pct=None, on_eta=None):
+    def set_callbacks(self, on_log=None, on_progress=None, on_progress_pct=None,
+                      on_eta=None, owner=None):
+        """桥接回调；``owner`` 标记当前持有者（worker），供代际防护"""
         with self._callback_lock:
             if on_log is not None:
                 self._on_log = on_log
@@ -198,10 +201,20 @@ class MediaConverter:
                 self._on_progress_pct = on_progress_pct
             if on_eta is not None:
                 self._on_eta = on_eta
+            if owner is not None:
+                self._callbacks_owner = owner
 
-    def reset_callbacks(self):
-        """清除回调引用（worker 完成/失败后调用），防止悬空闭包指向已删除的 QThread。"""
+    def reset_callbacks(self, owner=None):
+        """清除回调引用（worker 完成/失败后调用），防止悬空闭包指向已删除的 QThread。
+
+        传入 ``owner`` 时只允许当前持有者清除：取消超时后旧线程仍在运行，
+        其 finally 里的 reset 不能清掉新 worker 刚桥接的回调（共享 converter）。
+        """
         with self._callback_lock:
+            if (owner is not None and self._callbacks_owner is not None
+                    and owner is not self._callbacks_owner):
+                return
+            self._callbacks_owner = None
             self._on_log = lambda lvl, msg: None
             self._on_progress = lambda msg: None
             self._on_progress_pct = lambda pct: None
@@ -343,6 +356,10 @@ class MediaConverter:
         """关键帧时间戳列表（剪辑时间轴吸附 / 流复制校验；失败返回空列表）"""
         return self._probe.get_keyframes(filepath)
 
+    def cancel_probes(self) -> None:
+        """终止探测子进程（雪碧图 / 关键帧 worker 取消时联动收尸）"""
+        self._probe.cancel_active()
+
     def get_streams(self, filepath: str) -> List[Dict]:
         """音轨 / 字幕轨列表（多轨选择；失败返回空列表）"""
         return self._probe.get_streams(filepath)
@@ -354,7 +371,8 @@ class MediaConverter:
 
     def run_command(self, cmd: List[str], input_file: str, output_file: str,
                     opts: Optional[ConvertOptions] = None,
-                    add_to_history: bool = False) -> bool:
+                    add_to_history: bool = False,
+                    progress_duration: Optional[float] = None) -> bool:
         """执行一条由调用方构建的 FFmpeg 命令（剪辑页高级导出用）
 
         复用 ``_run_ffmpeg`` 的进度 / 取消 / 超时 / 失败诊断 / 半成品清理，
@@ -367,6 +385,8 @@ class MediaConverter:
             output_file: 输出文件
             opts: 进度 / 历史相关的基础选项（可为空）
             add_to_history: 是否写历史（默认 False）
+            progress_duration: 真实输出时长（秒）；高级 / 多段导出的输出是
+                选区 span 或多段总时长，用它做进度基准，避免按源全时长估算
 
         Returns:
             bool: 是否成功
@@ -381,7 +401,8 @@ class MediaConverter:
             gen = self._cancel_gen
         return self._run_ffmpeg(
             cmd, input_file, output_file, Path(output_file).suffix.lower(),
-            opts or ConvertOptions(), add_to_history, gen)
+            opts or ConvertOptions(), add_to_history, gen,
+            progress_duration=progress_duration)
 
     def split_segments(self, input_file: str, output_dir: str, seconds: int,
                        prefix: str = 'part') -> List[str]:
@@ -418,6 +439,15 @@ class MediaConverter:
             self._register_process(process)
             timeout = max(600.0, self.get_duration(input_file) * 2 + 120)
             _out, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            logger.warning("分段导出超时，已终止")
+            if process is not None:
+                process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            return []
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             logger.warning("分段导出失败: %s", exc)
             return []
@@ -459,6 +489,15 @@ class MediaConverter:
             self._register_process(process)
             _out, stderr = process.communicate(
                 timeout=FFMPEG_SUBPROCESS_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            logger.warning("字幕提取超时，已终止")
+            if process is not None:
+                process.kill()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    pass
+            return False
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
             logger.warning("字幕提取失败: %s", exc)
             return False
@@ -654,7 +693,8 @@ class MediaConverter:
     def _run_ffmpeg(self, cmd: List[str], input_file: str, output_file: str,
                     output_ext: str, opts: ConvertOptions, add_to_history: bool = True,
                     gen: Optional[int] = None,
-                    failure_sink: Optional[Dict] = None) -> bool:
+                    failure_sink: Optional[Dict] = None,
+                    progress_duration: Optional[float] = None) -> bool:
         process = None
         reader_thread = None
         snapshot = None
@@ -662,6 +702,8 @@ class MediaConverter:
         started = False
         try:
             total_duration = self.get_duration(input_file)
+            if progress_duration is not None and progress_duration > 0:
+                total_duration = float(progress_duration)
             if opts.trim_duration:
                 parsed = self._progress.parse_time_to_seconds(opts.trim_duration)
                 if parsed > 0:
@@ -692,6 +734,7 @@ class MediaConverter:
             # 用独立读取线程消费 stdout 管道，主线程以非阻塞方式取行，
             # 这样 ffmpeg 挂起（管道保持打开、不再输出）时超时仍能触发。
             line_queue: Queue = Queue()
+            draining = False
 
             def _drain_stdout():
                 try:
@@ -715,10 +758,16 @@ class MediaConverter:
 
             while True:
                 try:
-                    line = line_queue.get(timeout=0.1)
+                    line = line_queue.get(timeout=0.05 if draining else 0.1)
                 except Empty:
-                    if process.poll() is not None:
+                    if draining:
                         break
+                    if process.poll() is not None:
+                        # 进程已退出：等读线程把管道剩余行投递完再收尾，
+                        # 否则快速失败时真正的错误尾行会丢失
+                        reader_thread.join(timeout=2.0)
+                        draining = True
+                        continue
                     if time.monotonic() >= deadline:
                         timed_out = True
                         break

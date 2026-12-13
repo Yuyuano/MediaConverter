@@ -28,7 +28,10 @@ class ThumbnailWorker(QThread):
             else:
                 self._unlink(tmp.name)
                 tmp = None
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+            if tmp and os.path.exists(tmp.name):
+                self._unlink(tmp.name)
+        except Exception:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
             if tmp and os.path.exists(tmp.name):
                 self._unlink(tmp.name)
 

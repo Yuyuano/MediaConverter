@@ -12,6 +12,9 @@
 ----------------------------
 * **等比分格**：每帧宽度 = 轨道高度 × 源宽高比（竖屏/超宽按
   ``TIMELINE_MIN_FRAME_W`` 兜底），不再把每格强制拉成细长条；
+* **边界裁剪**：被段尾 / 片尾截断的格子按可见宽度等比裁剪源矩形
+  （clipping 语义，与 Resolve / Premiere 胶片条一致），绝不把整格
+  画面挤进剩余宽度——旧实现后者会让尾部缩略图横向压缩变形；
 * **按缩放抽帧**：格子覆盖的时间跨度随缩放变化，取样时间取格子中心对应的
   雪碧图；放大到超过抽帧间隔时同一帧会重复（与 DaVinci Resolve 的
   Filmstrip 行为一致：帧数取决于缩放级别，不把几百张图硬塞进轨道）；
@@ -102,11 +105,13 @@ class TimelineView(QGraphicsView):
 
     Signals:
         seek_requested: 用户点击 / 拖动游标，请求播放器定位到该秒（序列时间）
-        range_changed: 入点或出点被拖动，携带当前选段的 ``(start, end)``（序列时间）
+        range_changed: 单段模式入点或出点被拖动，携带 ``(start, end)``；
+            序列模式只发 ``clip_trim_changed``（避免同一份入出点写两遍）
         clip_selected: 选中的是第几段（-1 = 无）
         clip_trim_changed: 选中段的入/出点被拖动，携带 ``(段序号, 源内入点, 源内出点)``
         clip_dropped: 从视频池拖入视频，携带 ``(源路径, 插入序号)``
         clip_delete_requested: 右键菜单里点了「删除片段」，携带段序号
+        clip_moved: 素材块被拖拽换位，携带 ``(原段序号, 插入序号)``
         scrub_started / scrub_finished: 拖动开始 / 结束（其间可暂停预览刷新）
     """
     seek_requested = pyqtSignal(float)
@@ -115,6 +120,7 @@ class TimelineView(QGraphicsView):
     clip_trim_changed = pyqtSignal(int, float, float)
     clip_dropped = pyqtSignal(str, int)
     clip_delete_requested = pyqtSignal(int)
+    clip_moved = pyqtSignal(int, int)
     scrub_started = pyqtSignal()
     scrub_finished = pyqtSignal()
     zoom_changed = pyqtSignal(float)      # 每秒像素数变化（右下缩放条同步用）
@@ -133,6 +139,11 @@ class TimelineView(QGraphicsView):
         self._pixmap_cache = {}
         self._drag_mode = ''
         self._scrubbing = False
+        self._press_clip = -1
+        self._press_x = 0.0
+        self._trim_anchor = None
+        self._reorder_from = -1
+        self._reorder_to = -1
         self.setScene(_TimelineScene(self))
         self.setObjectName("timelineView")
         self.setFrameShape(QFrame.Shape.NoFrame)
@@ -146,7 +157,8 @@ class TimelineView(QGraphicsView):
         self.setAcceptDrops(True)
         # 方向键快捷键绑定在本控件上（WidgetWithChildrenShortcut），点击时取焦点
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setToolTip('滚轮缩放；拖动入/出点手柄；Shift 吸附关键帧；从视频池拖入素材')
+        self.setToolTip('滚轮缩放；拖动入/出点手柄；Shift 吸附关键帧；'
+                        '从视频池拖入素材；拖动素材块换位')
         self._refresh_scene_rect()
 
     # ── 主题 ────────────────────────────────────────────
@@ -180,11 +192,15 @@ class TimelineView(QGraphicsView):
 
     @property
     def selection(self) -> Tuple[float, float]:
-        """当前选段的入/出点（序列时间）；无选中段时退回旧语义"""
+        """当前选段在序列时间轴上的区间（= 保留 span）；无选中段时退回旧语义
+
+        片段矩形左缘 = 入点、右缘 = 出点（胶片条只画保留内容），
+        手柄 / 选区高亮 / 命中都用这套坐标，与胶片条严格对齐。
+        """
         if self._clips and 0 <= self._selected < len(self._clips):
             clip = self._clips[self._selected]
             start = self._clip_global_start(self._selected)
-            return (start + clip.start, start + clip.end)
+            return (start, start + clip.span)
         return (self._start, self._end)
 
     @property
@@ -221,6 +237,7 @@ class TimelineView(QGraphicsView):
             clips: :class:`TimelineClip` 列表（页面从 core 序列映射）
             selected: 载入后选中的段序号（-1 表示不选中）
         """
+        previous_total = self.duration
         self._clips = list(clips or [])
         if self._clips:
             self._selected = min(max(0, int(selected)),
@@ -232,7 +249,10 @@ class TimelineView(QGraphicsView):
         self._start = 0.0
         self._end = total
         self._playhead = min(self._playhead, total)
-        self._fit_zoom()
+        # 总时长不变（拖拽换位）保留用户当前缩放；增删段才重新适应
+        if not (self._clips and previous_total > 0
+                and abs(total - previous_total) < 1e-6):
+            self._fit_zoom()
         self._refresh_scene_rect()
         self.viewport().update()
         self.zoom_changed.emit(self._px_per_sec)
@@ -401,9 +421,19 @@ class TimelineView(QGraphicsView):
             first, second = second, first
         return (first, second)
 
-    def snap_time(self, seconds: float, tolerance_px: float = 8.0) -> float:
-        """把时间吸附到最近关键帧（阈值按像素换算）；无关键帧时原样返回"""
-        value = self._clamp_time(seconds)
+    def snap_time(self, seconds: float, tolerance_px: float = 8.0,
+                  max_time: Optional[float] = None) -> float:
+        """把时间吸附到最近关键帧（阈值按像素换算）；无关键帧时原样返回
+
+        默认钳制到序列总时长；拖入/出点手柄时可用 ``max_time`` 把上限放宽
+        到选段源时长，缩短后 Shift 仍能吸附回原关键帧。
+        """
+        try:
+            raw = float(seconds)
+        except (TypeError, ValueError):
+            return 0.0
+        upper = self.duration if max_time is None else max(0.0, float(max_time))
+        value = max(0.0, min(raw, upper))
         if not self._keyframes or self._px_per_sec <= 0:
             return value
         tolerance = tolerance_px / self._px_per_sec
@@ -529,7 +559,8 @@ class TimelineView(QGraphicsView):
                     continue
                 painter.drawPixmap(
                     QRectF(x, track_top, width, D.TIMELINE_TRACK_H),
-                    pixmap, QRectF(*index.tile_rect(sheet, col, row)))
+                    pixmap,
+                    self._scaled_source_rect(index, tile, width, frame))
         finally:
             painter.restore()
 
@@ -579,6 +610,19 @@ class TimelineView(QGraphicsView):
             pixmap = QPixmap(path)
             self._pixmap_cache[path] = pixmap
         return pixmap
+
+    def _scaled_source_rect(self, index: SpriteIndex, tile, draw_width: float,
+                            frame_width: int) -> QRectF:
+        """胶片格源矩形：可见宽度不足时等比裁剪（clipping 语义）
+
+        缩略图宽高比必须恒等于源宽高比。段尾 / 片尾把格子截断时只能裁掉
+        源矩形右侧部分（画面比例不变），不能把整格挤进剩余宽度。
+        """
+        rect = QRectF(*index.tile_rect(*tile))
+        full = float(frame_width + 1)
+        if draw_width < full:
+            rect.setWidth(rect.width() * max(0.0, draw_width) / full)
+        return rect
 
     # ── 多段序列绘制 ────────────────────────────────────
     def _clip_frame_width(self, clip: TimelineClip) -> int:
@@ -632,7 +676,9 @@ class TimelineView(QGraphicsView):
             while x < visible_x1 - 0.5:
                 end = min(x + frame + 1.0, x1)
                 if end > x:
-                    local_center = ((x - x0) + (end - x) / 2.0) / self._px_per_sec
+                    # 取样用完整格中心：拖入/出点时格子身份稳定，只改变
+                    # 可见区域（源时间锚定的胶片条，与 Resolve 行为一致）
+                    local_center = ((x - x0) + frame / 2.0) / self._px_per_sec
                     source_time = clip.start + min(max(0.0, local_center),
                                                    clip.span)
                     tile = index.tile_for_time(source_time)
@@ -645,7 +691,8 @@ class TimelineView(QGraphicsView):
                                     QRectF(x, track_top, end - x,
                                            D.TIMELINE_TRACK_H),
                                     pixmap,
-                                    QRectF(*index.tile_rect(sheet, col, row)))
+                                    self._scaled_source_rect(
+                                        index, tile, end - x, frame))
                 x += frame
         finally:
             painter.restore()
@@ -695,6 +742,8 @@ class TimelineView(QGraphicsView):
             self._paint_trim_handles(painter, accent, track_top,
                                      self.time_to_x(self._start),
                                      self.time_to_x(self._end))
+        if self._drag_mode == 'reorder':
+            self._paint_reorder_indicator(painter, accent, track_top)
         # 播放游标
         x = self.time_to_x(self._playhead)
         painter.setPen(QPen(accent, D.TIMELINE_PLAYHEAD_W))
@@ -707,6 +756,26 @@ class TimelineView(QGraphicsView):
         painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(QPen(self._token('stroke', QPalette.ColorRole.Mid), 1))
         painter.drawRect(track_rect)
+
+    def _paint_reorder_indicator(self, painter: QPainter, accent: QColor,
+                                 track_top: float):
+        """拖拽换位：被拖段半透明遮罩 + 插入位置指示线"""
+        if 0 <= self._reorder_from < len(self._clips):
+            start = self._clip_global_start(self._reorder_from)
+            x0 = self.time_to_x(start)
+            x1 = self.time_to_x(start + self._clips[self._reorder_from].span)
+            mask = QColor(self._token('card', QPalette.ColorRole.Window))
+            mask.setAlpha(120)
+            painter.fillRect(QRectF(x0, track_top, max(0.0, x1 - x0),
+                                    D.TIMELINE_TRACK_H), mask)
+        if 0 <= self._reorder_to <= len(self._clips):
+            boundary = (self._clip_global_start(self._reorder_to)
+                        if self._reorder_to < len(self._clips)
+                        else self.duration)
+            x = self.time_to_x(boundary)
+            painter.setPen(QPen(accent, 3))
+            painter.drawLine(QPointF(x, 2.0),
+                             QPointF(x, track_top + D.TIMELINE_TRACK_H))
 
     def _paint_selection_range(self, painter: QPainter, accent: QColor,
                                track_top: float, start: float, end: float):
@@ -738,8 +807,6 @@ class TimelineView(QGraphicsView):
     def _paint_sequence_overlay(self, painter: QPainter, accent: QColor,
                                 track_top: float):
         """多段序列前景：选中段描边、入出点高亮、段名、裁剪手柄"""
-        mask = QColor(self._token('card', QPalette.ColorRole.Window))
-        mask.setAlpha(150)
         font = QFont(self.font())
         font.setPixelSize(D.FONT_CAPTION)
         for position, clip in enumerate(self._clips):
@@ -748,21 +815,9 @@ class TimelineView(QGraphicsView):
             x1 = self.time_to_x(start + clip.span)
             selected = position == self._selected
             if selected:
-                trim_start = start + clip.start
-                trim_end = start + clip.end
-                trim_x0 = self.time_to_x(trim_start)
-                trim_x1 = self.time_to_x(trim_end)
-                # 裁掉的片头/片尾压暗，保留区间保持原亮度并叠加选区色
-                if clip.start > 1e-6:
-                    painter.fillRect(QRectF(x0, track_top,
-                                            max(0.0, trim_x0 - x0),
-                                            D.TIMELINE_TRACK_H), mask)
-                if clip.end < clip.duration - 1e-6:
-                    painter.fillRect(QRectF(trim_x1, track_top,
-                                            max(0.0, x1 - trim_x1),
-                                            D.TIMELINE_TRACK_H), mask)
+                # 片段矩形即保留 span：整段高亮，手柄在左右缘
                 self._paint_selection_range(painter, accent, track_top,
-                                            trim_start, trim_end)
+                                            start, start + clip.span)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.setPen(QPen(accent, 2))
                 painter.drawRect(QRectF(x0 + 1, track_top + 1,
@@ -796,8 +851,8 @@ class TimelineView(QGraphicsView):
             start = self._clip_global_start(self._selected)
             self._paint_trim_handles(
                 painter, accent, track_top,
-                self.time_to_x(start + selected_clip.start),
-                self.time_to_x(start + selected_clip.end))
+                self.time_to_x(start),
+                self.time_to_x(start + selected_clip.span))
 
     # ── 交互 ────────────────────────────────────────────
     def _hit_test(self, scene_x: float) -> str:
@@ -808,8 +863,8 @@ class TimelineView(QGraphicsView):
             if clip is None:
                 return 'playhead'
             offset = self._clip_global_start(self._selected)
-            start_x = self.time_to_x(offset + clip.start)
-            end_x = self.time_to_x(offset + clip.end)
+            start_x = self.time_to_x(offset)
+            end_x = self.time_to_x(offset + clip.span)
         else:
             start_x = self.time_to_x(self._start)
             end_x = self.time_to_x(self._end)
@@ -859,6 +914,7 @@ class TimelineView(QGraphicsView):
         if not mode:
             super().mousePressEvent(event)
             return
+        self._press_clip = -1
         if mode == 'playhead' and self._clips:
             index = self._clip_at(position.x())
             if index >= 0 and index != self._selected:
@@ -867,7 +923,20 @@ class TimelineView(QGraphicsView):
                 # 加载期间单独发的 seek 会被丢掉，点击其它段会停在片段开头。
                 self._selected = index
                 self.viewport().update()
+            # 素材块内按下：水平拖动超阈值进入换位；刻度尺上按下仍是游标 scrub
+            if (D.TIMELINE_RULER_H <= position.y()
+                    <= D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H):
+                self._press_clip = index
+                self._press_x = position.x()
         self._drag_mode = mode
+        if mode in ('start', 'end') and self._clips:
+            clip = self.selected_clip
+            if clip is not None:
+                # 按下锚点：拖动期间以锚点位移改入/出点，避免逐帧积分漂移
+                anchor_time = ((position.x() - D.TIMELINE_MARGIN)
+                               / self._px_per_sec if self._px_per_sec > 0
+                               else 0.0)
+                self._trim_anchor = (anchor_time, clip.start, clip.end)
         self._scrubbing = True
         self.setFocus(Qt.FocusReason.MouseFocusReason)
         self.scrub_started.emit()
@@ -877,13 +946,29 @@ class TimelineView(QGraphicsView):
     def mouseMoveEvent(self, event):               # noqa: N802 (Qt 接口)
         if not self._drag_mode:
             position = self.mapToScene(event.position().toPoint())
-            self.viewport().setCursor(
-                Qt.CursorShape.SplitHCursor
-                if self._hit_test(position.x()) in ('start', 'end')
-                else Qt.CursorShape.PointingHandCursor)
+            if self._hit_test(position.x()) in ('start', 'end'):
+                cursor = Qt.CursorShape.SplitHCursor
+            elif (self._clips
+                    and D.TIMELINE_RULER_H <= position.y()
+                    <= D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H):
+                cursor = Qt.CursorShape.OpenHandCursor
+            else:
+                cursor = Qt.CursorShape.PointingHandCursor
+            self.viewport().setCursor(cursor)
             super().mouseMoveEvent(event)
             return
         position = self.mapToScene(event.position().toPoint())
+        if (self._drag_mode == 'playhead' and self._press_clip >= 0
+                and abs(position.x() - self._press_x) > D.TIMELINE_REORDER_PX):
+            self._drag_mode = 'reorder'
+            self._reorder_from = self._press_clip
+            self._press_clip = -1
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+        if self._drag_mode == 'reorder':
+            self._reorder_to = self._insert_index(position.x())
+            self.viewport().update()
+            event.accept()
+            return
         self._apply_drag(position.x(),
                          snap=event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
         event.accept()
@@ -892,6 +977,22 @@ class TimelineView(QGraphicsView):
         if not self._drag_mode:
             super().mouseReleaseEvent(event)
             return
+        if self._drag_mode == 'reorder':
+            from_index, to_index = self._reorder_from, self._reorder_to
+            self._drag_mode = ''
+            self._scrubbing = False
+            self._press_clip = -1
+            self._reorder_from = -1
+            self._reorder_to = -1
+            self.scrub_finished.emit()
+            self.viewport().setCursor(Qt.CursorShape.PointingHandCursor)
+            self.viewport().update()
+            if from_index >= 0 and to_index >= 0:
+                self.clip_moved.emit(from_index, to_index)
+            event.accept()
+            return
+        self._press_clip = -1
+        self._trim_anchor = None
         self._drag_mode = ''
         self._scrubbing = False
         self.scrub_finished.emit()
@@ -919,6 +1020,10 @@ class TimelineView(QGraphicsView):
         if snap:
             time = self.snap_time(time)
         if self._clips and self._selected >= 0:
+            if self._drag_mode in ('start', 'end'):
+                # 入/出点手柄用原始时间：不能钳制到序列总时长，否则拖短后
+                # 总时长变小，手柄永远拉不回源时长（出点被锁在当前尾部）
+                time = self._trim_drag_time(scene_x, snap)
             self._apply_sequence_drag(time)
         elif self._drag_mode == 'start':
             new_start = min(time, self._end - 0.01)
@@ -935,29 +1040,60 @@ class TimelineView(QGraphicsView):
             self.seek_requested.emit(self._playhead)
         self.viewport().update()
 
+    def _trim_drag_time(self, scene_x: float, snap: bool) -> float:
+        """入/出点拖拽的原始时间（只钳非负，不钳序列总时长）
+
+        上限交给 :meth:`_apply_sequence_drag` 按手柄钳制（入点 ≤ 出点、
+        出点 ≤ 源时长）；Shift 吸附时把吸附上限放宽到选段源时长。
+        """
+        if self._px_per_sec <= 0:
+            return 0.0
+        # 不钳非负：入点手柄左拖（拉回片头）需要负位移，上下限由手柄钳制
+        raw = (float(scene_x) - D.TIMELINE_MARGIN) / self._px_per_sec
+        if snap:
+            clip = self.selected_clip
+            if clip is not None:
+                offset = self._clip_global_start(self._selected)
+                upper = offset + (clip.duration if clip.duration > 0
+                                  else clip.end)
+                return self.snap_time(raw, max_time=upper)
+        return raw
+
     def _apply_sequence_drag(self, time: float):
-        """序列模式：拖动选中段的入/出点手柄（源内时间）或移动播放游标"""
+        """序列模式：拖动选中段入/出点手柄（相对位移）或移动播放游标
+
+        片段矩形 = 保留 span（左缘入点 / 右缘出点）。手柄按「相对按下锚点
+        （无锚点时相对当前手柄位置）的位移」改源内入/出点，与胶片条坐标
+        严格一致；旧实现把序列时间当源内绝对时间，入点 > 0 时手柄错位。
+        """
         clip = self.selected_clip
         if clip is None:
             return
         offset = self._clip_global_start(self._selected)
         if self._drag_mode == 'start':
-            local = max(0.0, min(time - offset, clip.end - 0.01))
-            clip.start = local
-            self._playhead = offset + local
+            base_x, base = self._trim_base(offset, clip.start)
+            delta = time - base_x
+            clip.start = max(0.0, min(base + delta, clip.end - 0.01))
+            self._playhead = offset
             self.clip_trim_changed.emit(self._selected, clip.start, clip.end)
-            self.range_changed.emit(offset + clip.start, offset + clip.end)
         elif self._drag_mode == 'end':
             upper = clip.duration if clip.duration > 0 else clip.end
-            local = min(max(time - offset, clip.start + 0.01), upper)
-            clip.end = local
-            self._playhead = offset + local
+            base_x, base = self._trim_base(offset + clip.span, clip.end)
+            delta = time - base_x
+            clip.end = min(max(base + delta, clip.start + 0.01), upper)
+            self._playhead = offset + clip.span
             self.clip_trim_changed.emit(self._selected, clip.start, clip.end)
-            self.range_changed.emit(offset + clip.start, offset + clip.end)
         else:
             self._playhead = min(max(0.0, time), self.duration)
             self.seek_requested.emit(self._playhead)
         self._refresh_scene_rect()
+
+    def _trim_base(self, handle_x: float, value: float) -> Tuple[float, float]:
+        """裁剪拖拽基准：优先按下锚点（拖动期间稳定），否则当前手柄位置"""
+        if self._trim_anchor is not None:
+            anchor_x, a_start, a_end = self._trim_anchor
+            return anchor_x, (a_start if self._drag_mode == 'start' else a_end)
+        return handle_x, value
 
     # ── 从视频池拖入 ────────────────────────────────────
     @staticmethod

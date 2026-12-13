@@ -3,12 +3,12 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
-![Version](https://img.shields.io/badge/version-5.7.3-green.svg)
+![Version](https://img.shields.io/badge/version-5.7.4-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.7.3** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.7.4** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -34,6 +34,10 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 
 <img src="docs/screenshots/gui-edit.png" width="560" alt="视频剪辑页">
 
+**框选裁剪**（画面卡「框选裁剪」按钮或 `Ctrl+Shift+C`）：在源画面定格帧上拖拽框选 / 8 手柄缩放 / 框外暗化 / 比例锁定，实时显示 X/Y/W/H，回车应用 / Esc 取消，与「裁剪 X/Y/宽/高」数值框双向同步（示例图由 `scripts/capture_crop_screenshot.py` 抓取）：
+
+<img src="docs/screenshots/gui-crop-overlay.png" width="560" alt="框选裁剪覆盖层">
+
 **设置**页（左下角「设置」或 `Ctrl+,`：主题 / 动画、窗口、硬件加速、预览画质与代理缓存、默认输出目录与历史）：
 
 <img src="docs/screenshots/gui-settings.png" width="560" alt="设置页">
@@ -50,6 +54,7 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 | GPU 硬件加速 | ✅ | ✅ | NVENC / AMF / QSV / VideoToolbox / VAAPI 自动检测；GUI 总开关在「设置 → 性能」，关闭后全部走 CPU |
 | GPU 码率控制 / lookahead | ✅ | ✅ | VBR / CBR / CQ / CQP + 0-250 帧 lookahead |
 | 裁剪 / 自动黑边检测 | ✅ | ✅ | 检测后自动填入裁剪参数 |
+| 交互式框选裁剪 | ✅ | — | 剪辑页「框选裁剪」（Ctrl+Shift+C）内嵌覆盖层；视频转换 / 图片转换在「画面裁剪」组点蓝色「框选裁剪」按钮**单开独立裁剪页**（图片直接加载、视频截当前帧）；拖拽框选 / 8 手柄缩放 / 框外暗化 / 比例锁定 / 实时 X/Y/W/H / 回车应用 Esc 取消，与数值框双向同步；图片转换的裁剪 / 旋转 / 翻转同样生效 |
 | 旋转 / 翻转 / 流复制 / 音频控制 | ✅ | ✅ | 90°·270°、镜像、去音频、换音轨 |
 | 批量转换 | ✅ | ✅ | 并发 2；支持暂停 / 恢复与任务重排；GUI 可统一设置码率控制 / lookahead |
 | 媒体信息 / 命令预览 | ✅ | ✅ | 转换前预览完整 FFmpeg 命令行 |
@@ -262,7 +267,7 @@ set MEDIACONVERTER_LANG=en   # English
 
 ### 🧭 待定计划
 
-- **剪辑页交互式框选裁剪**：在预览画面上直接拖拽 / 缩放裁剪框（8 个手柄、框外暗化、比例锁定、实时显示 X/Y/W/H，回车应用 / Esc 取消），并与现有「裁剪 X/Y/宽/高」数值框双向同步；当前先列为待定，落地前仍使用数值方式裁剪。
+- 暂无待定项。原「剪辑页交互式框选裁剪」已落地（见功能特性表与 [video-editing 指南](docs/agent-guides/video-editing.md)）。
 
 ### 🙏 致谢
 

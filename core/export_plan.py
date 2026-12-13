@@ -59,6 +59,8 @@ class ExportPlan:
     extract_subtitle: Optional[Tuple[int, str]] = None
     cleanup_files: List[str] = field(default_factory=list)
     notes: List[str] = field(default_factory=list)
+    #: 真实输出时长（秒）：选区 span / 变速后时长；供进度基准（None = 未知）
+    duration: Optional[float] = None
 
     @property
     def produce_check_path(self) -> str:
@@ -189,7 +191,8 @@ def build_export_plan(converter, input_file: str, output_file: str,
         notes = []
         if stream_copy and normalized.has_advanced_effects():
             notes.append('流复制模式已忽略高级处理参数（无损切割优先）')
-        return ExportPlan(cmd=cmd, output_file=output_file, notes=notes)
+        return ExportPlan(cmd=cmd, output_file=output_file, notes=notes,
+                          duration=_output_duration(normalized, source_duration))
 
     notes: List[str] = []
     cleanup: List[str] = []
@@ -283,17 +286,25 @@ def build_export_plan(converter, input_file: str, output_file: str,
             notes.append('响度归一化 loudnorm（I=-16 LUFS / TP=-1.5 dBTP）')
 
     use_complex = watermark_index is not None
+    audio_in = (f'[0:a:{int(normalized.audio_track)}]'
+                if normalized.audio_track is not None else '[0:a]')
     if use_complex:
         filters, video_out = _watermark_overlay_filters(
             normalized, watermark_index, video_chain)
         if audio_chain:
-            filters.append(f'[0:a]{",".join(audio_chain)}[aout]')
+            filters.append(f'{audio_in}{",".join(audio_chain)}[aout]')
         cmd.extend(['-filter_complex', ';'.join(filters)])
         cmd.extend(['-map', video_out])
         if audio_chain:
             cmd.extend(['-map', '[aout]'])
         elif not opts.remove_audio:
-            cmd.extend(['-map', '0:a?'])
+            # 复杂图分支同样尊重音轨选择：只 map 选中的轨，而非全部音轨
+            if normalized.audio_track is not None:
+                cmd.extend(['-map', f'0:a:{int(normalized.audio_track)}'])
+            else:
+                cmd.extend(['-map', '0:a?'])
+        if normalized.audio_track is not None:
+            notes.append(f'音轨选择：第 {normalized.audio_track + 1} 条')
     else:
         if is_video_output and video_chain:
             cmd.extend(['-vf', ','.join(video_chain)])
@@ -366,7 +377,20 @@ def build_export_plan(converter, input_file: str, output_file: str,
                       segment_pattern=segment_pattern,
                       segment_seconds=segment_seconds,
                       extract_subtitle=extract_subtitle,
-                      cleanup_files=cleanup, notes=notes)
+                      cleanup_files=cleanup, notes=notes,
+                      duration=_output_duration(normalized, source_duration))
+
+
+def _output_duration(normalized: EditModel, source_duration: float) -> Optional[float]:
+    """输出时长 = 选区 span / 变速倍率；源时长与出点都未知时返回 None"""
+    if source_duration <= 0 and normalized.end is None:
+        return None
+    end = normalized.end if normalized.end is not None else source_duration
+    span = max(0.0, float(end) - float(normalized.start))
+    speed = float(normalized.speed or 1.0)
+    if speed <= 0:
+        return None
+    return span / speed if abs(speed - 1.0) > 1e-9 else span
 
 
 def _base_video_chain(builder: CommandBuilder, opts) -> List[str]:

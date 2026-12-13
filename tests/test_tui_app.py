@@ -191,6 +191,7 @@ async def _reset_shared_app(session, profile: str = 'default') -> None:
     app._batch_paused = False
     app._installing_ffmpeg = False
     app._file_info = {}
+    app._last_progress_post.clear()
     app._notified_versions.clear()
     # 自动检查更新在共享会话里已由模块开头付过一次；用例之间不再触发真实网络
     app._auto_check_started = True
@@ -466,6 +467,24 @@ class TestTuiInteractions(_TuiCase):
             self.assertEqual(app.focused.id, 'filter')
             self.assertEqual(app.query_one('#tabs', TabbedContent).active, 'pane-result')
 
+    async def test_progress_pct_and_eta_not_blocked_by_progress_line(self):
+        """progress → pct → eta 连发时，progress 不能把 pct / eta 一起节流掉"""
+        async with _app() as (app, pilot, _converter):
+            app._mode = 'single'
+            app._last_progress_post.clear()
+            # core/converter.py 每条进度行依次回调 on_progress → on_progress_pct → on_eta
+            app._post('progress', 'frame=1 time=00:00:01.000')
+            app._post('pct', 42)
+            app._post('eta', '00:01')
+            await settle(pilot)
+            # 共用时间戳的旧实现里进度条整场停在 0、ETA 永远为空
+            self.assertEqual(app._progress_bar().progress, 42)
+            self.assertIn('00:01', str(app.query_one('#eta', Static).content))
+            # 同类事件仍按 100ms 节流（保持原有抑制高频重绘的行为）
+            app._post('pct', 43)
+            await settle(pilot)
+            self.assertEqual(app._progress_bar().progress, 42)
+
     async def test_worker_thread_updates_ui_via_call_from_thread(self):
         """后台线程经 _post → call_from_thread 写入日志面板"""
         async with _app() as (app, pilot, _converter):
@@ -663,6 +682,19 @@ class TestTuiFlows(_TuiCase):
                 await settle(pilot)
             self.assertFalse(run.called)
             self.assertFalse(app._busy)
+
+    async def test_batch_cancelled_task_shows_cancelled(self):
+        """队列对运行中取消回 None：结果表显示「已取消」，不能算失败"""
+        async with _app() as (app, pilot, _converter):
+            app._batch_total = 2
+            app._apply_event('task_done', 1, 'a.mp4', None)
+            app._apply_event('task_done', 2, 'b.mp4', False)
+            await wait_until(
+                pilot, lambda: len(app.query_one('#results', DataTable).rows) == 2)
+            table = app.query_one('#results', DataTable)
+            # 后插入的行置顶：index 0 是失败项，index 1 是被取消项
+            self.assertIn('失败', str(table.get_row_at(0)[3]))
+            self.assertIn('已取消', str(table.get_row_at(1)[3]))
 
     async def test_detect_crop_fills_inputs(self):
         with tempfile.TemporaryDirectory() as tmp:

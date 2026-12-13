@@ -23,7 +23,11 @@ class DetectWorker(QThread):
             name = self.converter.gpu_name
             self.detected.emit(gpu, name)
             self._emit_gpu_status()
-        except Exception as e:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as e:
+            import logging
+            logging.getLogger('MediaConverter').error(f"GPU检测异常: {e}", exc_info=True)
+            self.detected.emit('', '')
+        except Exception as e:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
             import logging
             logging.getLogger('MediaConverter').error(f"GPU检测异常: {e}", exc_info=True)
             self.detected.emit('', '')
@@ -35,7 +39,7 @@ class DetectWorker(QThread):
         """
         try:
             status = getattr(self.converter, 'gpu_status', None)
-        except Exception:
+        except (AttributeError, TypeError, RuntimeError):
             status = None
         try:
             self.gpu_status.emit(status)

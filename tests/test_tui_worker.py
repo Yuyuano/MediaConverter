@@ -308,6 +308,43 @@ class TestConversion(unittest.TestCase):
         converter = _converter()
         self.assertEqual(worker.run_batch(converter, [], worker.Events()), (0, 0))
 
+    def test_run_batch_same_name_different_dirs_gets_unique_outputs(self):
+        """同文件名不同目录 + 统一输出目录：批量输出不能互相覆盖"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sources = []
+            for folder in ('a', 'b'):
+                source = root / folder / 'clip.mp4'
+                source.parent.mkdir()
+                source.write_bytes(b'')
+                sources.append(source)
+            out_dir = root / 'out'
+            out_dir.mkdir()
+            converter = _converter()
+            converter.ffmpeg_path = 'ffmpeg.exe'
+            outputs = []
+
+            def fake_convert(_inp, out, _opts):
+                outputs.append(out)
+                return True
+
+            converter.convert.side_effect = fake_convert
+            requests = [
+                worker.ConvertRequest(
+                    input_file=str(source), media_type='video',
+                    output_format='mkv', output_dir=str(out_dir), options={})
+                for source in sources
+            ]
+            self.assertEqual(
+                worker.run_batch(converter, requests, worker.Events()), (2, 2))
+            self.assertEqual(len(outputs), 2)
+            # 两次转换必须落到不同文件，否则并发写同一个输出会互相覆盖
+            self.assertEqual(len({_real(path) for path in outputs}), 2)
+            self.assertEqual({Path(path).name for path in outputs},
+                             {'clip_converted.mkv', 'clip_converted_1.mkv'})
+            for path in outputs:
+                self.assertEqual(_real(Path(path).parent), _real(out_dir))
+
     def test_command_preview(self):
         converter = _converter()
         converter.build_command.return_value = ['ffmpeg', '-i', 'in.mp4', 'out.mkv']

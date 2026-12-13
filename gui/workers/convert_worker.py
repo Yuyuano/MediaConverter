@@ -25,12 +25,16 @@ class ConvertWorker(MediaWorker):
             self._bridge_callbacks()
             success = self.converter.convert(self.input_file, self.output_file, self.opts)
             self.done.emit(success, self.output_file if success else '')
-        except Exception as e:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as e:
+            import logging
+            logging.getLogger('MediaConverter').error(f"转换工作线程异常: {e}", exc_info=True)
+            self.done.emit(False, '')
+        except Exception as e:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
             import logging
             logging.getLogger('MediaConverter').error(f"转换工作线程异常: {e}", exc_info=True)
             self.done.emit(False, '')
         finally:
-            self.converter.reset_callbacks()
+            self.converter.reset_callbacks(owner=self)
 
 
 class BatchWorker(MediaWorker):
@@ -64,12 +68,16 @@ class BatchWorker(MediaWorker):
                 self._queue.cancel()
             self._queue.process()
             success = True
-        except Exception as e:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as e:
+            import logging
+            logging.getLogger('MediaConverter').error(f"批量工作线程异常: {e}", exc_info=True)
+            self.all_done.emit(0, len(self.tasks))
+        except Exception as e:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
             import logging
             logging.getLogger('MediaConverter').error(f"批量工作线程异常: {e}", exc_info=True)
             self.all_done.emit(0, len(self.tasks))
         finally:
-            self.converter.reset_callbacks()
+            self.converter.reset_callbacks(owner=self)
             # 必须发 done：批量对话框靠它恢复按钮；线程生命周期仍由原生 finished 管。
             self.done.emit(success, '')
 

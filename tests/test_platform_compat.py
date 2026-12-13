@@ -50,6 +50,40 @@ class PlatformConstantTest(unittest.TestCase):
             self.assertIn('Noto Sans', pc.gui_font_family())
 
 
+class LibmpvNamesTest(unittest.TestCase):
+    """libmpv 运行库文件名：三平台返回值与原先 preview_pipeline 内联逻辑一致"""
+
+    def test_windows_names(self):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(pc, 'IS_MACOS', False), \
+                patch.object(pc, 'IS_LINUX', False):
+            self.assertEqual(pc.libmpv_names(),
+                             ('libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll'))
+
+    def test_macos_names(self):
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', True), \
+                patch.object(pc, 'IS_LINUX', False):
+            self.assertEqual(pc.libmpv_names(), ('libmpv.dylib',))
+
+    def test_linux_names(self):
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', False), \
+                patch.object(pc, 'IS_LINUX', True):
+            self.assertEqual(pc.libmpv_names(),
+                             ('libmpv.so', 'libmpv.so.2', 'libmpv.so.1'))
+
+    def test_other_platform_falls_back_to_linux_names(self):
+        with patch.object(pc, 'IS_WINDOWS', False), \
+                patch.object(pc, 'IS_MACOS', False), \
+                patch.object(pc, 'IS_LINUX', False):
+            self.assertEqual(pc.libmpv_names(),
+                             ('libmpv.so', 'libmpv.so.2', 'libmpv.so.1'))
+
+    def test_returns_tuple(self):
+        self.assertIsInstance(pc.libmpv_names(), tuple)
+
+
 class SubprocessFlagsTest(unittest.TestCase):
     """子进程标志：Windows 隐藏控制台 / POSIX 不需要"""
 

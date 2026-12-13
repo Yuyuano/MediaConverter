@@ -27,7 +27,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 - **模态互斥**：启动任务的 `action_*`（convert / batch / preview / probe / detect_crop）先查 `_reject_when_modal()`；`_on_overwrite_decided` / `_on_batch_text` 回调里再查一次 `_ensure_idle()`。Textual 的按键会冒泡到 App，不拦就会在覆盖确认窗上再叠一层。
 - **批量不覆盖**：`run_batch()` 对每个输出先 `unique_path()`（与 GUI 批量一致）；`batch_requests_from_text()` 会校验输入媒体类型，混入的图片 / 音频进 `invalid` 而不是硬转。
 - **英文界面日志**：`localize_core_log()` 翻译高频 core 中文日志（成功 / 失败 / 取消 / 超时 / 错误…），无法翻译的中文在英文界面丢弃（`history/converter.log` 保留原文）。
-- **进度节流**：`_post()` 对 `progress/pct/eta` 做 100ms 节流（100% 放行）；结果表插入走 `DataTable.add_row(index=0)`，不要每行全表重绘。
+- **进度节流**：`_post()` 对 `progress/pct/eta` **按 kind 分别**做 100ms 节流（100% 放行；共用时间戳会让 pct/eta 被 progress 同窗口丢弃）；结果表插入走 `DataTable.add_row(index=0)`，不要每行全表重绘。
 
 - **禁止 `print`**：`tui/` 与 `tui.py` 零 print，输出走 `RichLog` / `notify` / `logging`（`tests/test_tui_layers.py` 静态扫描）。
 - **文案成对**：所有用户可见文案 `t('中文', 'English')`，不要硬编码单语。

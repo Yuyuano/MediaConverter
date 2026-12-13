@@ -32,6 +32,7 @@ import os
 from pathlib import Path
 from typing import Optional
 
+from . import platform_compat as pc
 from .edit import EditModel
 from .paths import program_dir
 from .preview_quality import (
@@ -60,12 +61,13 @@ class PreviewUnavailable(RuntimeError):
 
 
 def _libmpv_names() -> tuple:
-    """当前平台可能的 libmpv 文件名（python-mpv 会按这些名字查找）"""
-    if os.name == 'nt':
-        return ('libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll')
-    if os.uname().sysname == 'Darwin' if hasattr(os, 'uname') else False:
-        return ('libmpv.dylib',)
-    return ('libmpv.so', 'libmpv.so.2', 'libmpv.so.1')
+    """当前平台可能的 libmpv 文件名（平台判断委托 :mod:`core.platform_compat`）
+
+    本模块不做平台分支：文件名列表由
+    :func:`core.platform_compat.libmpv_names` 唯一提供（python-mpv 会按这些
+    名字查找运行库）。
+    """
+    return pc.libmpv_names()
 
 
 def local_libmpv_path() -> Optional[str]:
@@ -198,6 +200,10 @@ class PreviewPipeline:
                 osc=False,
                 input_default_bindings=False,
                 input_vo_keyboard=False,
+                # 嵌入式 GUI 不需要 mpv 往终端打 warn/info 日志（FFmpeg mov
+                # demuxer 的 "timescale not set" 等无害告警会污染控制台）；
+                # 保留 error 级便于诊断，业务告警由本项目 logger 负责。
+                msg_level='all=error',
             )
         except _MPV_ERRORS as exc:
             logger.warning("创建 mpv 播放器失败: %s", exc)

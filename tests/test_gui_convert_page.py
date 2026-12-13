@@ -26,14 +26,17 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
-from PyQt6.QtGui import QKeySequence, QShortcut  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtCore import QObject, pyqtSignal  # noqa: E402
+from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QDialog, QSizePolicy  # noqa: E402
 
 from core import platform_compat as pc  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 from core.target_size import MIN_VIDEO_KBPS, target_size_to_bitrate  # noqa: E402
 from gui import design as D  # noqa: E402
+from gui.dialogs.crop_dialog import CropDialog  # noqa: E402
 from gui.pages.convert_page import ConvertPage, _unique_path  # noqa: E402
+from gui.widgets.param_panel import ParamPanel  # noqa: E402
 from platform_fixtures import posix_platform, windows_platform  # noqa: E402
 
 
@@ -518,6 +521,73 @@ class TestConvertEntry(_ConvertPageTestBase):
         self.assertEqual(Path(output).name, 'clip_compressed_1.MP4')
 
 
+class TestCompressPreview(_ConvertPageTestBase):
+    """智能压缩：预览命令必须与真正执行时构建的命令完全一致。"""
+
+    def _compress_page(self, duration=120.0, target_mb=10, fmt='mp4'):
+        page = self._page()
+        page._current_file = str(self._source_file())
+        if fmt:
+            page.select_format(fmt)
+        page._file_info = {'valid': True, 'duration': duration}
+        page.param_panel.check_compress.setChecked(True)
+        page.param_panel.spin_compress.setValue(target_mb)
+        return page
+
+    @staticmethod
+    def _fake_build_command(input_file, output_file, opts):
+        """模拟 core.Converter.build_command：目标码率会落成 -b:v。"""
+        return ['ffmpeg', '-i', input_file, '-b:v', opts.bitrate, output_file]
+
+    def test_preview_uses_same_compress_options_as_execution(self):
+        page = self._compress_page()
+        self.converter.build_command.side_effect = self._fake_build_command
+        expected_bitrate = f'{target_size_to_bitrate(120.0, 10)}k'
+
+        with patch('gui.pages.convert_page.QMessageBox') as box_cls:
+            page._on_preview()
+        preview_text = box_cls.return_value.setText.call_args.args[0]
+        preview_input, preview_output, preview_opts = (
+            self.converter.build_command.call_args.args)
+
+        # 预览命令真的带上了目标码率（修复前走的是普通转换分支，没有 -b:v）
+        self.assertIn('-b:v', preview_text)
+        self.assertIn(expected_bitrate, preview_text)
+        self.assertEqual(preview_opts.bitrate, expected_bitrate)
+        self.assertEqual(preview_opts.audio_bitrate, '128k')
+        self.assertEqual(preview_opts.preset, 'slow')
+        # 智能压缩自行反推码率，不注入格式基线
+        self.converter.get_default_opts.assert_not_called()
+
+        # 执行路径构建的参数 / 输入 / 输出与预览完全一致
+        page._start_convert = MagicMock()
+        with patch('gui.pages.convert_page.QMessageBox'):
+            page._on_convert()
+        exec_input, exec_output, exec_opts = page._start_convert.call_args.args
+        self.assertEqual(preview_input, exec_input)
+        self.assertEqual(_real(preview_output), _real(exec_output))
+        self.assertEqual(preview_opts, exec_opts)
+        self.assertEqual(Path(preview_output).name, 'clip_compressed.MP4')
+
+    def test_preview_compress_without_duration_warns_and_skips_build(self):
+        page = self._compress_page(duration=0)
+        self.converter.build_command.return_value = ['ffmpeg']
+        with patch('gui.pages.convert_page.QMessageBox.warning') as warning:
+            page._on_preview()
+        self.assertEqual(warning.call_args[0][2], '无法获取视频时长')
+        self.converter.build_command.assert_not_called()
+
+    def test_preview_compress_without_format_matches_mp4_execution(self):
+        page = self._compress_page(fmt=None)
+        self.converter.build_command.side_effect = self._fake_build_command
+        with patch('gui.pages.convert_page.QMessageBox'):
+            page._on_preview()
+        self.converter.build_command.assert_called_once()
+        preview_output = self.converter.build_command.call_args.args[1]
+        # 与 _run_compress 的默认扩展名一致（未选格式时按 mp4 执行）
+        self.assertEqual(Path(preview_output).name, 'clip_compressed.mp4')
+
+
 class TestConvertWorkerLifecycle(_ConvertPageTestBase):
     """worker 启动 / 回调 / 取消 / 超时收尾。"""
 
@@ -728,6 +798,256 @@ class TestCropEntry(_ConvertPageTestBase):
         self.assertTrue(page.param_panel.btn_auto_crop.isEnabled())
         self.assertEqual(self.status[-1], '未检测到黑边或检测失败')
         self.assertIsNone(page._crop_worker)
+
+
+class TestBoxCropEntry(_ConvertPageTestBase):
+    """「框选裁剪」入口：无文件提示、对话框参数、结果回填。"""
+
+    def _dialog_stub(self, accepted=True, result=(5, 6, 50, 40)):
+        dialog = MagicMock(name='CropDialog')
+        dialog.exec.return_value = (QDialog.DialogCode.Accepted if accepted
+                                    else QDialog.DialogCode.Rejected)
+        dialog.result_crop.return_value = result
+        return dialog
+
+    def test_without_file_warns(self):
+        page = self._page('video')
+        dialog = self._dialog_stub()
+        with patch('gui.dialogs.crop_dialog.CropDialog',
+                   return_value=dialog) as dialog_cls, \
+                patch('gui.pages.convert_page.QMessageBox.warning') as warning:
+            page._on_box_crop('video')
+        self.assertEqual(warning.call_args[0][2], '请先选择文件')
+        dialog_cls.assert_not_called()
+
+    def test_video_dialog_uses_current_crop_and_start_position(self):
+        page = self._page('video')
+        page._current_file = str(self._source_file())
+        panel = page.param_panel
+        panel.input_start.setText('00:00:12.500')
+        panel.spin_crop_w.setValue(320)
+        panel.spin_crop_h.setValue(240)
+        panel.spin_crop_x.setValue(4)
+        panel.spin_crop_y.setValue(8)
+        dialog = self._dialog_stub(result=(10, 20, 100, 80))
+        with patch('gui.dialogs.crop_dialog.CropDialog',
+                   return_value=dialog) as dialog_cls:
+            page._on_box_crop('video')
+        dialog_cls.assert_called_once_with(
+            self.converter, page._current_file, 'video', (4, 8, 320, 240),
+            12.5, page)
+        self.assertEqual(
+            (panel.spin_crop_w.value(), panel.spin_crop_h.value(),
+             panel.spin_crop_x.value(), panel.spin_crop_y.value()),
+            (100, 80, 10, 20))
+        self.assertEqual(self.status[-1], '已应用框选裁剪: 100×80+10+20')
+
+    def test_image_dialog_has_no_position_and_empty_crop(self):
+        page = self._page('image')
+        page._current_file = str(self._source_file('pic.png'))
+        dialog = self._dialog_stub(result=(1, 2, 30, 40))
+        with patch('gui.dialogs.crop_dialog.CropDialog',
+                   return_value=dialog) as dialog_cls:
+            page._on_box_crop('image')
+        dialog_cls.assert_called_once_with(
+            self.converter, page._current_file, 'image', None, 0.0, page)
+        panel = page.param_panel
+        self.assertEqual(
+            (panel.spin_crop_w.value(), panel.spin_crop_h.value(),
+             panel.spin_crop_x.value(), panel.spin_crop_y.value()),
+            (30, 40, 1, 2))
+
+    def test_rejected_dialog_keeps_parameters(self):
+        page = self._page('image')
+        page._current_file = str(self._source_file('pic.png'))
+        page.param_panel.spin_crop_w.setValue(64)
+        page.param_panel.spin_crop_h.setValue(48)
+        dialog = self._dialog_stub(accepted=False, result=None)
+        with patch('gui.dialogs.crop_dialog.CropDialog',
+                   return_value=dialog):
+            page._on_box_crop('image')
+        self.assertEqual(page.param_panel.spin_crop_w.value(), 64)
+        self.assertEqual(page.param_panel.spin_crop_h.value(), 48)
+        self.assertEqual(self.status, [])
+
+
+class _SyncFrameGrabWorker(QObject):
+    """FrameGrabWorker 替身：start() 时同步发 frame_ready，不起真线程。"""
+
+    frame_ready = pyqtSignal(str, str)
+    finished = pyqtSignal()
+
+    def __init__(self, converter, source: str, position: float = 0.0):
+        super().__init__()
+        self.converter = converter
+        self.source = source
+        self.position = float(position)
+        self.path = ''
+
+    def start(self):
+        self.frame_ready.emit(self.source, self.path)
+        self.finished.emit()
+
+    def isRunning(self):
+        return False
+
+    def deleteLater(self):
+        pass
+
+
+class TestCropDialog(_ConvertPageTestBase):
+    """CropDialog：图片 / 视频取帧、应用与取消语义。"""
+
+    def _image_file(self):
+        pixmap = QPixmap(320, 240)
+        pixmap.fill()
+        path = self.dir / 'frame.png'
+        self.assertTrue(pixmap.save(str(path)))
+        return str(path)
+
+    def test_image_mode_returns_selected_crop(self):
+        dialog = CropDialog(self.converter, self._image_file(), 'image',
+                            (10, 20, 100, 80))
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(dialog.windowTitle(), '框选裁剪')
+        self.assertTrue(dialog.isModal())
+        self.assertEqual(dialog.overlay.crop(), (10, 20, 100, 80))
+        self.assertTrue(dialog.overlay.btn_apply.isEnabled())
+        dialog.overlay.applied.emit()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Accepted)
+        self.assertEqual(dialog.result_crop(), (10, 20, 100, 80))
+
+    def test_cancel_returns_none(self):
+        dialog = CropDialog(self.converter, self._image_file(), 'image')
+        self.addCleanup(dialog.deleteLater)
+        dialog.overlay.cancelled.emit()
+        self.assertEqual(dialog.result(), QDialog.DialogCode.Rejected)
+        self.assertIsNone(dialog.result_crop())
+
+    def test_invalid_image_warns_and_disables_apply(self):
+        with patch('gui.dialogs.crop_dialog.QMessageBox.warning') as warning:
+            dialog = CropDialog(self.converter,
+                                str(self.dir / 'missing.png'), 'image')
+        self.addCleanup(dialog.deleteLater)
+        warning.assert_called_once()
+        self.assertFalse(dialog.overlay.btn_apply.isEnabled())
+        self.assertIsNone(dialog.result_crop())
+
+    def test_video_mode_grabs_frame_at_position(self):
+        path = self._image_file()
+        seen = {}
+
+        class _Worker(_SyncFrameGrabWorker):
+            def __init__(self, converter, source, position=0.0):
+                super().__init__(converter, source, position)
+                self.path = path
+                seen['source'] = source
+                seen['position'] = position
+
+        with patch('gui.dialogs.crop_dialog.FrameGrabWorker', _Worker):
+            dialog = CropDialog(self.converter, 'clip.mp4', 'video',
+                                None, 12.5)
+        self.addCleanup(dialog.deleteLater)
+        self.assertEqual(seen, {'source': 'clip.mp4', 'position': 12.5})
+        self.assertEqual(dialog.overlay.crop(), (0, 0, 320, 240))
+        self.assertTrue(dialog.overlay.btn_apply.isEnabled())
+        dialog.overlay.applied.emit()
+        self.assertEqual(dialog.result_crop(), (0, 0, 320, 240))
+
+    def test_video_grab_failure_warns_and_blocks_apply(self):
+        class _FailWorker(_SyncFrameGrabWorker):
+            def start(self):
+                self.frame_ready.emit(self.source, '')
+                self.finished.emit()
+
+        with patch('gui.dialogs.crop_dialog.FrameGrabWorker', _FailWorker), \
+                patch('gui.dialogs.crop_dialog.QMessageBox.warning') as warning:
+            dialog = CropDialog(self.converter, 'clip.mp4', 'video')
+        self.addCleanup(dialog.deleteLater)
+        warning.assert_called_once()
+        self.assertFalse(dialog.overlay.btn_apply.isEnabled())
+        dialog.overlay.applied.emit()
+        self.assertIsNone(dialog.result_crop())
+
+
+class TestCropGroupImageMode(_ConvertPageTestBase):
+    """画面裁剪组：视频 / 图片可见、按钮样式与图片参数回放。"""
+
+    def test_box_crop_button_style(self):
+        panel = self._page('video').param_panel
+        button = panel.btn_box_crop
+        self.assertEqual(button.text(), '框选裁剪')
+        self.assertEqual(button.objectName(), 'primaryBtn')
+        policy = button.sizePolicy()
+        self.assertEqual(policy.horizontalPolicy(), QSizePolicy.Policy.Fixed)
+        self.assertEqual(policy.verticalPolicy(), QSizePolicy.Policy.Fixed)
+
+    def test_crop_group_visible_for_video_and_image_only(self):
+        for media_type in ('video', 'image'):
+            with self.subTest(media_type=media_type):
+                panel = self._page(media_type).param_panel
+                self.assertFalse(panel._crop_panel.isHidden())
+                self.assertFalse(panel.spin_crop_w.isHidden())
+        audio = self._page('audio').param_panel
+        self.assertTrue(audio._crop_panel.isHidden())
+
+    def test_box_crop_signal_carries_media_type(self):
+        for media_type in ('video', 'image'):
+            with self.subTest(media_type=media_type):
+                # 裸面板：页面会同时连到真正打开对话框的槽，这里只测按钮信号
+                panel = ParamPanel()
+                panel.set_media_type(media_type)
+                received = []
+                panel.box_crop_requested.connect(received.append)
+                panel.btn_box_crop.click()
+                self.assertEqual(received, [media_type])
+
+    def test_page_connects_box_crop_signal(self):
+        page = self._page('image')
+        page._current_file = str(self._source_file('pic.png'))
+        dialog = MagicMock(name='CropDialog')
+        dialog.exec.return_value = QDialog.DialogCode.Rejected
+        dialog.result_crop.return_value = None
+        with patch('gui.dialogs.crop_dialog.CropDialog',
+                   return_value=dialog) as dialog_cls:
+            page.param_panel.box_crop_requested.emit('image')
+        dialog_cls.assert_called_once()
+        self.assertEqual(dialog_cls.call_args.args[2], 'image')
+
+    def test_auto_crop_detect_disabled_in_image_mode(self):
+        panel = self._page('image').param_panel
+        self.assertFalse(panel.btn_auto_crop.isEnabled())
+        panel.set_crop_result(10, 8, 1, 2)
+        self.assertFalse(panel.btn_auto_crop.isEnabled())
+
+    def test_image_options_include_crop(self):
+        page = self._page('image')
+        panel = page.param_panel
+        panel.spin_crop_w.setValue(640)
+        panel.spin_crop_h.setValue(480)
+        panel.spin_crop_x.setValue(12)
+        panel.spin_crop_y.setValue(34)
+        opts = page._get_options()
+        self.assertEqual(
+            (opts.crop_w, opts.crop_h, opts.crop_x, opts.crop_y),
+            (640, 480, 12, 34))
+
+    def test_image_crop_needs_both_dimensions(self):
+        page = self._page('image')
+        page.param_panel.spin_crop_w.setValue(640)
+        self.assertIsNone(page._get_options().crop_w)
+
+    def test_image_apply_options_restores_and_resets_crop(self):
+        panel = self._page('image').param_panel
+        panel.apply_options({'quality': 80, 'crop_w': 100, 'crop_h': 80,
+                             'crop_x': 10, 'crop_y': 20})
+        self.assertEqual(
+            (panel.spin_crop_w.value(), panel.spin_crop_h.value(),
+             panel.spin_crop_x.value(), panel.spin_crop_y.value()),
+            (100, 80, 10, 20))
+        panel.apply_options({'quality': 80})
+        self.assertEqual(panel.spin_crop_w.value(), 0)
+        self.assertEqual(panel.spin_crop_h.value(), 0)
 
 
 class TestFileSelection(_ConvertPageTestBase):

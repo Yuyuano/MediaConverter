@@ -74,6 +74,36 @@ class TestSimplePath(unittest.TestCase):
         self.assertTrue(any('流复制' in note for note in plan.notes))
 
 
+class TestComplexAudioTrack(unittest.TestCase):
+    """水印复杂图分支同样尊重音轨选择（旧实现静默映射全部音轨）"""
+
+    def test_watermark_with_audio_track_maps_selected_only(self):
+        model = EditModel(watermark_image='C:/tmp/wm.png', audio_track=1,
+                          loudnorm=True)
+        plan = _plan(model)
+        self.assertNotIn('0:a?', plan.cmd)
+        self.assertIn('[0:a:1]', _value_after(plan.cmd, '-filter_complex'))
+        # 有音频滤镜时 map 滤镜输出 [aout]，其输入已是选中轨
+        self.assertIn('[aout]', plan.cmd)
+        self.assertTrue(any('音轨选择' in note for note in plan.notes))
+
+    def test_watermark_without_audio_track_keeps_optional_map(self):
+        plan = _plan(EditModel(watermark_image='C:/tmp/wm.png'))
+        self.assertIn('0:a?', plan.cmd)
+
+
+class TestPlanDuration(unittest.TestCase):
+    """ExportPlan.duration = 选区 span / 变速倍率（进度基准）"""
+
+    def test_duration_span_over_speed(self):
+        plan = _plan(EditModel(start=10, end=20, speed=2.0))
+        self.assertAlmostEqual(plan.duration, 5.0)
+
+    def test_duration_plain_span(self):
+        plan = _plan(EditModel(start=2, end=10))
+        self.assertAlmostEqual(plan.duration, 8.0)
+
+
 class TestVideoFilters(unittest.TestCase):
 
     def test_speed_and_trim(self):

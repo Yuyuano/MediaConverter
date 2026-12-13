@@ -23,5 +23,7 @@ class InfoWorker(QThread):
                     init()
             result = self.converter.get_file_summary(self.filepath)
             self.info_ready.emit(self.filepath, result if result and result.get('valid') else {})
-        except Exception:
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+            self.info_ready.emit(self.filepath, {})
+        except Exception:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
             self.info_ready.emit(self.filepath, {})

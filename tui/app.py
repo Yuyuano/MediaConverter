@@ -252,6 +252,9 @@ class MediaConverterTUI(App):
         # 界面挂载前收到的后台事件先缓存，挂载完成后再回放（初始化日志不丢）
         self._mounted = False
         self._pending_events: List[Tuple[str, tuple]] = []
+        # 进度事件节流时间戳按 kind 分开计时：core 每条进度行会依次触发
+        # progress → pct → eta，共用一个时间戳会把后两者整场丢掉。
+        self._last_progress_post: Dict[str, float] = {}
         # FFmpeg/GPU 初始化是否完成（未完成时探测会缺 ffprobe，需要提示而不是静默失败）
         self._runtime_ready = False
         # 是否正在通过 winget 安装 FFmpeg（安装期间禁止起转换任务）
@@ -526,11 +529,14 @@ class MediaConverterTUI(App):
         if kind in ('progress', 'pct', 'eta'):
             # 进度行可能每秒几十条；不节流会让 UI 线程忙于 call_from_thread。
             # 100% 必须放行，否则进度条可能停在 99%。
+            # 时间戳按 kind 分别计时：同一条 FFmpeg 输出会依次触发
+            # progress / pct / eta，共用时间戳会让 pct 与 eta 永远被丢弃
+            # （表现为进度条整场停 0、ETA 不显示）。
             done = kind == 'pct' and args and int(args[0]) >= 100
             now = time.monotonic()
-            if not done and now - getattr(self, '_last_progress_post', 0.0) < 0.1:
+            if not done and now - self._last_progress_post.get(kind, 0.0) < 0.1:
                 return
-            self._last_progress_post = now
+            self._last_progress_post[kind] = now
         if threading.get_ident() == self._ui_thread_id:
             self._apply_event(kind, *args)
             return
@@ -623,7 +629,7 @@ class MediaConverterTUI(App):
         elif kind == 'phase':
             self._set_text('#phase', phase_label(str(args[0])))
         elif kind == 'task_done':
-            self._on_task_done(int(args[0]), str(args[1]), bool(args[2]))
+            self._on_task_done(int(args[0]), str(args[1]), args[2])
         elif kind == 'all_done':
             self._on_batch_all_done(int(args[0]), int(args[1]))
 
@@ -1552,17 +1558,24 @@ class MediaConverterTUI(App):
                         severity='error', title=t('失败', 'Failed'))
         self._cancel_requested = False
 
-    def _on_task_done(self, task_id: int, input_file: str, success: bool) -> None:
-        """批量任务单项完成"""
+    def _on_task_done(self, task_id: int, input_file: str,
+                      success: Optional[bool]) -> None:
+        """批量任务单项完成（success 三态：True 完成 / False 失败 / None 取消）"""
         self._batch_done += 1
         if self._batch_total:
             self._progress_bar().update(total=self._batch_total, progress=self._batch_done)
             self._set_text('#phase', t(
                 '批量转换中… {done}/{total}', 'Batch converting… {done}/{total}',
                 done=self._batch_done, total=self._batch_total))
+        if success is None:
+            status = t('✖ 已取消', '✖ Cancelled')
+        elif success:
+            status = t('✔ 完成', '✔ Done')
+        else:
+            status = t('✖ 失败', '✖ Failed')
         self._append_result(
             self._now(), Path(input_file).name, '',
-            t('✔ 完成', '✔ Done') if success else t('✖ 失败', '✖ Failed'),
+            status,
         )
 
     def _on_batch_all_done(self, success_count: int, total: int) -> None:

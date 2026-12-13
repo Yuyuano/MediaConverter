@@ -4,9 +4,12 @@
 所以 ``run()`` 内部把异常收敛成空结果，绝不把异常抛回 Qt。
 """
 import logging
+import subprocess
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
+from core import platform_compat as pc
+from core.paths import tmp_dir
 from core.sprites import SpriteGenerator, cleanup_sprites
 
 logger = logging.getLogger('MediaConverter')
@@ -57,6 +60,83 @@ class SpriteWorker(QThread):
         generator = self._generator
         if generator is not None:
             generator.cancel()
+        # 关键帧快路径的 ffprobe 走 converter 探测实例，generator.cancel
+        # 管不到它；不联动终止的话退出时线程会卡在 communicate 导致崩溃
+        cancel_probes = getattr(self.converter, 'cancel_probes', None)
+        if callable(cancel_probes):
+            cancel_probes()
+
+
+class FrameGrabWorker(QThread):
+    """框选裁剪覆盖层：截取源视频当前帧（PNG，只落 ``tmp/crop/``）。
+
+    Signals:
+        frame_ready: ``(source, png 路径)``；失败 / 取消 / 缺 FFmpeg 路径为空串
+    """
+    frame_ready = pyqtSignal(str, str)
+
+    def __init__(self, converter, video: str, position: float = 0.0):
+        super().__init__()
+        self.converter = converter
+        self.video = video
+        self.position = float(position or 0.0)
+        self._process = None
+
+    def run(self):
+        try:
+            if self.isInterruptionRequested():
+                self.frame_ready.emit(self.video, '')
+                return
+            ffmpeg = getattr(self.converter, 'ffmpeg_path', None)
+            if not ffmpeg:
+                self.frame_ready.emit(self.video, '')
+                return
+            out_dir = tmp_dir() / 'crop'
+            out_dir.mkdir(parents=True, exist_ok=True)
+            out = out_dir / 'frame.png'
+            cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+                   '-ss', f'{max(0.0, self.position):.3f}',
+                   '-i', self.video, '-frames:v', '1', str(out)]
+            process = subprocess.Popen(
+                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                text=True, encoding='utf-8', errors='replace',
+                **pc.no_window_kwargs())
+            self._process = process
+            register = getattr(self.converter, 'register_process', None)
+            if callable(register):
+                register(process)
+            try:
+                _stdout, stderr = process.communicate(timeout=20)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.communicate()
+                logger.warning("框选截帧超时: %s", self.video)
+                self.frame_ready.emit(self.video, '')
+                return
+            finally:
+                unregister = getattr(self.converter, 'unregister_process', None)
+                if callable(unregister):
+                    unregister(process)
+                self._process = None
+            if process.returncode == 0 and out.is_file():
+                self.frame_ready.emit(self.video, str(out))
+            else:
+                logger.warning("框选截帧失败（退出码 %s）: %s",
+                               process.returncode, (stderr or '').strip()[-300:])
+                self.frame_ready.emit(self.video, '')
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            logger.warning("框选截帧异常: %s", exc)
+            self.frame_ready.emit(self.video, '')
+
+    def cancel(self):
+        """请求取消并终止正在运行的 ffmpeg"""
+        self.requestInterruption()
+        process = self._process
+        if process is not None and process.poll() is None:
+            try:
+                process.terminate()
+            except OSError:
+                pass
 
 
 class KeyframeWorker(QThread):
@@ -83,3 +163,10 @@ class KeyframeWorker(QThread):
             self.keyframes_ready.emit(self.video, list(frames or []))
         except (OSError, ValueError, RuntimeError) as exc:
             logger.warning("探测关键帧失败: %s", exc)
+
+    def cancel(self):
+        """请求取消并终止正在运行的 ffprobe"""
+        self.requestInterruption()
+        cancel_probes = getattr(self.converter, 'cancel_probes', None)
+        if callable(cancel_probes):
+            cancel_probes()

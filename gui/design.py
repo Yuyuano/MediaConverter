@@ -90,6 +90,11 @@ TIMELINE_TRACK_H = 72        # 缩略图轨道高度
 TIMELINE_HANDLE_W = 10       # 入/出点手柄宽度
 TIMELINE_PLAYHEAD_W = 2      # 播放游标线宽
 TIMELINE_HIT_SLOP = 6        # 手柄命中容差（px）
+#: 按住素材块水平拖动超过该阈值进入「拖拽换位」；小于阈值视为点击定位
+TIMELINE_REORDER_PX = 8
+#: 框选裁剪覆盖层：手柄边长与命中容差（px）
+CROP_HANDLE_SIZE = 8
+CROP_HIT_SLOP = 6
 TIMELINE_MIN_TICK_PX = 72    # 刻度标签最小间距（px），据此选刻度步长
 #: 最小缩放（px/秒）。多段序列合计可能超过 20 分钟，2px/s 时「适应」按钮
 #: 也铺不满轨道；降到 0.2px/s 让长序列仍能整段可见（缩略图自动抽帧）。
@@ -241,4 +246,3 @@ def shortcut_sequences(sequence: str) -> list:
         return [sequence]
     alias = sequence.replace('Ctrl+', 'Meta+')
     return [sequence, alias]
-

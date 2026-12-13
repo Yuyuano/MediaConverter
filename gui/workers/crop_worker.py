@@ -1,4 +1,8 @@
+import logging
+
 from PyQt6.QtCore import QThread, pyqtSignal
+
+logger = logging.getLogger('MediaConverter')
 
 
 class CropWorker(QThread):
@@ -16,5 +20,6 @@ class CropWorker(QThread):
                 return
             result = self.converter.detect_crop(self.filepath)
             self.crop_ready.emit(result if result else {})
-        except Exception:
+        except (OSError, ValueError, RuntimeError, TypeError, AttributeError) as exc:
+            logger.warning("黑边检测失败: %s", exc)
             self.crop_ready.emit({})

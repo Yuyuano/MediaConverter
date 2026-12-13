@@ -127,10 +127,21 @@ class ConversionQueue:
                 success = self.converter.convert(
                     task.input_file, task.output_file, task.opts
                 )
+                # 运行中被取消：converter 会返回 False，但取消不是失败。
+                # 结果保持三态（True / False / None），UI 据此显示「已取消」。
+                if not success and self._cancel_event.is_set():
+                    task.status = 'cancelled'
+                    task.result = None
+                    return None
                 task.status = 'completed' if success else 'failed'
                 task.result = success
                 return success
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, TypeError, AttributeError) as e:
+                if self._cancel_event.is_set():
+                    task.status = 'cancelled'
+                    task.result = None
+                    logger.debug(f"任务 {task.id} 取消期间异常，按取消处理: {e}", exc_info=True)
+                    return None
                 task.status = 'failed'
                 task.result = False
                 logger.error(f"任务 {task.id} 异常: {e}", exc_info=True)

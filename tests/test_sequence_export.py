@@ -350,5 +350,15 @@ class TestSequenceNotes(unittest.TestCase):
         self.assertFalse(any('静音音轨' in note for note in notes))
 
 
+class TestSequencePlanDuration(unittest.TestCase):
+    """多段导出进度基准 = 各段 span 之和（而非第一段源时长）"""
+
+    def test_duration_equals_total_span(self):
+        clips = _two_clips()
+        plan = _plan(clips=clips)
+        self.assertAlmostEqual(plan.duration,
+                               sum(clip.span for clip in clips))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -711,7 +711,7 @@ class Events:
     progress_pct: Optional[Callable[[int], None]] = None
     eta: Optional[Callable[[str], None]] = None
     phase: Optional[Callable[[str], None]] = None
-    task_done: Optional[Callable[[int, str, bool], None]] = None
+    task_done: Optional[Callable[[int, str, Optional[bool]], None]] = None
     all_done: Optional[Callable[[int, int], None]] = None
 
     def emit_log(self, level: str, message: str) -> None:
@@ -742,8 +742,9 @@ class Events:
         if self.phase is not None:
             self.phase(phase)
 
-    def emit_task_done(self, task_id: int, input_file: str, success: bool) -> None:
-        """上报批量任务完成"""
+    def emit_task_done(self, task_id: int, input_file: str,
+                       success: Optional[bool]) -> None:
+        """上报批量任务完成（success 三态：True 完成 / False 失败 / None 取消）"""
         if self.task_done is not None:
             self.task_done(task_id, input_file, success)
 
@@ -871,6 +872,37 @@ def unique_path(path: str) -> str:
         if not candidate.exists():
             return str(candidate)
     return str(target)
+
+
+def _output_key(path: str) -> str:
+    """路径比较键（Windows 大小写不敏感；相对路径按 CWD 归一）"""
+    return os.path.normcase(os.path.abspath(str(path)))
+
+
+def unique_batch_output(path: str, seen_outputs: set[str]) -> str:
+    """
+    批量输出路径去重：既避开磁盘上已存在的文件，也避开本批已分配的输出
+
+    同文件名、不同目录的素材 + 统一输出目录时，:func:`output_path` 会算出同
+    一个目标路径，并发转换会互相覆盖。与 GUI 批量一致：冲突时追加
+    ``_1`` / ``_2`` 后缀，并把最终路径记入 ``seen_outputs``。
+
+    Args:
+        path: 期望的输出路径
+        seen_outputs: 本批已分配的输出路径集合（会被就地更新）
+
+    Returns:
+        str: 本批唯一的输出路径
+    """
+    target = Path(path)
+    candidate = unique_path(path)
+    index = 1
+    while _output_key(candidate) in seen_outputs:
+        candidate = unique_path(str(
+            target.with_name(f"{target.stem}_{index}{target.suffix}")))
+        index += 1
+    seen_outputs.add(_output_key(candidate))
+    return candidate
 
 
 def _to_int(value: object) -> Optional[int]:
@@ -1361,9 +1393,12 @@ def run_batch(
                 lambda done, total: events.emit_all_done(done, total)
             ) if events is not None else None,
         )
+        seen_outputs: set[str] = set()
         for request in tasks:
-            # 与 GUI 批量一致：输出已存在时自动改名，绝不静默覆盖用户文件
-            request.output_file = unique_path(output_path(request))
+            # 与 GUI 批量一致：输出已存在时自动改名，绝不静默覆盖用户文件；
+            # 同名素材 + 统一输出目录时还要避开本批已分配的输出（否则并发互覆盖）
+            request.output_file = unique_batch_output(
+                output_path(request), seen_outputs)
             queue.add_task(request.input_file, request.output_file,
                            build_options(converter, request))
         if on_queue is not None:

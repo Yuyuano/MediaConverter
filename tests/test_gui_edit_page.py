@@ -18,7 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QKeySequence, QShortcut  # noqa: E402
-from PyQt6.QtWidgets import QApplication  # noqa: E402
+from PyQt6.QtWidgets import QApplication, QSizePolicy  # noqa: E402
 
 from core import proxy_cache  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
@@ -473,6 +473,100 @@ class TestResponsiveLayout(_Base):
                                  self.page.advanced.width() + 1)
 
 
+class TestCropBox(_Base):
+    """交互式框选裁剪：进入 / 双向同步 / 应用 / 取消 / 截帧失败降级"""
+
+    def _frame(self):
+        from PyQt6.QtGui import QColor, QPixmap
+        path = str(self.dir / 'frame.png')
+        pixmap = QPixmap(320, 180)
+        pixmap.fill(QColor('#336699'))
+        self.assertTrue(pixmap.save(path))
+        return path
+
+    def test_enter_shows_overlay_with_full_frame_box(self):
+        self._load()
+        self.page._crop_mode = True
+        self.page._crop_entry = (0, 0, 0, 0)
+        self.page._on_crop_frame_ready(self.page._media_path, self._frame())
+        self.assertIs(self.page.preview_stack.currentWidget(),
+                      self.page.crop_overlay)
+        self.assertEqual(self.page.crop_overlay.crop(), (0, 0, 320, 180))
+
+    def test_box_changed_syncs_spins_and_model(self):
+        self._load()
+        self.page._crop_mode = True
+        self.page._on_crop_box_changed(10, 20, 300, 200)
+        self.assertEqual(self.page.spin_crop_x.value(), 10)
+        self.assertEqual(self.page.spin_crop_y.value(), 20)
+        self.assertEqual(self.page.spin_crop_w.value(), 300)
+        self.assertEqual(self.page.spin_crop_h.value(), 200)
+        self.assertEqual(self.page._model.crop(), (300, 200, 10, 20))
+
+    def test_spin_edit_pushes_to_overlay(self):
+        self._load()
+        self.page._crop_mode = True
+        self.page._on_crop_frame_ready(self.page._media_path, self._frame())
+        self.page.spin_crop_w.setValue(160)
+        self.page.spin_crop_h.setValue(90)
+        self.assertEqual(self.page.crop_overlay.crop()[2:], (160, 90))
+
+    def test_cancel_restores_entry_snapshot(self):
+        self._load()
+        self.page.spin_crop_x.setValue(1)
+        self.page.spin_crop_y.setValue(2)
+        self.page.spin_crop_w.setValue(3)
+        self.page.spin_crop_h.setValue(4)
+        self.page._crop_mode = True
+        self.page._crop_entry = (1, 2, 3, 4)
+        self.page._on_crop_box_changed(10, 20, 300, 200)
+        self.page._on_crop_mode_toggled(False)
+        self.assertEqual(self.page.spin_crop_x.value(), 1)
+        self.assertEqual(self.page.spin_crop_w.value(), 3)
+        self.assertEqual(self.page._model.crop(), (3, 4, 1, 2))
+        self.assertFalse(self.page._crop_mode)
+
+    def test_apply_keeps_values_and_exits(self):
+        self._load()
+        self.page._crop_mode = True
+        self.page._crop_entry = (0, 0, 0, 0)
+        self.page._on_crop_box_changed(10, 20, 300, 200)
+        self.page._on_crop_applied()
+        self.assertFalse(self.page.btn_crop_box.isChecked())
+        self.assertFalse(self.page._crop_mode)
+        self.assertEqual(self.page.spin_crop_w.value(), 300)
+
+    def test_frame_failure_exits_mode(self):
+        self._load()
+        self.page._crop_mode = True
+        self.page._on_crop_frame_ready(self.page._media_path, '')
+        self.assertFalse(self.page._crop_mode)
+        self.assertFalse(self.page.btn_crop_box.isChecked())
+
+    def test_cancel_after_worker_deleted_does_not_raise(self):
+        # worker 已 finished + deleteLater：cancel() 抛 RuntimeError 必须被吞掉
+        self._load()
+        self.page._crop_mode = True
+        self.page._crop_entry = (0, 0, 0, 0)
+        dead = MagicMock()
+        dead.cancel.side_effect = RuntimeError('wrapped C/C++ object deleted')
+        self.page._crop_worker = dead
+        self.page._on_crop_mode_toggled(False)
+        self.assertFalse(self.page._crop_mode)
+
+    def test_forget_crop_worker_clears_reference(self):
+        self._load()
+        worker = MagicMock()
+        self.page._crop_worker = worker
+        self.page._forget_crop_worker(worker)
+        self.assertIsNone(self.page._crop_worker)
+
+    def test_crop_button_is_primary_and_compact(self):
+        self.assertEqual(self.page.btn_crop_box.objectName(), 'primaryBtn')
+        self.assertEqual(self.page.btn_crop_box.sizePolicy().horizontalPolicy(),
+                         QSizePolicy.Policy.Fixed)
+
+
 class TestMultiClip(_Base):
     """多段序列：视频池 → 拖入时间轴 → 多段导出"""
 
@@ -567,6 +661,27 @@ class TestMultiClip(_Base):
         self.assertEqual(len(self.page._sequence.clips), 1)
         self.assertEqual(self.page._selected, 0)
         self.assertAlmostEqual(self.page.timeline.duration, 10.0)
+
+    def test_clip_moved_reorders_and_follows_selection(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        third = self._add_clip('c.mp4', 4.0)
+        self.page.timeline.set_px_per_sec(30.0)
+        self.page._on_clip_moved(0, 2)
+        sources = [clip.source for clip in self.page._sequence.clips]
+        self.assertEqual(sources, [second, first, third])
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(self.page.timeline.selected_index, 1)
+        # 换位不改变总时长 → 保留用户缩放
+        self.assertAlmostEqual(self.page.timeline.px_per_sec, 30.0)
+
+    def test_clip_moved_noop_same_position(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        self.page._on_clip_moved(0, 0)
+        self.page._on_clip_moved(0, 1)
+        sources = [clip.source for clip in self.page._sequence.clips]
+        self.assertEqual(sources, [first, second])
 
     def test_multi_clip_disables_stream_copy_and_advanced(self):
         self._add_clip('a.mp4', 10.0)

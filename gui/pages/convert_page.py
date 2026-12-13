@@ -23,11 +23,12 @@ from pathlib import Path
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QMessageBox,
-    QFileDialog, QComboBox, QSplitter, QScrollArea, QSizePolicy,
+    QFileDialog, QComboBox, QSplitter, QScrollArea, QSizePolicy, QDialog,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QKeySequence, QShortcut
 
+from core.edit import parse_timecode
 from core.options import ConvertOptions
 from core.options_builder import merge_options
 from core.target_size import MIN_VIDEO_KBPS, target_size_to_bitrate
@@ -300,6 +301,7 @@ class ConvertPage(QWidget):
         self.format_selector.format_changed.connect(self._on_format_changed)
         self.progress_panel.cancel_requested.connect(self._on_cancel)
         self.param_panel.crop_detect_requested.connect(self._on_crop_detect)
+        self.param_panel.box_crop_requested.connect(self._on_box_crop)
         self.param_panel.preset_applied.connect(self._on_preset_applied)
 
     def _browse_dir(self):
@@ -429,6 +431,39 @@ class ConvertPage(QWidget):
         self._crop_worker.finished.connect(self._crop_worker.deleteLater)
         self._crop_worker.start()
 
+    def _current_position(self) -> float:
+        """视频框选截帧位置：优先取「片段截取」里的起始时间（解析失败按 0）。"""
+        text = self.param_panel.input_start.text().strip()
+        if not text:
+            return 0.0
+        value = parse_timecode(text)
+        return value if value is not None else 0.0
+
+    def _on_box_crop(self, media_type: str):
+        """「框选裁剪」：在当前文件上框选，应用后回填数值框。"""
+        if not self._current_file:
+            QMessageBox.warning(self, "提示", "请先选择文件")
+            return
+        media_type = media_type if media_type in ('video', 'image') else self._media_type
+        crop = None
+        cw = self.param_panel.spin_crop_w.value()
+        ch = self.param_panel.spin_crop_h.value()
+        if cw > 0 and ch > 0:
+            crop = (self.param_panel.spin_crop_x.value(),
+                    self.param_panel.spin_crop_y.value(), cw, ch)
+        position = self._current_position() if media_type == 'video' else 0.0
+        from gui.dialogs.crop_dialog import CropDialog
+        dialog = CropDialog(self._converter, self._current_file, media_type,
+                            crop, position, self)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        result = dialog.result_crop()
+        if not result:
+            return
+        x, y, w, h = result
+        self.param_panel.set_crop_result(w, h, x, y)
+        self.status_message.emit(f"已应用框选裁剪: {w}×{h}+{x}+{y}")
+
     def _on_crop_ready(self, result: dict):
         self._crop_worker = None
         if result:
@@ -461,18 +496,52 @@ class ConvertPage(QWidget):
             opts.output_dir = out_text
         return opts
 
+    def _build_compress_options(self) -> ConvertOptions | None:
+        """构建智能压缩参数（预览与执行共用，保证「预览命令 == 实际执行的命令」）。
+
+        按目标大小反推视频码率，再覆盖音频码率与编码预设。**不注入格式默认
+        基线**（``with_baseline=False``），否则基线里的 ``quality`` 会与
+        ``-b:v`` 打架。无法获取时长时提示用户并返回 ``None``。
+        """
+        opts = self._get_options(with_baseline=False)
+        target_mb = self.param_panel.get_compress_target_mb()
+        info = self._file_info or self._converter.get_info(self._current_file)
+        try:
+            duration = float(info.get('duration', 0) or 0)
+        except (ValueError, TypeError):
+            duration = 0
+        if duration == 0:
+            QMessageBox.warning(self, "提示", "无法获取视频时长")
+            return None
+        bitrate_k = target_size_to_bitrate(duration, target_mb)
+        opts.bitrate = f"{bitrate_k}k"
+        if bitrate_k == MIN_VIDEO_KBPS:
+            self.status_message.emit("目标大小过小，视频码率已使用下限 64k")
+        opts.audio_bitrate = "128k"
+        opts.preset = 'slow'
+        return opts
+
     def _on_preview(self):
         if not self._current_file:
             QMessageBox.warning(self, "提示", "请先选择文件")
             return
         sel = self.format_selector.selected_format
-        if not sel:
-            QMessageBox.warning(self, "提示", "请选择输出格式")
-            return
-        fmt, media_type = sel
-        suffix = "converted"
-        output = self._get_output_path(self._current_file, suffix, fmt)
-        opts = self._get_options(sel)
+        if self.param_panel.is_compress_enabled():
+            # 智能压缩必须走与 _run_compress 完全相同的参数 / 输出命名，
+            # 否则预览的命令和真正执行的命令不一致（缺少 -b:v 等压缩参数）。
+            out_ext = sel[0] if sel else 'mp4'
+            opts = self._build_compress_options()
+            if opts is None:
+                return
+            output = _unique_path(
+                self._get_output_path(self._current_file, "compressed", out_ext))
+        else:
+            if not sel:
+                QMessageBox.warning(self, "提示", "请选择输出格式")
+                return
+            fmt = sel[0]
+            opts = self._get_options(sel)
+            output = self._get_output_path(self._current_file, "converted", fmt)
         cmd = self._converter.build_command(self._current_file, output, opts)
         if cmd is None:
             QMessageBox.warning(self, "提示", "无法构建命令，请检查参数")
@@ -496,7 +565,10 @@ class ConvertPage(QWidget):
 
         # 智能压缩自行反推码率，取界面值即可（不注入格式默认值，避免与 -b:v 冲突）
         if self.param_panel.is_compress_enabled():
-            self._run_compress(self._get_options(with_baseline=False))
+            opts = self._build_compress_options()
+            if opts is None:
+                return
+            self._run_compress(opts)
             return
 
         sel = self.format_selector.selected_format
@@ -522,23 +594,7 @@ class ConvertPage(QWidget):
     def _run_compress(self, opts: ConvertOptions):
         sel = self.format_selector.selected_format
         out_ext = sel[0] if sel else 'mp4'
-        target_mb = self.param_panel.get_compress_target_mb()
         output = _unique_path(self._get_output_path(self._current_file, "compressed", out_ext))
-
-        info = self._file_info or self._converter.get_info(self._current_file)
-        try:
-            duration = float(info.get('duration', 0) or 0)
-        except (ValueError, TypeError):
-            duration = 0
-        if duration == 0:
-            QMessageBox.warning(self, "提示", "无法获取视频时长")
-            return
-        bitrate_k = target_size_to_bitrate(duration, target_mb)
-        opts.bitrate = f"{bitrate_k}k"
-        if bitrate_k == MIN_VIDEO_KBPS:
-            self.status_message.emit("目标大小过小，视频码率已使用下限 64k")
-        opts.audio_bitrate = "128k"
-        opts.preset = 'slow'
         self._start_convert(self._current_file, output, opts)
 
     def _start_convert(self, input_file: str, output_file: str, opts: ConvertOptions):

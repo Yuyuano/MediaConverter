@@ -424,7 +424,9 @@ class CommandBuilder:
 
     def build_image_opts(self, output_ext: str, opts: ConvertOptions) -> List[str]:
         args = []
-        vf = []
+        # 裁剪 / 旋转 / 翻转与视频导出同源（build_transform_filters），且必须
+        # 排在 scale 之前：裁剪坐标按原始分辨率计算。
+        vf = build_transform_filters(opts)
         if opts.width or opts.height:
             w = opts.width or -1
             h = opts.height or -1

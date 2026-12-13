@@ -10,6 +10,7 @@
 - 用系统文件管理器打开目录 / 定位文件（``os.startfile`` / ``open`` / ``xdg-open``）；
 - 包管理器识别与 FFmpeg 安装提示（winget / brew / apt / dnf / pacman / zypper / apk）；
 - 系统 FFmpeg 常见安装目录（供 :mod:`core.ffmpeg_setup` 探测）；
+- libmpv 运行库文件名（供 :mod:`core.preview_pipeline` 查找视频预览后端）；
 - 系统界面语言（Windows API / macOS ``defaults`` / POSIX 环境变量）。
 
 本模块只做业务判断，无 Qt / Textual 依赖，GUI 与 TUI 共用。
@@ -175,6 +176,30 @@ def shell_join(command: List[str]) -> str:
     if IS_WINDOWS:
         return subprocess.list2cmdline(parts)
     return shlex.join(parts)
+
+
+# ---------------------------------------------------------------- 运行库
+
+#: 各平台 ``python-mpv`` 可查找的 libmpv 运行库文件名（顺序即查找优先级）
+_LIBMPV_NAMES = {
+    PLATFORM_WINDOWS: ('libmpv-2.dll', 'mpv-2.dll', 'mpv-1.dll'),
+    PLATFORM_MACOS: ('libmpv.dylib',),
+    PLATFORM_LINUX: ('libmpv.so', 'libmpv.so.2', 'libmpv.so.1'),
+}
+
+
+def libmpv_names() -> tuple:
+    """
+    当前平台可能的 libmpv 运行库文件名（``python-mpv`` 按这些名字查找）
+
+    Windows 为 ``libmpv-2.dll`` / ``mpv-2.dll`` / ``mpv-1.dll``；macOS 为
+    ``libmpv.dylib``；Linux 及其它平台为 ``libmpv.so`` / ``libmpv.so.2`` /
+    ``libmpv.so.1``。返回值顺序即查找优先级。
+
+    Returns:
+        tuple: 运行库文件名元组
+    """
+    return _LIBMPV_NAMES.get(current_platform(), _LIBMPV_NAMES[PLATFORM_LINUX])
 
 
 # ---------------------------------------------------------------- 子进程

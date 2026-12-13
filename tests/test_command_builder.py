@@ -159,6 +159,25 @@ class TestCommandBuilder(unittest.TestCase):
         self.assertIn('-q:v', result)
         self.assertIn('85', result)
 
+    def test_build_image_opts_applies_crop_before_scale(self):
+        """图片裁剪 / 旋转走同一套 build_transform_filters，且排在 scale 之前。"""
+        opts = ConvertOptions(crop_w=100, crop_h=80, crop_x=10, crop_y=20,
+                              width=50, height=40)
+        result = self.builder.build_image_opts('.jpg', opts)
+        self.assertIn('-vf', result)
+        vf = result[result.index('-vf') + 1]
+        self.assertEqual(vf, 'crop=100:80:10:20,scale=50:40:flags=lanczos')
+
+    def test_build_image_opts_applies_rotate_and_flip(self):
+        opts = ConvertOptions(rotate=90, flip_h=True)
+        result = self.builder.build_image_opts('.png', opts)
+        self.assertIn('-vf', result)
+        self.assertEqual(result[result.index('-vf') + 1], 'transpose=1,hflip')
+
+    def test_build_image_opts_without_transform_has_no_vf(self):
+        result = self.builder.build_image_opts('.jpg', ConvertOptions(quality=85))
+        self.assertNotIn('-vf', result)
+
     def test_build_stream_copy_cmd(self):
         opts = ConvertOptions()
         result = self.builder.build_stream_copy_cmd(opts)

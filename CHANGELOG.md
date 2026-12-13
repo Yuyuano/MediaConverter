@@ -4,6 +4,39 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.4（2026-12-13）
+
+### 新增
+
+- **交互式框选裁剪**：剪辑页画面卡「框选裁剪」（`Ctrl+Shift+C`）内嵌覆盖层；视频转换 / 图片转换在「画面裁剪」组点蓝色「框选裁剪」按钮**单开独立裁剪页**（`gui/dialogs/crop_dialog.py`，图片直接加载、视频截当前帧）。支持拖拽新建框 / 框内移动 / 8 手柄缩放 / 框外暗化 / 比例锁定 / 实时 X/Y/W/H / 回车应用 / Esc 取消，与「裁剪 X/Y/宽/高」数值框双向同步；坐标为源像素系（crop 先于 rotate）。示例图由 `scripts/capture_crop_screenshot.py` 抓取（`docs/screenshots/gui-crop-overlay.png`）。
+- **图片转换裁剪 / 旋转 / 翻转生效**：`build_image_opts()` 在 scale 之前应用 `build_transform_filters()`；「画面裁剪」组对 video / image 都可见（audio 隐藏），image 的 `get_options` / 预设回放 / 复位带上 crop。
+- **时间轴素材块拖拽换位**：按住素材块水平拖动超阈值进入换位（插入指示线 + 被拖段遮罩），`clip_moved` → `Sequence.move()`，换位后选中被移动段且保留缩放；点击定位 / 刻度尺 scrub 不受影响。
+
+### 修复
+
+- **时间轴尾格缩略图横向压缩**：被段尾 / 片尾截断的格子改为按可见宽度等比裁剪源矩形（clipping 语义，与 Resolve / Premiere 一致），不再把整格挤进剩余宽度；取样用完整格中心，拖动入/出点时格子身份稳定。
+- **入/出点拖短后无法拉回原长度**：拖拽改用原始时间（不钳序列总时长、允许负位移）+ 按下锚点相对位移；坐标系统一为「片段矩形 = 保留 span」，手柄 / 选区 / 命中与胶片条严格对齐（入点 > 0 不再错位）。
+- **取消框选裁剪弹窗报错**（`RuntimeError: wrapped C/C++ object of type FrameGrabWorker has been deleted`）：worker finished 后清引用，退出 / 清理路径对已销毁对象 `cancel()` / `wait()` 包 `RuntimeError`。
+- **退出应用 access violation**：`MediaProbe.cancel_active()` + `MediaConverter.cancel_probes()`，雪碧图 / 关键帧 worker 取消时联动终止 ffprobe，退出不再卡 `communicate` 崩溃。
+- **代理 worker 取消超时潜在 abort**：超时未退出转 pending 由原生 `finished` 驱动清理，不再对运行中 QThread 直接 `deleteLater`。
+- **普通导出误报上一次分段目录**：`_start_export()` 清空 `_last_segments`。
+- **高级 / 多段导出进度按源全时长估算**：`ExportPlan.duration`（选区 span / 变速倍率 / 多段总时长）+ `run_command(progress_duration=…)` 作为进度基准。
+- **水印复杂图忽略音轨选择**：复杂图分支按 `audio_track` 生成 `[0:a:N]` 链并只 map 选中轨。
+- **字幕抽取 / 分段超时留孤儿进程**：超时分支先 `kill()` 收尸。
+- **快速失败丢失错误尾行**：进程退出后等读线程投递完管道剩余行再收尾。
+- **取消超时旧线程清掉新 worker 回调**：`reset_callbacks(owner=…)` 代际防护。
+- **TUI 进度条整场停 0 / ETA 不显示**：`_post()` 按 kind 分别节流；批量同名素材输出 `seen_outputs` 去重；取消三态（True/False/None）显示「已取消」不计失败。
+- **智能压缩预览与执行不一致**：共用 `_build_compress_options()`，预览命令含目标码率。
+- **mpv 终端 warn 日志刷屏**（`timescale not set` 等）：`create()` 设 `msg_level='all=error'`。
+
+### 优化 / 契约
+
+- libmpv 运行库文件名平台分支收敛到 `platform_compat.libmpv_names()`；线程宽泛 `except Exception` 收窄为具体类型（确需兜底显式 `noqa: BLE001` + 理由）；序列模式只发 `clip_trim_changed`，页面单处理器写模型避免双写。
+
+### 测试
+
+- 全量 **1848 个用例通过**（`QT_QPA_PLATFORM=offscreen`），`ruff check .` 通过；新增框选裁剪 / 独立裁剪页 / 图片裁剪、时间轴 clipping / 换位 / 坐标对齐、取消防崩 / probe 收尸、导出进度基准 / 音轨映射 / 超时收尸、TUI 节流 / 去重 / 取消态等回归用例。
+
 ## v5.7.3（2026-12-13）
 
 ### 修复
