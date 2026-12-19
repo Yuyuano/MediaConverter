@@ -13,11 +13,14 @@
 """
 import math
 import os
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import List, Optional, Tuple
 
 #: 秒 / 时长比较的浮点容差
 _EPSILON = 1e-6
+
+#: 裁断后每段至少保留的时长（秒）
+MIN_CLIP_SPAN = 0.01
 
 
 def _to_seconds(value) -> float:
@@ -305,6 +308,96 @@ class Sequence:
         clip = self.clips.pop(source)
         self.clips.insert(target, clip)
         return True
+
+    def split(self, index: int, at: float,
+              min_span: float = MIN_CLIP_SPAN) -> Optional[int]:
+        """在第 ``index`` 段内按源内时间 ``at`` 把片段裁成前后两段。
+
+        前半段为 ``[原 start, at]``，后半段为 ``[at, 原 end]``；除入出点外
+        全部元数据（源 / 时长 / 分辨率 / 帧率 / 音轨信息等）经
+        ``dataclasses.replace`` 原样保留。原 ``end`` 为 ``None``（到片尾）时，
+        前半段 ``end = at``，后半段继续保持 ``None``；原 ``end`` 非 ``None``
+        时原样保留在后半段（即使它超出源时长、由 ``out_point`` 钳制）。
+
+        Args:
+            index: 要裁断的段序号（按列表下标，不接受负数 / 越界）
+            at: 裁断点在**源文件内**的秒数（不是序列时间）
+            min_span: 裁断后每段至少保留的时长（秒，必须为有限正数）
+
+        Returns:
+            Optional[int]: 成功后一段（新段）的索引（即 ``index + 1``）；
+            空序列 / 非法 ``index`` / 非有限 ``at`` / ``at`` 距该段入点或出点
+            不足 ``min_span`` / 非法 ``min_span`` 一律返回 ``None``，且
+            **不改动序列**。
+        """
+        if not self.clips:
+            return None
+        # 与 remove / move 一致接受整数与可转整数的值，但不把 1.5 静默当成 1。
+        if isinstance(index, float) and not index.is_integer():
+            return None
+        try:
+            position = int(index)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if position < 0 or position >= len(self.clips):
+            return None
+
+        try:
+            target = float(at)
+            threshold = float(min_span)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(target):
+            return None
+        if not math.isfinite(threshold) or threshold <= 0:
+            return None
+
+        clip = self.clips[position]
+        left = target - clip.start
+        right = clip.out_point - target
+        # 两侧都先留出浮点安全余量，避免留下零长 / 负长片段。
+        if left < _EPSILON or right < _EPSILON:
+            return None
+        # 距端点「恰好 min_span」时浮点差可能略小于 min_span
+        # （如 2.01 - 2.0），按数学值放行这 _EPSILON 的误差。
+        if left + _EPSILON < threshold or right + _EPSILON < threshold:
+            return None
+
+        head = replace(clip, end=target)
+        tail = replace(clip, start=target)
+        self.clips[position:position + 1] = [head, tail]
+        return position + 1
+
+    def split_at(self, seconds: float,
+                 min_span: float = MIN_CLIP_SPAN) -> Optional[int]:
+        """在序列时间 ``seconds`` 处把所在段裁成前后两段。
+
+        用 :meth:`locate` 定位所在段与段内偏移 ``local``，再以
+        ``clip.start + local`` 调 :meth:`split`。段边界由 ``locate`` 归后一段
+        （``local == 0``），首尾（``0`` 与总时长）同理，均无法裁断并返回
+        ``None``；负数 / 越界 / 非有限 ``seconds`` 同样返回 ``None`` 且不改动
+        序列。成功后序列总时长不变，返回新段（后一段）的索引。
+
+        Args:
+            seconds: 裁断点在**序列时间轴**上的秒数
+            min_span: 裁断后每段至少保留的时长（秒，必须为有限正数）
+
+        Returns:
+            Optional[int]: 成功后一段（新段）的索引；失败返回 ``None``
+        """
+        if not self.clips:
+            return None
+        try:
+            target = float(seconds)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(target):
+            return None
+        index, local = self.locate(target)
+        if index < 0:
+            return None
+        clip = self.clips[index]
+        return self.split(index, clip.start + local, min_span)
 
     # ── 校验 ────────────────────────────────────────────
     def validate(self) -> List[str]:

@@ -256,6 +256,9 @@ def _build_tokens(theme: str) -> Dict[str, str]:
         'statusbar_bg':         base,
         'header_bg':            layer,
         'page_bg':              layer,
+        # 侧抽屉遮罩：浅色更轻、深色略重；保持为纯 token，页面不写内联颜色。
+        'drawer_scrim':         ('rgba(0, 0, 0, 0.42)' if dark
+                                  else 'rgba(0, 0, 0, 0.16)'),
     }
 
 
@@ -487,6 +490,7 @@ class ThemeManager:
         self._pref_path = data_dir / ".theme_pref"
         self._icon_root = data_dir / ".icons"
         self._current = self._load_pref()
+        self._glass_background = False
         self._template = ""
         self._icon_dir: Optional[Path] = None
         if self._template_path.exists():
@@ -542,7 +546,26 @@ class ThemeManager:
         # 控件最小高度同样按平台注入：QSS 的 min-height 会在 polish 时覆盖
         # setMinimumHeight，跨平台增高必须写进样式表（Windows 值不变）
         tokens.update(D.qss_min_heights())
+        if self._glass_background:
+            # 自定义壁纸开启时，页面 / 侧栏 / 卡片改成半透明，让壁纸透出；
+            # 控件本身保持实色，确保输入与文字对比度。QSS 仍然只由 token 组成。
+            def _alpha(key: str, alpha: float) -> str:
+                r, g, b = _hex_to_rgb(tokens[key])
+                return f"rgba({r},{g},{b},{alpha:.2f})"
+            tokens['page_bg'] = 'rgba(0,0,0,0)'
+            tokens['sidebar_bg'] = _alpha('sidebar_bg', 0.62)
+            tokens['statusbar_bg'] = _alpha('statusbar_bg', 0.74)
+            tokens['card'] = _alpha('card', 0.86)
+            tokens['card_secondary'] = _alpha('card_secondary', 0.72)
         return self._template.format(**tokens)
+
+    def set_glass_background(self, enabled: bool):
+        """自定义壁纸的「玻璃」半透明表面模式（与主题一起保持生效）。"""
+        enabled = bool(enabled)
+        if enabled == self._glass_background:
+            return
+        self._glass_background = enabled
+        self.load_theme(self._current)
 
     def load_theme(self, name: str):
         if name not in self.THEMES:

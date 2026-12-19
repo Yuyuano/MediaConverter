@@ -20,12 +20,12 @@
 | `proxy.py` | 720p 预览代理纯逻辑：`smart_needs_proxy()` / `target_size()` / `build_proxy_command()`（H.264 CRF28、veryfast、`-threads 2`、`-g 48`、`-progress pipe:1`、无音轨 `-an`） |
 | `proxy_cache.py` | 预览代理缓存：`tmp_dir()/proxy`（与 `tmp/updates` 同根，**不用系统 %TEMP%**）、`cache_key()`（路径 + mtime + size）、`proxy_path()`、`total_bytes()`、`touch()` / `remove()` / `clear()` / `prune_lru()`（2GB 上限，只删 proxy 目录内普通文件） |
 | `sprites.py` | 时间轴雪碧图：默认**关键帧快路径**（`ffprobe -skip_frame nokey` + `plan_keyframe_samples` 抽稀 + `select` / `tile` + `-fps_mode passthrough`；`SpriteIndex.times` 记录每个 tile 实际时间、`tile_for_time` 用 bisect；关键帧 < 8 / 探测失败 / 无 ffprobe 回退 `fps+scale+tile`）；`SpriteGenerator` 单条命令（可取消、产物在 `tmp/sprites/`）、纯 Python JPEG 尺寸解析 |
-| `sequence.py` | 多段序列模型：`SequenceClip`（源 / 入出点 / 源信息 / `span` / `out_point` / `as_dict` / `from_dict`）、`Sequence`（`add` / `remove` / `move` / `total_duration` / `clip_start` / `locate`——段边界归后一段、末尾返回最后一段 / `validate`）；纯逻辑，无 UI 依赖 |
-| `sequence_export.py` | 多段导出编排 `build_sequence_plan()`：多输入 `-ss`/`-t` + 逐段 `scale/pad/setsar/fps/format=yuv420p` + 音频重采样 + `concat=n=N:v=1:a=1`；无音轨段补 `anullsrc`；目标尺寸 / 帧率取 EditModel 或第一段；**多段不应用高级处理参数、不支持流复制**（`ExportPlan.notes` 提示），支持元数据 / 分段 |
+| `sequence.py` | 多段序列模型：`SequenceClip`（源 / 入出点 / 源信息 / `span` / `out_point` / `as_dict` / `from_dict`）、`Sequence`（`add` / `remove` / `move` / `split` / `split_at` / `total_duration` / `clip_start` / `locate`——段边界归后一段、末尾返回最后一段 / `validate`；`MIN_CLIP_SPAN=0.01`）；纯逻辑，无 UI 依赖 |
+| `sequence_export.py` | 多段导出编排 `build_sequence_plan()`：多输入 `-ss`/`-t` + 逐段 `scale/pad/setsar/setpts=PTS-STARTPTS/fps/format=yuv420p` + 音频重采样 + `concat=n=N:v=1:a=1`；无音轨段补 `anullsrc`；目标尺寸 / 帧率取 EditModel 或第一段；**多段不应用高级处理参数、不支持流复制**（`ExportPlan.notes` 提示），支持元数据 / 分段 |
 | `progress_parser.py` | `time=` 解析与 ETA（微秒字段 `rjust(6,'0')`，小时用 `divmod(x, 3600)`） |
 | `queue.py` | 批量队列（ThreadPoolExecutor），结果按提交顺序返回（`True/False/None` 三态）；支持暂停 / 恢复与任务重排 |
 | `history.py` | 历史记录，按「文件 + 目标格式」去重，原子写；`set_max_records(limit)` / `trim(limit)` 供设置页调整保留上限（默认 `MAX_HISTORY_RECORDS=20`，5–200 由 UI 收敛） |
-| `app_settings.py` | GUI 界面偏好 `AppSettings`（`history/settings.json`，TUI 不读）：`close_to_tray` / `motion_mode` / `preview_quality` / `proxy_cache_mode` / `default_output_dir` / `history_limit` / `hardware_acceleration`；损坏或非法值回退默认，原子写 |
+| `app_settings.py` | GUI 界面偏好 `AppSettings`（`history/settings.json`，TUI 不读）：`close_to_tray` / `motion_mode` / `preview_quality` / `proxy_cache_mode` / `default_output_dir` / `history_limit` / `hardware_acceleration` / `background_enabled` / `background_image` / `background_opacity` / `background_blur` / `background_dim` / `background_fit`；损坏或非法值回退默认 / 越界收敛，原子写；`set_background()` 合并保存 |
 | `presets.py` | 参数预设方案：保存 / 覆盖 / 按媒体类型筛选 / 导入导出（`history/presets.json`） |
 | `options.py` | `ConvertOptions` 校验（codec/preset/码率/时间/尺寸/码率控制/lookahead）。**`RATE_CONTROLS` / `MAX_LOOKAHEAD` 是 GUI 与 TUI 选项的唯一来源**，界面层不要各写一份字面量 |
 | `options_builder.py` | `merge_options(baseline, override)`：把 `get_default_opts()` 的格式基线合并到界面值上（界面值等于 `ConvertOptions()` 默认值时采用基线）。GUI 单文件页 / 批量 / TUI 三条路径**必须**都经过它，否则同一文件转出的结果会不一致 |
@@ -34,7 +34,7 @@
 | `constants.py` | 扩展名集合、`APP_VERSION`（唯一版本来源）、默认编码参数、超时 |
 | `ffmpeg.py` / `ffmpeg_setup.py` | FFmpeg 探测 + GPU 检测 / 安装提示，见 `docs/agent-guides/ffmpeg-and-gpu.md` |
 | `updater.py` | 更新检查 / 资产选择（版本严格匹配）/ 下载 / **SHA256 校验编排（下载期 + 安装期）** / 设置持久化；**非 Windows 只提示手动下载** |
-| `app_settings.py` | 界面偏好（`history/settings.json`）：目前只有「最小化到托盘」，**默认开启**，`AppSettings.load()/save()` 原子写；GUI 专用，TUI 不读 |
+| `app_settings.py` | 界面偏好（`history/settings.json`）：托盘、动画、预览画质 / 代理缓存、默认输出目录、历史上限、GPU 开关、自定义背景；`AppSettings.load()/save()` 原子写；GUI 专用，TUI 不读 |
 | `updater_script.py` | 更新器 PowerShell 模板 + 脚本生成 / 拉起（含 zip-slip 防护）；由 `updater.py` re-export |
 
 ## probe.py / 子进程补充

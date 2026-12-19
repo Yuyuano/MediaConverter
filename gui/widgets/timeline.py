@@ -112,6 +112,7 @@ class TimelineView(QGraphicsView):
         clip_dropped: 从视频池拖入视频，携带 ``(源路径, 插入序号)``
         clip_delete_requested: 右键菜单里点了「删除片段」，携带段序号
         clip_moved: 素材块被拖拽换位，携带 ``(原段序号, 插入序号)``
+        clip_split_requested: 中键点击时间轴，请求在鼠标位置对应的序列时间（秒）裁断片段
         scrub_started / scrub_finished: 拖动开始 / 结束（其间可暂停预览刷新）
     """
     seek_requested = pyqtSignal(float)
@@ -121,6 +122,7 @@ class TimelineView(QGraphicsView):
     clip_dropped = pyqtSignal(str, int)
     clip_delete_requested = pyqtSignal(int)
     clip_moved = pyqtSignal(int, int)
+    clip_split_requested = pyqtSignal(float)
     scrub_started = pyqtSignal()
     scrub_finished = pyqtSignal()
     zoom_changed = pyqtSignal(float)      # 每秒像素数变化（右下缩放条同步用）
@@ -157,8 +159,8 @@ class TimelineView(QGraphicsView):
         self.setAcceptDrops(True)
         # 方向键快捷键绑定在本控件上（WidgetWithChildrenShortcut），点击时取焦点
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-        self.setToolTip('滚轮缩放；拖动入/出点手柄；Shift 吸附关键帧；'
-                        '从视频池拖入素材；拖动素材块换位')
+        self.setToolTip('滚轮缩放；拖动入/出点手柄；中键点击裁断片段；'
+                        'Shift 吸附关键帧；从视频池拖入素材；拖动素材块换位')
         self._refresh_scene_rect()
 
     # ── 主题 ────────────────────────────────────────────
@@ -906,6 +908,16 @@ class TimelineView(QGraphicsView):
         event.accept()
 
     def mousePressEvent(self, event):              # noqa: N802 (Qt 接口)
+        if event.button() == Qt.MouseButton.MiddleButton:
+            # 中键裁断：仅已有序列片段且总时长 > 0 时响应；不进入左键的
+            # 游标 / 选区 / 换位流程，也不改动选中段或任何拖动状态。
+            if self._clips and self.duration > 0:
+                position = self.mapToScene(event.position().toPoint())
+                self.clip_split_requested.emit(self.x_to_time(position.x()))
+                event.accept()
+                return
+            super().mousePressEvent(event)
+            return
         if event.button() != Qt.MouseButton.LeftButton or self.duration <= 0:
             super().mousePressEvent(event)
             return
@@ -974,6 +986,10 @@ class TimelineView(QGraphicsView):
         event.accept()
 
     def mouseReleaseEvent(self, event):            # noqa: N802 (Qt 接口)
+        if event.button() == Qt.MouseButton.MiddleButton:
+            # 中键裁断在按下时已处理完，不参与左键的拖动结束 / scrub 状态清理
+            super().mouseReleaseEvent(event)
+            return
         if not self._drag_mode:
             super().mouseReleaseEvent(event)
             return

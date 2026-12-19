@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from PyQt6.QtCore import Qt  # noqa: E402
-from PyQt6.QtGui import QKeySequence, QResizeEvent, QShortcut  # noqa: E402
+from PyQt6.QtGui import QImage, QKeySequence, QResizeEvent, QShortcut  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox  # noqa: E402
 
 from core import updater  # noqa: E402
@@ -218,12 +218,13 @@ class TestMainWindowAssembly(_GuiTestBase):
         self.assertEqual(window._ver_label.text(), f'v{APP_VERSION}')
         self.assertEqual(list(window.pages), ['video', 'image', 'audio'])
         self.assertIsInstance(window.sidebar, Sidebar)
-        self.assertEqual(window.stack.count(), 6)
+        self.assertEqual(window.stack.count(), 7)
         self.assertEqual(window.stack.currentIndex(), 0)
         self.assertIs(window.stack.widget(0), window.pages['video'])
         self.assertIs(window.stack.widget(3), window.edit_page)
         self.assertIs(window.stack.widget(4), window.history_table)
         self.assertIs(window.stack.widget(5), window.settings_page)
+        self.assertIs(window.stack.widget(6), window.batch_page)
         self.assertIsInstance(window.history_table, HistoryTable)
 
     def test_each_page_owns_its_converter(self):
@@ -400,6 +401,147 @@ class TestResponsiveAndSidebar(_GuiTestBase):
                 level = obj_name.replace('badge', '').lower()
                 window._set_gpu_badge(text, level)
                 self.assertEqual(window._gpu_badge.objectName(), obj_name)
+
+
+class TestTaskNavigation(_GuiTestBase):
+    """一级模块可展开，二级任务页（转换 / 压缩 / 批量）路由和状态。"""
+
+    def test_sidebar_starts_with_video_group_and_convert_task(self):
+        window = self._window()
+        sidebar = window.sidebar
+        self.assertEqual(sidebar.active_route, 'video.convert')
+        self.assertEqual(sidebar.expanded_group, 'video')
+        self.assertEqual(sidebar._current, 0)
+        self.assertFalse(sidebar._child_containers['video'].isHidden())
+        self.assertTrue(sidebar._child_containers['image'].isHidden())
+
+    def test_group_click_expands_and_enters_remembered_task(self):
+        window = self._window()
+        sidebar = window.sidebar
+        sidebar._group_buttons['image'].click()
+        self.assertEqual(sidebar.expanded_group, 'image')
+        self.assertEqual(sidebar.active_route, 'image.convert')
+        self.assertEqual(window.stack.currentIndex(), 1)
+        self.assertTrue(sidebar._child_containers['video'].isHidden())
+        self.assertFalse(sidebar._child_containers['image'].isHidden())
+
+        sidebar._group_buttons['video'].click()
+        sidebar._buttons['video.compress'].click()
+        self.assertEqual(sidebar.active_route, 'video.compress')
+        self.assertEqual(window.pages['video']._task_mode, 'compress')
+
+        sidebar._group_buttons['audio'].click()
+        sidebar._group_buttons['video'].click()
+        self.assertEqual(sidebar.active_route, 'video.compress')
+        self.assertEqual(window.pages['video']._task_mode, 'compress')
+
+    def test_arrow_collapses_group_without_changing_page(self):
+        window = self._window()
+        sidebar = window.sidebar
+        sidebar._group_arrows['video'].click()
+        self.assertEqual(sidebar.expanded_group, '')
+        self.assertTrue(sidebar._child_containers['video'].isHidden())
+        self.assertEqual(sidebar.active_route, 'video.convert')
+        self.assertEqual(window.stack.currentIndex(), 0)
+
+    def test_collapsed_rail_group_click_expands_and_enters_task(self):
+        window = self._window()
+        sidebar = window.sidebar
+        sidebar.set_collapsed(True)
+        self.assertTrue(sidebar._group_arrows['video'].isHidden())
+        self.assertTrue(sidebar._child_containers['video'].isHidden())
+        sidebar._group_buttons['audio'].click()
+        self.assertFalse(sidebar.collapsed)
+        self.assertEqual(sidebar.expanded_group, 'audio')
+        self.assertEqual(sidebar.active_route, 'audio.convert')
+        self.assertEqual(window.stack.currentIndex(), 2)
+        self.assertEqual(window._status_label.text(), '当前：音频转换')
+
+    def test_batch_route_opens_embedded_batch_page(self):
+        window = self._window()
+        window.sidebar._buttons['video.batch'].click()
+        self.assertIs(window.stack.currentWidget(), window.batch_page)
+        self.assertEqual(window._status_label.text(), '当前：批量处理')
+        self.assertTrue(window.batch_page.btn_close.isHidden())
+
+    def test_convert_shortcut_returns_from_compress_task(self):
+        window = self._window()
+        window.sidebar._buttons['video.compress'].click()
+        self.assertEqual(window.pages['video']._task_mode, 'compress')
+        self._shortcut(window, 'Ctrl+1').activated.emit()
+        self.assertEqual(window.sidebar.active_route, 'video.convert')
+        self.assertEqual(window.pages['video']._task_mode, 'convert')
+
+    def test_shared_converter_guards_are_wired_both_ways(self):
+        window = self._window()
+        self.assertEqual(window.pages['video'].shared_busy_checker,
+                         window.batch_page.is_converting)
+        self.assertEqual(window.batch_page.shared_busy_checker,
+                         window.pages['video'].is_converting)
+        window.batch_page.shared_busy_checker = lambda: True
+        with patch('gui.pages.batch_page.QMessageBox.warning') as warn:
+            window.batch_page._start_batch()
+        warn.assert_called_once()
+
+
+class TestCustomBackground(_GuiTestBase):
+    """自定义背景：AppSettings → BackgroundHost / 玻璃 QSS 开关的接线。"""
+
+    def _bg_image(self) -> str:
+        path = self.dir / 'wall.png'
+        image = QImage(80, 45, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        self.assertTrue(image.save(str(path)))
+        return str(path)
+
+    def test_startup_applies_background_to_central_host(self):
+        path = self._bg_image()
+        self.app_settings.set_background(
+            enabled=True, image=path, opacity=42, blur=3, dim=25,
+            fit='contain')
+        window = self._window()
+        host = window._background_host
+        self.assertIs(window.centralWidget(), host)
+        self.assertTrue(host.enabled)
+        self.assertEqual(host.image_path, path)
+        self.assertEqual((host._opacity, host._blur, host._dim, host._fit),
+                         (42, 3, 25, 'contain'))
+
+    def test_missing_image_reports_fallback_status(self):
+        self.app_settings.set_background(
+            enabled=True, image=str(self.dir / 'missing.jpg'))
+        window = self._window()
+        self.assertTrue(window._background_host.load_error)
+        self.assertIn('无法读取', window._status_label.text())
+
+    def test_settings_signal_updates_host_and_glass_flag(self):
+        class _ThemeStub:
+            current = 'light'
+            tokens = {'base': '#ffffff'}
+
+            def __init__(self):
+                self.glass = []
+
+            def set_glass_background(self, enabled):
+                self.glass.append(bool(enabled))
+
+        theme = _ThemeStub()
+        window = self._window(theme_mgr=theme)
+        self.assertEqual(theme.glass, [False])
+        path = self._bg_image()
+        window.settings_page._settings.set_background(
+            enabled=True, image=path, opacity=63, blur=2, dim=31,
+            fit='stretch')
+        window.settings_page.background_changed.emit()
+        self.assertTrue(window._background_host.enabled)
+        self.assertEqual(window._background_host.image_path, path)
+        self.assertEqual(theme.glass[-1], True)
+        self.assertEqual(window._background_host.base_color, '#ffffff')
+
+        window.settings_page._settings.set_background(enabled=False, image='')
+        window.settings_page.background_changed.emit()
+        self.assertFalse(window._background_host.enabled)
+        self.assertEqual(theme.glass[-1], False)
 
 
 class TestGpuBadgeAndStatus(_GuiTestBase):

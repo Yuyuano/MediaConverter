@@ -14,6 +14,10 @@
 * ``history_limit``：历史记录保留上限（5–200，默认 20）；
 * ``hardware_acceleration``：是否启用 GPU 硬件编码（默认开启；检测不到可用
   GPU 时自动回退 CPU，关闭后所有页面统一使用 CPU 编码）。
+* 自定义背景：``background_enabled`` / ``background_image`` /
+  ``background_opacity``（0–100）/ ``background_blur``（0–30 px）/
+  ``background_dim``（0–80，向背景叠主题底色）/ ``background_fit``
+  （``cover`` / ``contain`` / ``stretch``）。
 
 最小化行为不受影响（就是普通最小化）。写入策略与
 :class:`core.updater.UpdateSettings` 一致：同目录临时文件 + ``os.replace``
@@ -40,6 +44,18 @@ PROXY_CACHE_MODES = ('lru', 'off')
 MIN_HISTORY_LIMIT = 5
 MAX_HISTORY_LIMIT = 200
 DEFAULT_HISTORY_LIMIT = 20
+#: 自定义背景的合法范围 / 默认值
+BACKGROUND_FITS = ('cover', 'contain', 'stretch')
+DEFAULT_BACKGROUND_OPACITY = 35
+DEFAULT_BACKGROUND_BLUR = 0
+DEFAULT_BACKGROUND_DIM = 20
+DEFAULT_BACKGROUND_FIT = 'cover'
+MIN_BACKGROUND_OPACITY = 0
+MAX_BACKGROUND_OPACITY = 100
+MIN_BACKGROUND_BLUR = 0
+MAX_BACKGROUND_BLUR = 30
+MIN_BACKGROUND_DIM = 0
+MAX_BACKGROUND_DIM = 80
 
 
 def settings_path() -> Path:
@@ -67,6 +83,14 @@ def _as_history_limit(value: object, default: int = DEFAULT_HISTORY_LIMIT) -> in
     return max(MIN_HISTORY_LIMIT, min(MAX_HISTORY_LIMIT, number))
 
 
+def _as_clamped_int(value: object, default: int, low: int, high: int) -> int:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    return max(low, min(high, number))
+
+
 @dataclass
 class AppSettings:
     """界面偏好（GUI 专用；TUI 不读该文件）。
@@ -80,6 +104,7 @@ class AppSettings:
         default_output_dir: 默认输出目录（空串 = 与源文件同目录）
         history_limit: 历史记录保留上限
         hardware_acceleration: 是否启用 GPU 硬件编码（默认 True）
+        background_*: 自定义背景图片、透明度、模糊、主题遮罩与填充方式
     """
     close_to_tray: bool = True
     close_tray_asked: bool = False
@@ -89,6 +114,12 @@ class AppSettings:
     default_output_dir: str = ''
     history_limit: int = DEFAULT_HISTORY_LIMIT
     hardware_acceleration: bool = True
+    background_enabled: bool = False
+    background_image: str = ''
+    background_opacity: int = DEFAULT_BACKGROUND_OPACITY
+    background_blur: int = DEFAULT_BACKGROUND_BLUR
+    background_dim: int = DEFAULT_BACKGROUND_DIM
+    background_fit: str = DEFAULT_BACKGROUND_FIT
     _path: Optional[Path] = field(default=None, repr=False, compare=False)
 
     # ── 序列化 ──
@@ -121,6 +152,20 @@ class AppSettings:
             history_limit=_as_history_limit(data.get('history_limit')),
             hardware_acceleration=_as_bool(
                 data.get('hardware_acceleration'), True),
+            background_enabled=_as_bool(data.get('background_enabled'), False),
+            background_image=_as_text(data.get('background_image')),
+            background_opacity=_as_clamped_int(
+                data.get('background_opacity'), DEFAULT_BACKGROUND_OPACITY,
+                MIN_BACKGROUND_OPACITY, MAX_BACKGROUND_OPACITY),
+            background_blur=_as_clamped_int(
+                data.get('background_blur'), DEFAULT_BACKGROUND_BLUR,
+                MIN_BACKGROUND_BLUR, MAX_BACKGROUND_BLUR),
+            background_dim=_as_clamped_int(
+                data.get('background_dim'), DEFAULT_BACKGROUND_DIM,
+                MIN_BACKGROUND_DIM, MAX_BACKGROUND_DIM),
+            background_fit=_as_choice(
+                data.get('background_fit'), BACKGROUND_FITS,
+                DEFAULT_BACKGROUND_FIT),
             _path=target,
         )
 
@@ -134,6 +179,12 @@ class AppSettings:
             'default_output_dir': self.default_output_dir,
             'history_limit': self.history_limit,
             'hardware_acceleration': self.hardware_acceleration,
+            'background_enabled': self.background_enabled,
+            'background_image': self.background_image,
+            'background_opacity': self.background_opacity,
+            'background_blur': self.background_blur,
+            'background_dim': self.background_dim,
+            'background_fit': self.background_fit,
         }
 
     def save(self) -> None:
@@ -189,4 +240,32 @@ class AppSettings:
     def set_hardware_acceleration(self, enabled: bool) -> None:
         """设置是否启用 GPU 硬件编码并落盘（GPU 不可用时运行时自动回退 CPU）。"""
         self.hardware_acceleration = bool(enabled)
+        self.save()
+
+    def set_background(self, *, enabled: Optional[bool] = None,
+                       image: Optional[str] = None,
+                       opacity: Optional[int] = None,
+                       blur: Optional[int] = None,
+                       dim: Optional[int] = None,
+                       fit: Optional[str] = None) -> None:
+        """更新自定义背景配置并落盘；非法 / 越界值按字段规则回退或收敛。"""
+        if enabled is not None:
+            self.background_enabled = bool(enabled)
+        if image is not None:
+            self.background_image = _as_text(image)
+        if opacity is not None:
+            self.background_opacity = _as_clamped_int(
+                opacity, DEFAULT_BACKGROUND_OPACITY,
+                MIN_BACKGROUND_OPACITY, MAX_BACKGROUND_OPACITY)
+        if blur is not None:
+            self.background_blur = _as_clamped_int(
+                blur, DEFAULT_BACKGROUND_BLUR,
+                MIN_BACKGROUND_BLUR, MAX_BACKGROUND_BLUR)
+        if dim is not None:
+            self.background_dim = _as_clamped_int(
+                dim, DEFAULT_BACKGROUND_DIM,
+                MIN_BACKGROUND_DIM, MAX_BACKGROUND_DIM)
+        if fit is not None:
+            self.background_fit = _as_choice(
+                fit, BACKGROUND_FITS, DEFAULT_BACKGROUND_FIT)
         self.save()

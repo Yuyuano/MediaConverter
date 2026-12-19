@@ -104,7 +104,8 @@ class TestCommandShape(unittest.TestCase):
         cmd = plan.cmd
         self.assertEqual(cmd.count('-i'), 2)
         self.assertEqual(cmd.count('-ss'), 2)
-        self.assertEqual(cmd.count('-t'), 2)
+        self.assertEqual(cmd.count('-t'), 3)
+        self.assertEqual(cmd[-3:-1], ['-t', '00:00:08.000'])
         self.assertTrue(_contains_sequence(
             cmd, ['-ss', '00:00:01.500', '-t', '00:00:03.000',
                   '-i', 'C:/tmp/a.mp4']))
@@ -127,6 +128,18 @@ class TestCommandShape(unittest.TestCase):
         self.assertIn('[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]', graph)
         self.assertEqual(_value_after(_plan().cmd, '-map'), '[outv]')
         self.assertIn('[outa]', _plan().cmd)
+
+    def test_each_video_branch_resets_timestamps_before_fps(self):
+        """非帧对齐 -ss 出来的首帧 PTS 略大于 0；fps 前必须归零，否则多停一帧。"""
+        clips = [_clip('C:/tmp/a.mp4', 3.0, end=0.813),
+                 _clip('C:/tmp/a.mp4', 3.0, start=0.813)]
+        graph = _value_after(_plan(clips=clips).cmd, '-filter_complex')
+        branches = graph.split(';')
+        self.assertEqual(graph.count('setpts=PTS-STARTPTS'), 2)
+        for branch in branches[:2]:
+            self.assertIn('setpts=PTS-STARTPTS', branch)
+            self.assertLess(branch.index('setpts=PTS-STARTPTS'),
+                            branch.index('fps=30'))
 
     def test_transform_filters_apply_to_every_segment(self):
         model = _model(crop_w=800, crop_h=600, crop_x=10, crop_y=20,
@@ -260,7 +273,8 @@ class TestAdvancedIgnored(unittest.TestCase):
                          'subtitle_file', 'audio_track'):
             self.assertIn(fragment, note)
         graph = _value_after(plan.cmd, '-filter_complex')
-        self.assertNotIn('setpts', graph)
+        self.assertNotIn('setpts=PTS/', graph)  # 不应用变速；仅保留归零 PTS
+        self.assertEqual(graph.count('setpts=PTS-STARTPTS'), 2)
         self.assertNotIn('hqdn3d', graph)
         self.assertNotIn('loudnorm', graph)
         self.assertNotIn('drawtext', graph)

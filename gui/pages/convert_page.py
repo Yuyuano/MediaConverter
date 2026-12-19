@@ -24,6 +24,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QPushButton, QLabel, QMessageBox,
     QFileDialog, QComboBox, QSplitter, QScrollArea, QSizePolicy, QDialog,
+    QFrame, QGridLayout, QSpinBox,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QKeySequence, QShortcut
@@ -35,12 +36,13 @@ from core.target_size import MIN_VIDEO_KBPS, target_size_to_bitrate
 from core import platform_compat as pc
 from gui import design as D
 from gui.theme import get_theme
-from gui.widgets.card import Card, PageHeader
+from gui.widgets.card import Card, PageHeader, field_label
 from gui.widgets.responsive import ResponsiveRow
 from gui.widgets.file_drop import FileDropWidget
 from gui.widgets.format_selector import FormatSelector
 from gui.widgets.param_panel import ParamPanel
 from gui.widgets.progress_panel import ProgressPanel
+from gui.widgets.side_drawer import SideDrawer
 from gui.workers.convert_worker import ConvertWorker
 from gui.workers.info_worker import InfoWorker
 
@@ -51,6 +53,8 @@ _PAGE_META = {
     'image': ("图片转换", "选择图片 → 选择输出格式 → 调整质量与尺寸 → 开始转换"),
     'audio': ("音频转换", "选择音频 → 选择输出格式 → 调整编码与码率 → 开始转换"),
 }
+
+_COMPRESS_META = ("压缩体积", "选择视频 → 设定目标大小 → 自动计算码率 → 开始压缩")
 
 
 def _unique_path(path: str) -> str:
@@ -73,6 +77,8 @@ class ConvertPage(QWidget):
         super().__init__()
         self._converter = converter
         self._media_type = media_type
+        self._task_mode = 'convert'
+        self.shared_busy_checker = None
         self._current_file = None
         self._file_info = {}
         self._gpu_status = None
@@ -175,21 +181,38 @@ class ConvertPage(QWidget):
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
-        right_layout.setSpacing(0)
-        param_card = Card("转换参数", "高级项默认收起" if self._media_type == 'video' else "")
+        right_layout.setSpacing(D.CARD_SPACING)
+
+        # 完整参数表单不再直接堆在主页右栏：它被放进右侧滑出的高级设置抽屉。
+        # 主页面只保留摘要卡（+ 压缩任务的目标大小卡）。
         self.param_panel = ParamPanel()
         self.param_panel.set_media_type(self._media_type)
-        param_card.body.addWidget(self.param_panel, 1)
+        self.param_card = Card("高级设置", "更多参数 · 修改即时生效")
+        # 抽屉承担表单阅读，不参与「玻璃卡片」透明化（否则底下的摘要文字会
+        # 透上来）。普通白卡片照旧由 QSS 的 card 样式负责。
+        self.param_card.setProperty("drawer", True)
+        self.param_card.body.addWidget(self.param_panel, 1)
+        self.param_card.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.btn_drawer_close = QPushButton("收起")
+        self.btn_drawer_close.setObjectName("ghostBtn")
+        self.btn_drawer_close.setCursor(Qt.CursorShape.PointingHandCursor)
+        D.apply_control_height(self.btn_drawer_close, D.H_BUTTON)
+        self.btn_drawer_close.setToolTip("收起高级设置（Esc）")
+        self.btn_drawer_close.clicked.connect(self.close_advanced_drawer)
+        self.param_card._header.layout().addWidget(self.btn_drawer_close)
+        self._drawer = SideDrawer(self, self.param_card, width=780)
+        self._drawer.closed.connect(self._on_drawer_closed)
+
+        self.summary_card = self._build_summary_card()
+        right_layout.addWidget(self.summary_card, 0)
+        self.compress_card = None
         if self._media_type == 'video':
-            # 视频参数多、需要内部滚动：卡片撑满右列
-            right_layout.addWidget(param_card, 1)
-        else:
-            # 图片 / 音频参数很少：卡片贴合内容，避免大片空白
-            param_card.setSizePolicy(QSizePolicy.Policy.Preferred,
-                                     QSizePolicy.Policy.Maximum)
-            right_layout.addWidget(param_card, 0)
-            right_layout.addStretch(1)
-        self.param_card = param_card
+            self.compress_card = self._build_compress_card()
+            self.compress_card.hide()
+            right_layout.addWidget(self.compress_card, 0)
+        right_layout.addStretch(1)
+        self._right_layout = right_layout
 
         self.splitter.addWidget(left_scroll)
         self.splitter.addWidget(right)
@@ -251,6 +274,297 @@ class ConvertPage(QWidget):
         outer.addWidget(self.action_bar)
 
         self._install_shortcuts()
+        self._refresh_param_summary()
+        self._sync_quick_choices()
+
+    # ── 精简主页：方案摘要 / 常用项 ──────────────────────
+    def _build_summary_card(self) -> Card:
+        card = Card("输出方案", "常用设置")
+        fields = {
+            'video': (('resolution', '分辨率'), ('fps', '帧率'),
+                      ('quality', '画质'), ('audio', '音频')),
+            'image': (('quality', '图片质量'), ('size', '输出尺寸')),
+            'audio': (('codec', '编码器'), ('bitrate', '码率')),
+        }.get(self._media_type, ())
+
+        panel = QFrame()
+        panel.setObjectName("summaryPanel")
+        panel.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        grid = QGridLayout(panel)
+        grid.setContentsMargins(D.SPACE_MD, D.SPACE_MD, D.SPACE_MD, D.SPACE_MD)
+        grid.setHorizontalSpacing(D.SPACE_LG)
+        grid.setVerticalSpacing(D.SPACE_SM)
+        grid.setColumnStretch(1, 1)
+        self._summary_values = {}
+        for row, (key, label) in enumerate(fields):
+            key_label = QLabel(label)
+            key_label.setObjectName("summaryKey")
+            value_label = QLabel("—")
+            value_label.setObjectName("summaryValue")
+            value_label.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+            grid.addWidget(key_label, row, 0)
+            grid.addWidget(value_label, row, 1)
+            self._summary_values[key] = value_label
+        card.add(panel)
+
+        self._quick_quality_btns = {}
+        self._quick_img_btns = {}
+        self._quick_audio_btns = {}
+        if self._media_type == 'video':
+            self._add_quick_choices(
+                card, "常用画质",
+                ((18, "高画质"), (23, "均衡"), (28, "更省空间")),
+                self._quick_quality_btns, self._set_quick_quality)
+        elif self._media_type == 'image':
+            self._add_quick_choices(
+                card, "常用质量",
+                ((95, "高清"), (85, "均衡"), (70, "更小")),
+                self._quick_img_btns, self._set_quick_image_quality)
+        elif self._media_type == 'audio':
+            self._add_quick_choices(
+                card, "常用码率",
+                ((128, "128k"), (192, "192k"), (320, "320k")),
+                self._quick_audio_btns, self._set_quick_audio_bitrate)
+
+        hint = QLabel("首页只展示常用设置；其余参数可在「调整更多参数」里修改。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        card.add(hint)
+
+        self.btn_advanced = QPushButton("调整更多参数")
+        self.btn_advanced.setObjectName("softBtn")
+        self.btn_advanced.setCursor(Qt.CursorShape.PointingHandCursor)
+        D.apply_control_height(self.btn_advanced, D.H_BUTTON)
+        self.btn_advanced.clicked.connect(self.open_advanced_drawer)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.addStretch(1)
+        row.addWidget(self.btn_advanced)
+        card.add_layout(row)
+        return card
+
+    def _add_quick_choices(self, card: Card, label: str, choices, storage,
+                           callback):
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(D.SPACE_SM)
+        text = QLabel(label)
+        text.setObjectName("fieldLabel")
+        layout.addWidget(text)
+        for value, caption in choices:
+            btn = QPushButton(caption)
+            btn.setObjectName("presetBtn")
+            btn.setCheckable(True)
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            D.apply_control_height(btn, D.H_CHIP)
+            btn.setSizePolicy(
+                QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            btn.clicked.connect(
+                lambda _checked=False, v=value: callback(v))
+            storage[value] = btn
+            layout.addWidget(btn, 1)
+        card.add(row)
+
+    def _build_compress_card(self) -> Card:
+        card = Card("压缩体积", "按目标大小自动反推码率")
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(D.SPACE_SM)
+        row.addWidget(field_label("目标大小"))
+        self.compress_target = QSpinBox()
+        self.compress_target.setRange(1, 10000)
+        self.compress_target.setValue(self.param_panel.get_compress_target_mb())
+        self.compress_target.setSuffix(" MB")
+        D.apply_control_height(self.compress_target, D.H_INPUT)
+        self.compress_target.setMinimumWidth(140)
+        row.addWidget(self.compress_target)
+        row.addStretch(1)
+        card.add_layout(row)
+
+        self.compress_estimate = QLabel("选择视频后显示预计视频码率")
+        self.compress_estimate.setObjectName("dialogHint")
+        self.compress_estimate.setWordWrap(True)
+        card.add(self.compress_estimate)
+        hint = QLabel("会自动计算视频码率（音频保持 128k）；需要裁剪、分辨率或编码设置时可继续调整更多参数。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        card.add(hint)
+
+        self.btn_compress_more = QPushButton("调整更多参数")
+        self.btn_compress_more.setObjectName("softBtn")
+        self.btn_compress_more.setCursor(Qt.CursorShape.PointingHandCursor)
+        D.apply_control_height(self.btn_compress_more, D.H_BUTTON)
+        self.btn_compress_more.clicked.connect(self.open_advanced_drawer)
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 0)
+        row2.addStretch(1)
+        row2.addWidget(self.btn_compress_more)
+        card.add_layout(row2)
+        return card
+
+    def _refresh_param_summary(self):
+        """把 ParamPanel 的当前值映射成主页上的简短方案摘要。"""
+        if not hasattr(self, '_summary_values'):
+            return
+        panel = self.param_panel
+        if self._media_type == 'video':
+            resolution = panel._get_resolution() or "原图"
+            fps = panel._get_fps() or "原帧"
+            if panel.is_compress_enabled():
+                quality = f"目标 {panel.get_compress_target_mb()} MB"
+            elif panel._quality_user_set:
+                quality = f"CRF {panel.spin_quality.value()}"
+            else:
+                quality = f"自动（CRF {panel.spin_quality.value()}）"
+            if panel.check_remove_audio.isChecked():
+                audio = "已移除"
+            else:
+                codec = panel.combo_audio_codec.currentData() or "自动"
+                audio = f"{codec} · {panel.combo_audio_bitrate.currentText()}"
+            values = {
+                'resolution': resolution, 'fps': fps,
+                'quality': quality, 'audio': audio,
+            }
+        elif self._media_type == 'image':
+            width = panel.spin_img_width.value()
+            height = panel.spin_img_height.value()
+            if width <= 0 and height <= 0:
+                size = "保持原尺寸"
+            else:
+                size = f"{width or '原宽'} × {height or '原高'}"
+            values = {
+                'quality': str(panel.spin_img_quality.value()),
+                'size': size,
+            }
+        else:
+            codec = panel.combo_audio_only_codec.currentData() or "自动"
+            values = {
+                'codec': str(codec).upper(),
+                'bitrate': panel.combo_audio_only_bitrate.currentText(),
+            }
+        for key, value in values.items():
+            label = self._summary_values.get(key)
+            if label is not None:
+                label.setText(value)
+
+    def _sync_quick_choices(self):
+        if not hasattr(self, '_quick_quality_btns'):
+            return
+        if self._media_type == 'video':
+            value = self.param_panel.spin_quality.value()
+            for crf, btn in self._quick_quality_btns.items():
+                btn.setChecked(crf == value)
+        elif self._media_type == 'image':
+            value = self.param_panel.spin_img_quality.value()
+            for quality, btn in self._quick_img_btns.items():
+                btn.setChecked(quality == value)
+        elif self._media_type == 'audio':
+            value = self.param_panel.combo_audio_only_bitrate.currentText()
+            for bitrate, btn in self._quick_audio_btns.items():
+                btn.setChecked(f"{bitrate}k" == value)
+
+    def _on_quick_value_changed(self, *_args):
+        self._sync_quick_choices()
+        self._refresh_param_summary()
+
+    def _set_quick_quality(self, value: int):
+        panel = self.param_panel
+        if panel.spin_quality.value() == value:
+            panel._quality_user_set = True
+            panel._sync_quality_btns(value)
+        else:
+            panel.spin_quality.setValue(value)
+        self._on_quick_value_changed()
+
+    def _set_quick_image_quality(self, value: int):
+        self.param_panel.spin_img_quality.setValue(value)
+        self._on_quick_value_changed()
+
+    def _set_quick_audio_bitrate(self, value: int):
+        self.param_panel.combo_audio_only_bitrate.setCurrentText(f"{value}k")
+        self._on_quick_value_changed()
+
+    # ── 高级设置抽屉 ────────────────────────────────────
+    def open_advanced_drawer(self):
+        self._refresh_param_summary()
+        self._drawer.open_drawer()
+
+    def close_advanced_drawer(self):
+        self._drawer.close_drawer()
+
+    def _on_drawer_closed(self):
+        self._refresh_param_summary()
+        self._sync_quick_choices()
+
+    # ── 压缩体积任务模式 ────────────────────────────────
+    def set_task_mode(self, mode: str):
+        """视频页的两个任务：``convert``（格式转换）/ ``compress``（压缩体积）。"""
+        if self._media_type != 'video':
+            return
+        mode = 'compress' if mode == 'compress' else 'convert'
+        if mode == self._task_mode:
+            return
+        self._task_mode = mode
+        compress = mode == 'compress'
+        self._drawer.close_drawer()
+        self.header.set_title(*(_COMPRESS_META if compress else _PAGE_META['video']))
+        if self.compress_card is not None:
+            self.compress_card.setVisible(compress)
+        self.summary_card.setVisible(not compress)
+        self.btn_batch.setVisible(not compress)
+        self.btn_convert.setText("开始压缩" if compress else "开始转换")
+        if compress and self.format_selector.selected_format is None:
+            self.format_selector.select_format('mp4')
+        self.param_panel.check_compress.setChecked(compress)
+        if self.compress_card is not None:
+            self.compress_target.blockSignals(True)
+            self.compress_target.setValue(self.param_panel.spin_compress.value())
+            self.compress_target.blockSignals(False)
+            self._update_compress_estimate()
+        self._refresh_param_summary()
+        self._update_output_preview()
+
+    def _on_compress_toggled(self, checked: bool):
+        if self._task_mode == 'compress' and not checked:
+            # 压缩任务下不允许把压缩开关在抽屉里关掉，否则底部「开始压缩」
+            # 会悄悄走回普通转换。
+            self.param_panel.check_compress.setChecked(True)
+            return
+        self._refresh_param_summary()
+
+    def _on_compress_target_changed(self, value: int):
+        self.param_panel.spin_compress.blockSignals(True)
+        self.param_panel.spin_compress.setValue(value)
+        self.param_panel.spin_compress.blockSignals(False)
+        self._update_compress_estimate()
+        self._refresh_param_summary()
+
+    def _on_param_compress_target_changed(self, value: int):
+        if self.compress_card is None:
+            return
+        self.compress_target.blockSignals(True)
+        self.compress_target.setValue(value)
+        self.compress_target.blockSignals(False)
+        self._update_compress_estimate()
+        self._refresh_param_summary()
+
+    def _update_compress_estimate(self):
+        if self.compress_card is None:
+            return
+        try:
+            duration = float((self._file_info or {}).get('duration') or 0)
+        except (TypeError, ValueError):
+            duration = 0.0
+        if duration <= 0:
+            self.compress_estimate.setText("选择视频后显示预计视频码率")
+            return
+        target = self.param_panel.get_compress_target_mb()
+        bitrate_k = target_size_to_bitrate(duration, target)
+        suffix = "（已使用 64k 下限）" if bitrate_k == MIN_VIDEO_KBPS else ""
+        self.compress_estimate.setText(
+            f"按 {duration:.2f} 秒估算：视频码率约 {bitrate_k} kbps{suffix}")
 
     def _install_shortcuts(self):
         def bind(sequence: str, slot):
@@ -271,6 +585,19 @@ class ConvertPage(QWidget):
     # ══════════════════════════════════════════════════════
     #  响应式 / 主题
     # ══════════════════════════════════════════════════════
+    def resizeEvent(self, event):          # noqa: N802 (Qt 接口)
+        super().resizeEvent(event)
+        drawer = getattr(self, '_drawer', None)
+        if drawer is not None and drawer.isVisible():
+            drawer.setGeometry(self.rect())
+
+    def hideEvent(self, event):            # noqa: N802 (Qt 接口)
+        # 切去别的页面（或最小化）时收起抽屉，回来时不会突然盖住页面。
+        drawer = getattr(self, '_drawer', None)
+        if drawer is not None and drawer.isVisible():
+            drawer.close_drawer()
+        super().hideEvent(event)
+
     def set_stacked(self, stacked: bool):
         """窄窗口下把左右分栏改为上下堆叠。"""
         if stacked == self._stacked:
@@ -285,6 +612,9 @@ class ConvertPage(QWidget):
             self.splitter.setSizes([320, 460])
         else:
             self.splitter.setSizes([400, 620])
+        drawer = getattr(self, '_drawer', None)
+        if drawer is not None and drawer.isVisible():
+            drawer.setGeometry(self.rect())
 
     def refresh_theme(self):
         """主题切换后刷新图标。"""
@@ -303,6 +633,21 @@ class ConvertPage(QWidget):
         self.param_panel.crop_detect_requested.connect(self._on_crop_detect)
         self.param_panel.box_crop_requested.connect(self._on_box_crop)
         self.param_panel.preset_applied.connect(self._on_preset_applied)
+        if self._media_type == 'video':
+            self.param_panel.spin_quality.valueChanged.connect(
+                self._on_quick_value_changed)
+            self.param_panel.check_compress.toggled.connect(
+                self._on_compress_toggled)
+            self.param_panel.spin_compress.valueChanged.connect(
+                self._on_param_compress_target_changed)
+            self.compress_target.valueChanged.connect(
+                self._on_compress_target_changed)
+        elif self._media_type == 'image':
+            self.param_panel.spin_img_quality.valueChanged.connect(
+                self._on_quick_value_changed)
+        elif self._media_type == 'audio':
+            self.param_panel.combo_audio_only_bitrate.currentTextChanged.connect(
+                self._on_quick_value_changed)
 
     def _browse_dir(self):
         d = QFileDialog.getExistingDirectory(self, "选择输出目录")
@@ -367,6 +712,7 @@ class ConvertPage(QWidget):
             self.status_message.emit("已清除选择")
             self.file_drop.set_file_info({})
             self._update_output_preview()
+            self._update_compress_estimate()
             return
         if self._info_worker and self._info_worker.isRunning():
             try:
@@ -383,6 +729,7 @@ class ConvertPage(QWidget):
         self._info_worker.start()
         self.status_message.emit("加载文件信息...")
         self._update_output_preview()
+        self._update_compress_estimate()
 
     def _on_info_ready(self, filepath: str, info: dict):
         if filepath != self._current_file:
@@ -395,6 +742,7 @@ class ConvertPage(QWidget):
         else:
             self.file_drop.set_file_info({})
             self.status_message.emit("无法读取文件信息")
+        self._update_compress_estimate()
 
     def _on_info_requested(self, filepath: str):
         from gui.dialogs.info_dialog import InfoDialog
@@ -408,6 +756,7 @@ class ConvertPage(QWidget):
         else:
             self.status_message.emit("未选择输出格式")
         self._update_output_preview()
+        self._refresh_param_summary()
 
     def _on_preset_applied(self, record: dict):
         """预设应用后同步输出格式（参数本身已由 ParamPanel 写入控件）。"""
@@ -417,6 +766,7 @@ class ConvertPage(QWidget):
         if fmt:
             self.format_selector.select_format(fmt)
         self.status_message.emit(f"已应用预设: {record.get('name', '')}")
+        self._on_quick_value_changed()
 
     def _on_crop_detect(self, _media_type: str):
         if not self._current_file:
@@ -561,6 +911,11 @@ class ConvertPage(QWidget):
     def _on_convert(self):
         if not self._current_file:
             QMessageBox.warning(self, "提示", "请先选择文件")
+            return
+        if self._shared_converter_busy():
+            QMessageBox.warning(
+                self, "提示",
+                "批量任务正在使用转换器，请先在「批量处理」页完成或取消后再开始转换")
             return
 
         # 智能压缩自行反推码率，取界面值即可（不注入格式默认值，避免与 -b:v 冲突）
@@ -737,13 +1092,23 @@ class ConvertPage(QWidget):
             self.btn_convert.setEnabled(True)
 
     def _open_batch(self):
-        if self.is_converting():
+        if self.is_converting() or self._shared_converter_busy():
             QMessageBox.warning(self, "提示", "当前有转换任务正在进行，请等待完成或取消后再进行批量转换")
             return
         from gui.dialogs.batch_dialog import BatchDialog
         dlg = BatchDialog(self._converter, self,
                           hardware_acceleration=self._hardware_acceleration)
         dlg.exec()
+
+    def _shared_converter_busy(self) -> bool:
+        """批量处理页与视频页共用 converter：对方运行时拒绝并发启动。"""
+        checker = getattr(self, 'shared_busy_checker', None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except (RuntimeError, TypeError):
+            return False
 
     def set_hardware_acceleration(self, enabled: bool):
         """应用设置页的全局硬件加速开关（页面不再提供 GPU 复选框）。"""

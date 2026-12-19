@@ -4,6 +4,7 @@
 「关于」对话框、侧边栏主题按钮与 ``history/settings.json`` 里的偏好：
 
 * 外观：主题（浅色 / 深色，和左下角快捷按钮双向同步）、动画效果；
+* 自定义背景：背景图片、是否启用、透明度、模糊、柔和遮罩与填充方式；
 * 窗口：关闭到系统托盘；
 * 性能：GPU 硬件加速总开关（各转换页 / 剪辑导出 / 批量统一生效）；
 * 预览：画质档位（原画 / 标准 / 流畅 / 智能代理）、代理缓存策略与清理、
@@ -18,15 +19,18 @@ import logging
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, pyqtSignal
+from PyQt6.QtGui import QImageReader
 from PyQt6.QtWidgets import (
     QCheckBox, QComboBox, QFileDialog, QFrame, QHBoxLayout, QLabel, QLineEdit,
-    QMessageBox, QPushButton, QScrollArea, QSpinBox, QVBoxLayout, QWidget,
+    QMessageBox, QPushButton, QScrollArea, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from core import preview_quality
 from core import proxy_cache
 from core.app_settings import (
-    MAX_HISTORY_LIMIT, MIN_HISTORY_LIMIT, AppSettings,
+    BACKGROUND_FITS, MAX_BACKGROUND_BLUR, MAX_BACKGROUND_DIM,
+    MAX_BACKGROUND_OPACITY, MAX_HISTORY_LIMIT, MIN_BACKGROUND_BLUR,
+    MIN_BACKGROUND_DIM, MIN_BACKGROUND_OPACITY, MIN_HISTORY_LIMIT, AppSettings,
 )
 from core.preview_pipeline import PreviewPipeline
 from gui import design as D
@@ -51,6 +55,12 @@ _CACHE_ITEMS = (
 _THEME_ITEMS = (
     ('light', '浅色'),
     ('dark', '深色'),
+)
+#: 背景填充方式（值 → 中文标签）
+_BACKGROUND_FIT_ITEMS = (
+    ('cover', '铺满（裁剪多余部分）'),
+    ('contain', '完整显示（四周留边）'),
+    ('stretch', '拉伸铺满'),
 )
 
 
@@ -79,6 +89,7 @@ class SettingsPage(QWidget):
     default_output_dir_changed = pyqtSignal(str)
     history_limit_changed = pyqtSignal(int)
     history_cleared = pyqtSignal()
+    background_changed = pyqtSignal()
 
     def __init__(self, app_settings: AppSettings, theme_mgr=None,
                  history_manager=None, parent=None):
@@ -117,10 +128,11 @@ class SettingsPage(QWidget):
         body_layout.setSpacing(D.CARD_SPACING)
 
         self.header = PageHeader(
-            "设置", "外观 / 窗口 / 性能 / 预览 / 文件与历史；修改立即生效")
+            "设置", "外观 / 背景 / 窗口 / 性能 / 预览 / 文件与历史；修改立即生效")
         body_layout.addWidget(self.header)
 
         body_layout.addWidget(self._build_appearance_card())
+        body_layout.addWidget(self._build_background_card())
         body_layout.addWidget(self._build_window_card())
         body_layout.addWidget(self._build_performance_card())
         body_layout.addWidget(self._build_preview_card())
@@ -154,6 +166,98 @@ class SettingsPage(QWidget):
         hint.setWordWrap(True)
         card.add(hint)
         return card
+
+    # ── 自定义背景 ──
+    def _build_background_card(self) -> Card:
+        card = Card("自定义背景", "壁纸 / 透明度 / 模糊 / 遮罩")
+        self.chk_background = QCheckBox("启用自定义背景图片")
+        self.chk_background.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.chk_background.setToolTip(
+            "启用后会显示壁纸，并把页面 / 卡片切换为半透明表面；"
+            "选择图片后会自动启用。")
+        self.chk_background.toggled.connect(self._on_background_changed)
+        card.add(self.chk_background)
+
+        self.label_background = QLabel("未选择图片")
+        self.label_background.setObjectName("dialogHint")
+        self.label_background.setWordWrap(True)
+        card.add(self.label_background)
+
+        buttons = QWidget()
+        button_row = QHBoxLayout(buttons)
+        button_row.setContentsMargins(0, 0, 0, 0)
+        button_row.setSpacing(D.SPACE_SM)
+        self.btn_background_pick = QPushButton("选择图片…")
+        self.btn_background_pick.setCursor(Qt.CursorShape.PointingHandCursor)
+        D.apply_control_height(self.btn_background_pick, D.H_BUTTON)
+        self.btn_background_pick.clicked.connect(self._on_pick_background)
+        button_row.addWidget(self.btn_background_pick)
+        self.btn_background_clear = QPushButton("清除背景")
+        self.btn_background_clear.setObjectName("ghostBtn")
+        self.btn_background_clear.setCursor(Qt.CursorShape.PointingHandCursor)
+        D.apply_control_height(self.btn_background_clear, D.H_BUTTON)
+        self.btn_background_clear.clicked.connect(self._on_clear_background)
+        button_row.addWidget(self.btn_background_clear)
+        button_row.addStretch(1)
+        card.add(buttons)
+
+        self.slider_background_opacity, self.label_background_opacity = (
+            self._add_background_slider(
+                card, "图片透明度",
+                MIN_BACKGROUND_OPACITY, MAX_BACKGROUND_OPACITY, "%",
+                self._settings.background_opacity,
+                "0% = 完全隐藏，100% = 完整显示背景图片"))
+        self.slider_background_blur, self.label_background_blur = (
+            self._add_background_slider(
+                card, "背景模糊",
+                MIN_BACKGROUND_BLUR, MAX_BACKGROUND_BLUR, " px",
+                self._settings.background_blur,
+                "模糊壁纸细节，降低与前景文字的视觉竞争（0–30 px）"))
+        self.slider_background_dim, self.label_background_dim = (
+            self._add_background_slider(
+                card, "柔和遮罩",
+                MIN_BACKGROUND_DIM, MAX_BACKGROUND_DIM, "%",
+                self._settings.background_dim,
+                "在壁纸上叠一层当前主题的底色，数值越高内容越清晰（0–80%）"))
+
+        self.combo_background_fit = QComboBox()
+        for value, text in _BACKGROUND_FIT_ITEMS:
+            self.combo_background_fit.addItem(text, value)
+        self.combo_background_fit.setMinimumWidth(D.INPUT_MIN_W * 4)
+        self.combo_background_fit.currentIndexChanged.connect(
+            self._on_background_changed)
+        card.add(FieldRow(field_label("填充方式"), self.combo_background_fit))
+
+        hint = QLabel(
+            "支持 JPG / PNG / WEBP / BMP / GIF；设置立即生效并保存。"
+            "建议用 16:9 或更高分辨率的横图。")
+        hint.setObjectName("dialogHint")
+        hint.setWordWrap(True)
+        card.add(hint)
+        return card
+
+    def _add_background_slider(self, card: Card, title: str,
+                               minimum: int, maximum: int, suffix: str,
+                               value: int, tooltip: str):
+        host = QWidget()
+        layout = QHBoxLayout(host)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(D.SPACE_SM)
+        slider = QSlider(Qt.Orientation.Horizontal)
+        slider.setRange(minimum, maximum)
+        slider.setValue(int(value))
+        slider.setMinimumWidth(180)
+        slider.setToolTip(tooltip)
+        slider.valueChanged.connect(self._on_background_changed)
+        layout.addWidget(slider, 1)
+        label = QLabel(f"{int(value)}{suffix}")
+        label.setObjectName("dialogHint")
+        label.setMinimumWidth(52)
+        label.setAlignment(Qt.AlignmentFlag.AlignRight |
+                           Qt.AlignmentFlag.AlignVCenter)
+        layout.addWidget(label)
+        card.add(FieldRow(field_label(title), host))
+        return slider, label
 
     # ── 窗口 ──
     def _build_window_card(self) -> Card:
@@ -309,6 +413,19 @@ class SettingsPage(QWidget):
                              if self._theme_mgr is not None else 'light')
             self._select_data(self.combo_theme, current_theme)
             self._select_data(self.combo_motion, self._settings.motion_mode)
+            self.chk_background.setChecked(
+                bool(self._settings.background_enabled)
+                and bool(self._settings.background_image))
+            self._select_data(
+                self.combo_background_fit,
+                self._settings.background_fit or 'cover')
+            self.slider_background_opacity.setValue(
+                int(self._settings.background_opacity))
+            self.slider_background_blur.setValue(
+                int(self._settings.background_blur))
+            self.slider_background_dim.setValue(
+                int(self._settings.background_dim))
+            self._refresh_background_ui()
             self.chk_close_to_tray.setChecked(bool(self._settings.close_to_tray))
             self.chk_hardware.setChecked(
                 bool(self._settings.hardware_acceleration))
@@ -429,6 +546,74 @@ class SettingsPage(QWidget):
         if not name:
             return
         self.theme_selected.emit(str(name))
+
+    # ── 自定义背景 ──
+    def _refresh_background_ui(self):
+        path = self._settings.background_image
+        exists = bool(path) and Path(path).is_file()
+        if not path:
+            text = "未选择图片"
+        elif exists:
+            text = Path(path).name
+        else:
+            text = f"{Path(path).name}（文件不存在）"
+        self.label_background.setText(text)
+        self.label_background.setToolTip(path)
+        self.chk_background.setEnabled(exists)
+        self.btn_background_clear.setEnabled(bool(path))
+        for widget in (self.slider_background_opacity,
+                       self.slider_background_blur,
+                       self.slider_background_dim,
+                       self.combo_background_fit):
+            widget.setEnabled(exists)
+        self.label_background_opacity.setText(
+            f"{self.slider_background_opacity.value()}%")
+        self.label_background_blur.setText(
+            f"{self.slider_background_blur.value()} px")
+        self.label_background_dim.setText(
+            f"{self.slider_background_dim.value()}%")
+
+    def _on_background_changed(self, *_args):
+        self._refresh_background_ui()
+        if self._syncing:
+            return
+        fit = self.combo_background_fit.currentData() or 'cover'
+        if fit not in BACKGROUND_FITS:
+            fit = 'cover'
+        self._settings.set_background(
+            enabled=self.chk_background.isChecked(),
+            opacity=self.slider_background_opacity.value(),
+            blur=self.slider_background_blur.value(),
+            dim=self.slider_background_dim.value(),
+            fit=str(fit))
+        self.background_changed.emit()
+        self.status_message.emit("自定义背景已更新")
+
+    def _on_pick_background(self):
+        current = self._settings.background_image
+        start = (str(Path(current).expanduser().parent)
+                 if current else str(Path.home()))
+        path, _filter = QFileDialog.getOpenFileName(
+            self, "选择背景图片", start,
+            "图片文件 (*.jpg *.jpeg *.png *.webp *.bmp *.gif);;所有文件 (*)")
+        if not path:
+            return
+        reader = QImageReader(path)
+        if not reader.canRead():
+            QMessageBox.warning(
+                self, "无法读取图片",
+                f"无法读取这张图片：\n{path}\n{reader.errorString()}")
+            return
+        self._settings.set_background(enabled=True, image=path)
+        self.refresh()
+        self.background_changed.emit()
+        self.status_message.emit(f"背景图片已选择：{Path(path).name}")
+
+    def _on_clear_background(self):
+        self._settings.set_background(enabled=False, image='')
+        self.refresh()
+        self.background_changed.emit()
+        self.status_message.emit("自定义背景已清除")
 
     def _on_motion_changed(self, _index: int):
         if self._syncing:

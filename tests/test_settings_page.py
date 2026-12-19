@@ -19,6 +19,8 @@ import sys  # noqa: E402
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
+from PyQt6.QtCore import Qt  # noqa: E402
+from PyQt6.QtGui import QImage  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QMessageBox  # noqa: E402
 
 from core import proxy_cache  # noqa: E402
@@ -52,7 +54,7 @@ class TestSettingsPage(unittest.TestCase):
                      'hardware_acceleration_changed',
                      'preview_quality_changed', 'proxy_cache_mode_changed',
                      'default_output_dir_changed', 'history_limit_changed',
-                     'history_cleared', 'status_message'):
+                     'history_cleared', 'background_changed', 'status_message'):
             getattr(self.page, name).connect(
                 lambda *args, name=name: self._seen.append(
                     (name, args[0] if args else True)))
@@ -79,6 +81,10 @@ class TestSettingsPage(unittest.TestCase):
         self.assertIn('代理缓存', self.page.label_cache.text())
         self.assertEqual(self.page.spin_history_limit.minimum(), 5)
         self.assertEqual(self.page.spin_history_limit.maximum(), 200)
+        self.assertFalse(self.page.chk_background.isChecked())
+        self.assertFalse(self.page.chk_background.isEnabled())
+        self.assertEqual(self.page.slider_background_opacity.value(), 35)
+        self.assertEqual(self.page.combo_background_fit.currentData(), 'cover')
 
     def test_theme_selection_emits_and_persists(self):
         self._select(self.page.combo_theme, 'dark')
@@ -180,6 +186,84 @@ class TestSettingsPage(unittest.TestCase):
         self.page.show()
         QApplication.processEvents()
         self.assertIn('预览运行库', self.page.label_libmpv.text())
+
+    # ── 自定义背景 ──
+    def _background_image(self) -> str:
+        path = self.path.parent / 'wall.png'
+        image = QImage(80, 45, QImage.Format.Format_RGB32)
+        image.fill(Qt.GlobalColor.red)
+        self.assertTrue(image.save(str(path)))
+        return str(path)
+
+    def test_pick_background_enables_and_saves(self):
+        path = self._background_image()
+        with patch('gui.pages.settings_page.QFileDialog.getOpenFileName',
+                   return_value=(path, '')):
+            self.page.btn_background_pick.click()
+        loaded = AppSettings.load(self.path)
+        self.assertTrue(loaded.background_enabled)
+        self.assertEqual(loaded.background_image, path)
+        self.assertTrue(self.page.chk_background.isChecked())
+        self.assertTrue(self.page.chk_background.isEnabled())
+        self.assertIn('wall.png', self.page.label_background.text())
+        self.assertTrue(self._events('background_changed'))
+
+    def test_invalid_background_is_rejected(self):
+        bad = self.path.parent / 'bad.jpg'
+        bad.write_text('not an image', encoding='utf-8')
+        with patch('gui.pages.settings_page.QFileDialog.getOpenFileName',
+                   return_value=(str(bad), '')), \
+                patch('gui.pages.settings_page.QMessageBox.warning') as warn:
+            self.page.btn_background_pick.click()
+        warn.assert_called_once()
+        self.assertEqual(AppSettings.load(self.path).background_image, '')
+
+    def test_background_sliders_save_and_emit(self):
+        path = self._background_image()
+        self.page._settings.set_background(enabled=True, image=path)
+        self.page.refresh()
+        before = len(self._events('background_changed'))
+        self.page.slider_background_opacity.setValue(61)
+        self.page.slider_background_blur.setValue(7)
+        self.page.slider_background_dim.setValue(33)
+        self._select(self.page.combo_background_fit, 'contain')
+        loaded = AppSettings.load(self.path)
+        self.assertEqual(loaded.background_opacity, 61)
+        self.assertEqual(loaded.background_blur, 7)
+        self.assertEqual(loaded.background_dim, 33)
+        self.assertEqual(loaded.background_fit, 'contain')
+        self.assertGreaterEqual(len(self._events('background_changed')), before + 4)
+        self.assertEqual(self.page.label_background_opacity.text(), '61%')
+        self.assertEqual(self.page.label_background_blur.text(), '7 px')
+        self.assertEqual(self.page.label_background_dim.text(), '33%')
+
+    def test_background_toggle_and_clear(self):
+        path = self._background_image()
+        self.page._settings.set_background(enabled=True, image=path)
+        self.page.refresh()
+        self.page.chk_background.setChecked(False)
+        self.assertFalse(AppSettings.load(self.path).background_enabled)
+        self.assertTrue(self.page.slider_background_opacity.isEnabled())
+        self.page.btn_background_clear.click()
+        loaded = AppSettings.load(self.path)
+        self.assertEqual(loaded.background_image, '')
+        self.assertFalse(loaded.background_enabled)
+        self.assertFalse(self.page.chk_background.isEnabled())
+        self.assertEqual(self.page.label_background.text(), '未选择图片')
+
+    def test_refresh_syncs_background_without_emitting(self):
+        path = self._background_image()
+        self.settings.set_background(enabled=True, image=path,
+                                     opacity=48, blur=4, dim=32,
+                                     fit='stretch')
+        self.page.refresh()
+        self.assertTrue(self.page.chk_background.isChecked())
+        self.assertEqual(self.page.slider_background_opacity.value(), 48)
+        self.assertEqual(self.page.slider_background_blur.value(), 4)
+        self.assertEqual(self.page.slider_background_dim.value(), 32)
+        self.assertEqual(self.page.combo_background_fit.currentData(),
+                         'stretch')
+        self.assertFalse(self._events('background_changed'))
 
 
 if __name__ == '__main__':

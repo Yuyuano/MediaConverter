@@ -26,8 +26,9 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
-from PyQt6.QtCore import QObject, pyqtSignal  # noqa: E402
+from PyQt6.QtCore import QObject, QPoint, Qt, pyqtSignal  # noqa: E402
 from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut  # noqa: E402
+from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QDialog, QSizePolicy  # noqa: E402
 
 from core import platform_compat as pc  # noqa: E402
@@ -1291,6 +1292,116 @@ class TestPageStateHelpers(_ConvertPageTestBase):
         self.assertIsNone(page._info_worker)
         self.assertFalse(page.progress_panel.btn_cancel.isEnabled())
         self.assertTrue(page.btn_convert.isEnabled())
+
+
+class TestCompactConvertLayout(_ConvertPageTestBase):
+    """精简主页 + 高级设置抽屉 + 压缩体积任务模式。"""
+
+    def test_home_shows_summary_and_keeps_param_panel_in_hidden_drawer(self):
+        page = self._page('video')
+        self.assertTrue(page._drawer.isHidden())
+        self.assertFalse(page.summary_card.isHidden())
+        self.assertTrue(page.compress_card.isHidden())
+        self.assertIn('原图', page._summary_values['resolution'].text())
+        self.assertIn('原帧', page._summary_values['fps'].text())
+        self.assertIn('CRF 23', page._summary_values['quality'].text())
+        self.assertIn('192k', page._summary_values['audio'].text())
+
+    def test_quick_quality_updates_param_panel_and_summary(self):
+        page = self._page('video')
+        page._quick_quality_btns[18].click()
+        self.assertEqual(page.param_panel.spin_quality.value(), 18)
+        self.assertTrue(page.param_panel._quality_user_set)
+        self.assertTrue(page._quick_quality_btns[18].isChecked())
+        self.assertIn('18', page._summary_values['quality'].text())
+
+        page._quick_quality_btns[28].click()
+        self.assertEqual(page.param_panel.spin_quality.value(), 28)
+        self.assertFalse(page._quick_quality_btns[18].isChecked())
+        self.assertTrue(page._quick_quality_btns[28].isChecked())
+        self.assertIn('28', page._summary_values['quality'].text())
+
+    def test_advanced_drawer_opens_and_closes_on_scrim_click(self):
+        page = self._page('video')
+        page.resize(1200, 800)
+        page.show()
+        QApplication.processEvents()
+        page.open_advanced_drawer()
+        QApplication.processEvents()
+        self.assertFalse(page._drawer.isHidden())
+        self.assertEqual(page._drawer.geometry(), page.rect())
+        self.assertEqual(page._drawer.parent(), page)
+        self.assertEqual(page._drawer.panel, page.param_card)
+
+        QTest.mouseClick(page._drawer, Qt.MouseButton.LeftButton,
+                         Qt.KeyboardModifier.NoModifier, QPoint(5, 5))
+        QApplication.processEvents()
+        self.assertTrue(page._drawer.isHidden())
+
+    def test_advanced_drawer_closes_with_escape_and_follows_resize(self):
+        page = self._page('video')
+        page.resize(1200, 800)
+        page.show()
+        QApplication.processEvents()
+        page.open_advanced_drawer()
+        page.resize(1000, 760)
+        QApplication.processEvents()
+        self.assertEqual(page._drawer.geometry(), page.rect())
+        page._drawer._esc_shortcut.activated.emit()
+        QApplication.processEvents()
+        self.assertTrue(page._drawer.isHidden())
+
+    def test_video_compress_mode_switches_header_cards_and_action_text(self):
+        page = self._page('video')
+        page.show()
+        QApplication.processEvents()
+        page.set_task_mode('compress')
+        self.assertEqual(page._task_mode, 'compress')
+        self.assertEqual(page.header.title_label.text(), '压缩体积')
+        self.assertIn('目标大小', page.header.subtitle_label.text())
+        self.assertTrue(page.summary_card.isHidden())
+        self.assertFalse(page.compress_card.isHidden())
+        self.assertTrue(page.param_panel.is_compress_enabled())
+        self.assertEqual(page.btn_convert.text(), '开始压缩')
+        self.assertTrue(page.btn_batch.isHidden())
+        self.assertIsNotNone(page.format_selector.selected_format)
+        self.assertEqual(page.format_selector.selected_format[0].lower(), 'mp4')
+
+        page.set_task_mode('convert')
+        self.assertEqual(page.header.title_label.text(), '视频转换')
+        self.assertFalse(page.summary_card.isHidden())
+        self.assertTrue(page.compress_card.isHidden())
+        self.assertFalse(page.param_panel.is_compress_enabled())
+        self.assertEqual(page.btn_convert.text(), '开始转换')
+        self.assertFalse(page.btn_batch.isHidden())
+
+    def test_compress_target_syncs_and_estimates_bitrate(self):
+        page = self._page('video')
+        page.set_task_mode('compress')
+        page._file_info = {'valid': True, 'duration': 60.0}
+        page._update_compress_estimate()
+        self.assertIn('kbps', page.compress_estimate.text())
+        page.compress_target.setValue(120)
+        self.assertEqual(page.param_panel.get_compress_target_mb(), 120)
+        page.param_panel.spin_compress.setValue(80)
+        self.assertEqual(page.compress_target.value(), 80)
+        self.assertIn('kbps', page.compress_estimate.text())
+
+    def test_compress_task_keeps_its_switch_enabled(self):
+        page = self._page('video')
+        page.set_task_mode('compress')
+        page.param_panel.check_compress.setChecked(False)
+        self.assertTrue(page.param_panel.check_compress.isChecked())
+
+    def test_convert_refuses_while_shared_batch_is_running(self):
+        page = self._page('video')
+        page._current_file = 'x.mp4'
+        page.shared_busy_checker = lambda: True
+        page._run_compress = MagicMock()
+        with patch('gui.pages.convert_page.QMessageBox.warning') as warn:
+            page._on_convert()
+        warn.assert_called_once()
+        page._run_compress.assert_not_called()
 
 
 if __name__ == '__main__':

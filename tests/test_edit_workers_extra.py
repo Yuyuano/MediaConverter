@@ -174,5 +174,62 @@ class TestInfoWorkerLazyInit(unittest.TestCase):
         self.assertTrue(ready)
 
 
+class TestInfoWorkerStreams(unittest.TestCase):
+    """真实导入必须把音轨信息随摘要交给剪辑页，避免多段导出静音。"""
+
+    def setUp(self):
+        self.converter = MagicMock()
+        self.converter.ffmpeg_path = '/usr/bin/ffmpeg'
+        self.converter.get_file_summary.return_value = {
+            'valid': True, 'duration': 12.5, 'width': 1280, 'height': 720}
+        self.converter.get_streams.return_value = [
+            {'index': 0, 'type': 'video', 'codec': 'h264'},
+            {'index': 1, 'type': 'audio', 'codec': 'aac', 'language': 'chi'},
+        ]
+
+    def _run(self):
+        worker = InfoWorker(self.converter, 'in.mp4')
+        ready = []
+        worker.info_ready.connect(lambda path, info: ready.append((path, info)))
+        worker.run()
+        return ready[0][1]
+
+    def test_merges_streams_and_audio_codec_into_summary(self):
+        info = self._run()
+        self.assertTrue(info['valid'])
+        self.assertEqual(info['duration'], 12.5)
+        self.assertEqual(len(info['streams']), 2)
+        self.assertEqual(info['audio_codec'], 'aac')
+
+    def test_video_only_still_reports_empty_audio_codec(self):
+        self.converter.get_streams.return_value = [
+            {'index': 0, 'type': 'video', 'codec': 'h264'},
+        ]
+        info = self._run()
+        self.assertEqual(info['streams'][0]['type'], 'video')
+        self.assertEqual(info['audio_codec'], '')
+
+    def test_stream_probe_failure_keeps_summary(self):
+        self.converter.get_streams.side_effect = OSError('ffprobe unavailable')
+        info = self._run()
+        self.assertTrue(info['valid'])
+        self.assertEqual(info['duration'], 12.5)
+        self.assertNotIn('streams', info)
+
+    def test_missing_get_streams_keeps_summary(self):
+        class _SummaryOnly:
+            ffmpeg_path = '/usr/bin/ffmpeg'
+
+            @staticmethod
+            def get_file_summary(_path):
+                return {'valid': True, 'duration': 3.0}
+
+        worker = InfoWorker(_SummaryOnly(), 'in.mp4')
+        ready = []
+        worker.info_ready.connect(lambda path, info: ready.append(info))
+        worker.run()
+        self.assertEqual(ready, [{'valid': True, 'duration': 3.0}])
+
+
 if __name__ == '__main__':
     unittest.main()

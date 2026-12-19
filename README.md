@@ -3,12 +3,12 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
-![Version](https://img.shields.io/badge/version-5.7.4-green.svg)
+![Version](https://img.shields.io/badge/version-5.7.5-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.7.4** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.7.5** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -38,7 +38,11 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 
 <img src="docs/screenshots/gui-crop-overlay.png" width="560" alt="框选裁剪覆盖层">
 
-**设置**页（左下角「设置」或 `Ctrl+,`：主题 / 动画、窗口、硬件加速、预览画质与代理缓存、默认输出目录与历史）：
+**自定义背景**（设置 →「自定义背景」：选择壁纸并调整图片透明度 / 背景模糊 / 柔和遮罩 / 填充方式；页面、侧栏与卡片自动变为半透明玻璃表面，壁纸与参数立即保存）：
+
+<img src="docs/screenshots/gui-background.png" width="640" alt="自定义背景壁纸效果">
+
+**设置**页（左下角「设置」或 `Ctrl+,`：主题 / 动画、自定义背景、窗口、硬件加速、预览画质与代理缓存、默认输出目录与历史）：
 
 <img src="docs/screenshots/gui-settings.png" width="560" alt="设置页">
 
@@ -46,6 +50,8 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 
 | 能力 | GUI | TUI | 说明 |
 |------|:---:|:---:|------|
+| 分层任务导航 / 精简设置 | ✅ | — | 左侧一级模块（视频 / 图片 / 音频 / 剪辑）点击即展开并进入二级任务；主页只留「输出方案」摘要和常用项，完整参数收进右侧高级设置抽屉；视频下含「格式转换 / 压缩体积 / 批量处理」三个任务页 |
+| 自定义背景图片 | ✅ | — | 设置 →「自定义背景」可选壁纸并调整图片透明度 / 背景模糊 / 主题遮罩 / 填充方式；页面、侧栏与卡片切为半透明玻璃表面，配置保存在 `history/settings.json` |
 | 视频转视频 | ✅ | ✅ | MP4 / AVI / MKV / MOV / WEBM / WMV / FLV |
 | 视频转 GIF / 提取音频 | ✅ | ✅ | GIF 默认 480 宽 / 15fps / 优化调色板 |
 | 音频互转 | ✅ | ✅ | MP3 / WAV / AAC / FLAC / OGG / WMA / M4A |
@@ -56,11 +62,12 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 | 裁剪 / 自动黑边检测 | ✅ | ✅ | 检测后自动填入裁剪参数 |
 | 交互式框选裁剪 | ✅ | — | 剪辑页「框选裁剪」（Ctrl+Shift+C）内嵌覆盖层；视频转换 / 图片转换在「画面裁剪」组点蓝色「框选裁剪」按钮**单开独立裁剪页**（图片直接加载、视频截当前帧）；拖拽框选 / 8 手柄缩放 / 框外暗化 / 比例锁定 / 实时 X/Y/W/H / 回车应用 Esc 取消，与数值框双向同步；图片转换的裁剪 / 旋转 / 翻转同样生效 |
 | 旋转 / 翻转 / 流复制 / 音频控制 | ✅ | ✅ | 90°·270°、镜像、去音频、换音轨 |
-| 批量转换 | ✅ | ✅ | 并发 2；支持暂停 / 恢复与任务重排；GUI 可统一设置码率控制 / lookahead |
+| 批量转换 | ✅ | ✅ | 并发 2；支持暂停 / 恢复与任务重排；GUI 也可从「视频 → 批量处理」二级页进入，可统一设置码率控制 / lookahead |
 | 媒体信息 / 命令预览 | ✅ | ✅ | 转换前预览完整 FFmpeg 命令行 |
 | 历史记录 | ✅ | ✅ | GUI / TUI 均支持一键回放全部参数 |
-| 智能压缩（目标大小） | ✅ | — | 按目标 MB 自动计算码率（仅 GUI 有入口，算法在 `core/target_size.py`） |
+| 智能压缩（目标大小） | ✅ | — | 按目标 MB 自动计算码率（GUI「视频 → 压缩体积」二级页；算法在 `core/target_size.py`） |
 | 视频池 / 多段剪辑 | ✅ | — | 导入多个视频进视频池，双击或拖到时间轴组成多段序列（池条目可拖到任意段之间插入）；可增删 / 逐段调整入出点；预览跨段自动切源；导出用 `concat` 滤镜合并成一条视频（多段必须重编码） |
+| 时间轴裁剪（裁成两段） | ✅ | — | 鼠标**中键点击时间轴**即可在鼠标位置把所在片段裁断；时间轴卡「**裁剪**」按钮或 `Ctrl+K` 从游标位置裁剪为两部分（自动选中后段并定位到裁断点，总时长与导出内容不变；距片段两端不足 0.01s / 段边界会中文提示并拒绝） |
 | 视频预览 / 实时剪辑 | ✅ | — | libmpv 嵌入预览 + 多段时间轴胶片条（关键帧雪碧图）、入/出点帧精确剪切、裁剪/旋转/缩放实时预览；Windows GUI 的 Slim / Full 发布包已内置 libmpv，TUI 与 Linux/macOS 包无预览（缺库时自动降级为无预览但可编辑 / 导出，详见 [video-editing 指南](docs/agent-guides/video-editing.md)） |
 | 预览画质 / 代理缓存 | ✅ | — | 原画 / 标准 / 流畅 / 智能代理四档；智能档对 >1080p 素材后台生成 720p 代理并异步切源，导出始终重链原片；代理缓存放 `tmp/proxy`（默认 LRU 2GB，可改为不缓存 / 一键清理） |
 | 剪辑高级处理 | ✅ | — | 变速不变调、降噪（hqdn3d/nlmeans）、60fps 补帧、响度归一化、静音切除、黑场/静音自动修剪、场景检测、关键帧列表、字幕烧录/提取、多音轨选择、文字/图片/视频水印与画中画、元数据/封面、分段导出、导出码率控制（VBR/CBR/CQ/CQP）与 lookahead；多段序列暂不支持部分高级项（见「已知限制」） |

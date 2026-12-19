@@ -30,6 +30,8 @@ from gui import design as D
 from gui.theme import find_app_icon
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
+from gui.widgets.background import BackgroundHost
+from gui.pages.batch_page import BatchPage
 from gui.pages.convert_page import ConvertPage
 from gui.pages.edit_page import EditPage
 from gui.pages.settings_page import SettingsPage
@@ -136,10 +138,11 @@ class MainWindow(QMainWindow):
     #  UI
     # ══════════════════════════════════════════════════════
     def _init_ui(self):
-        central = QWidget()
+        central = BackgroundHost()
         central.setObjectName("centralWidget")
         central.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCentralWidget(central)
+        self._background_host = central
         main_layout = QHBoxLayout(central)
         main_layout.setContentsMargins(0, 0, 0, 0)
         main_layout.setSpacing(0)
@@ -170,6 +173,16 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.settings_page)
         self._settings_index = self.stack.indexOf(self.settings_page)
 
+        # 批量处理二级页：复用视频页的 converter（历史记录同源），把原本的
+        # BatchDialog 嵌进页面栈；旧顶栏「批量转换」按钮仍作为快捷入口保留。
+        self.batch_page = BatchPage(self._converters['video'])
+        self.stack.addWidget(self.batch_page)
+        self._batch_index = self.stack.indexOf(self.batch_page)
+        # 两者共用视频页 converter（历史 / GPU 状态同源），但 core 的
+        # reset_cancellation 会互相作废在途任务；启动前必须互相拒绝并发。
+        self.pages['video'].shared_busy_checker = self.batch_page.is_converting
+        self.batch_page.shared_busy_checker = self.pages['video'].is_converting
+
         main_layout.addWidget(self.sidebar, 0)
         main_layout.addWidget(self.stack, 1)
 
@@ -189,6 +202,7 @@ class MainWindow(QMainWindow):
 
     def _connect_signals(self):
         self.sidebar.page_changed.connect(self._on_page_changed)
+        self.sidebar.route_changed.connect(self._on_route_changed)
         self.sidebar.theme_toggle_requested.connect(self._toggle_theme)
         self.sidebar.settings_requested.connect(self._open_settings)
         self.sidebar.collapse_toggled.connect(self._on_collapse_toggled)
@@ -200,6 +214,8 @@ class MainWindow(QMainWindow):
         self.edit_page.status_message.connect(self._set_status)
         self.edit_page.conversion_done.connect(self.history_table.refresh)
         self.edit_page.conversion_done.connect(self._refresh_tray_menu)
+        self.batch_page.conversion_done.connect(self.history_table.refresh)
+        self.batch_page.conversion_done.connect(self._refresh_tray_menu)
         self.history_table.replay_requested.connect(self._on_replay)
 
         # 设置页只发信号，应用动作由主窗口统一处理
@@ -218,6 +234,8 @@ class MainWindow(QMainWindow):
         self.settings_page.history_limit_changed.connect(
             self._apply_history_limit)
         self.settings_page.history_cleared.connect(self.history_table.refresh)
+        self.settings_page.background_changed.connect(
+            self._apply_background_settings)
 
     def _install_shortcuts(self):
         def bind(sequence: str, slot):
@@ -277,6 +295,10 @@ class MainWindow(QMainWindow):
         settings_page = getattr(self, 'settings_page', None)
         if settings_page is not None and self._theme_mgr is not None:
             settings_page.set_theme(self._theme_mgr.current)
+        tokens = getattr(self._theme_mgr, 'tokens', None)
+        if isinstance(tokens, dict) and tokens.get('base'):
+            self._background_host.set_base_color(tokens['base'])
+        self._background_host.update()
 
     # ══════════════════════════════════════════════════════
     #  设置页 / 全局偏好
@@ -290,7 +312,30 @@ class MainWindow(QMainWindow):
         self._apply_history_limit(settings.history_limit)
         self._set_preview_quality(settings.preview_quality)
         self._set_proxy_cache_mode(settings.proxy_cache_mode)
+        self._apply_background_settings()
         self.settings_page.refresh()
+
+    def _apply_background_settings(self):
+        """把 AppSettings 的背景配置应用到背景层，并切换玻璃表面 QSS。"""
+        settings = self._app_settings
+        host = self._background_host
+        tokens = getattr(self._theme_mgr, 'tokens', None)
+        if isinstance(tokens, dict) and tokens.get('base'):
+            host.set_base_color(tokens['base'])
+        loaded = host.set_background(
+            settings.background_image,
+            enabled=settings.background_enabled,
+            opacity=settings.background_opacity,
+            blur=settings.background_blur,
+            dim=settings.background_dim,
+            fit=settings.background_fit)
+        glass = bool(settings.background_enabled and loaded)
+        setter = getattr(self._theme_mgr, 'set_glass_background', None)
+        if callable(setter):
+            setter(glass)
+        host.update()
+        if settings.background_enabled and not loaded:
+            self._set_status("自定义背景图片无法读取，已使用普通背景")
 
     def _open_settings(self):
         """打开独立设置页（不是导航项，进入时清空导航高亮）。"""
@@ -315,6 +360,7 @@ class MainWindow(QMainWindow):
         setter = getattr(self.edit_page, 'set_hardware_acceleration', None)
         if callable(setter):
             setter(enabled)
+        self.batch_page.set_hardware_acceleration(enabled)
 
     def _set_preview_quality(self, quality: str):
         setter = getattr(self.edit_page, 'set_preview_quality', None)
@@ -381,6 +427,7 @@ class MainWindow(QMainWindow):
         for page in self.pages.values():
             page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
         self.edit_page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
+        self.batch_page.set_gpu_available(bool(gpu_type), gpu_name, gpu_type)
         settings_page = getattr(self, 'settings_page', None)
         if settings_page is not None:
             settings_page.set_gpu_available(
@@ -756,7 +803,7 @@ class MainWindow(QMainWindow):
 
     def _any_conversion_running(self) -> bool:
         """是否有页面正在转换（托盘「退出」前要确认，避免打断任务）。"""
-        pages = list(self.pages.values()) + [self.edit_page]
+        pages = list(self.pages.values()) + [self.edit_page, self.batch_page]
         for page in pages:
             checker = getattr(page, 'is_converting', None)
             if not callable(checker):
@@ -1018,9 +1065,25 @@ class MainWindow(QMainWindow):
             self._set_status(f"当前：{names[idx]}")
         elif idx == _EDIT_INDEX:
             self._set_status("当前：视频剪辑")
-        else:
+        elif idx == _HISTORY_INDEX:
             self.history_table.refresh()
             self._set_status("历史记录")
+        elif idx == self._batch_index:
+            self._set_status("当前：批量处理")
+        else:
+            self._set_status("就绪")
+
+    def _on_route_changed(self, route: str):
+        """任务二级路由：同一视频页在「格式转换 / 压缩体积」之间切换。"""
+        if route in ('video.convert', 'video.compress'):
+            page = self.pages['video']
+            setter = getattr(page, 'set_task_mode', None)
+            if callable(setter):
+                setter('compress' if route == 'video.compress' else 'convert')
+            if route == 'video.compress':
+                self._set_status("当前：压缩体积")
+            else:
+                self._set_status("当前：视频转换")
 
     def _on_replay(self, record: dict):
         filepath = record.get('file', '')
@@ -1081,4 +1144,5 @@ class MainWindow(QMainWindow):
         for page in self.pages.values():
             page.cleanup()
         self.edit_page.cleanup()
+        self.batch_page.cleanup()
         event.accept()

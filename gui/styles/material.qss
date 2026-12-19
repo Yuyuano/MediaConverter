@@ -135,6 +135,9 @@ QFrame#card {{
     border: 1px solid {card_stroke};
     border-radius: 8px;
 }}
+QFrame#card[drawer="true"] {{
+    background-color: {dialog};
+}}
 
 QFrame#sunkenPanel {{
     background-color: {card_secondary};
@@ -341,6 +344,24 @@ QPushButton#ghostBtn:pressed {{
 }}
 QPushButton#ghostBtn:disabled {{
     background-color: transparent;
+    color: {text_disabled};
+}}
+QPushButton#softBtn {{
+    background-color: {accent_soft};
+    border: 1px solid {accent_border};
+    color: {accent_text};
+    padding: 0 12px;
+    font-weight: 600;
+}}
+QPushButton#softBtn:hover {{
+    background-color: {accent_soft_hover};
+}}
+QPushButton#softBtn:pressed {{
+    background-color: {accent_soft};
+}}
+QPushButton#softBtn:disabled {{
+    background-color: {control_disabled};
+    border-color: {stroke};
     color: {text_disabled};
 }}
 
@@ -832,6 +853,86 @@ QLabel#sidebarVersion {{
 }}
 QWidget#sidebarSep {{
     background-color: {divider};
+}}
+
+/* 一级模块 + 二级任务（可展开导航） */
+QPushButton#sidebarGroupBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    text-align: left;
+    padding: 0 8px;
+    margin: 0;
+    color: {text};
+    font-size: 14px;
+    font-weight: 600;
+    min-height: {minh_nav}px;
+    icon-size: 16px;
+}}
+QPushButton#sidebarGroupBtn:hover {{
+    background-color: {subtle_secondary};
+}}
+QPushButton#sidebarGroupBtn:checked {{
+    background-color: {subtle_tertiary};
+}}
+QPushButton#sidebarGroupBtn[collapsed="true"] {{
+    text-align: center;
+    padding: 0;
+}}
+QPushButton#sidebarChevron {{
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    padding: 0;
+    margin: 0;
+}}
+QPushButton#sidebarChevron:hover {{
+    background-color: {subtle_secondary};
+}}
+QPushButton#sidebarSubBtn {{
+    background-color: transparent;
+    border: none;
+    border-radius: 4px;
+    text-align: left;
+    padding: 0 8px 0 28px;
+    margin: 0;
+    color: {text_secondary};
+    font-size: 14px;
+    font-weight: 400;
+    min-height: {minh_nav}px;
+}}
+QPushButton#sidebarSubBtn:hover {{
+    background-color: {subtle_secondary};
+    color: {text};
+}}
+QPushButton#sidebarSubBtn:checked {{
+    background-color: {accent_soft};
+    color: {accent_text};
+    font-weight: 600;
+}}
+QPushButton#sidebarSubBtn:checked:hover {{
+    background-color: {accent_soft_hover};
+}}
+
+/* 转换页方案摘要 / 高级设置抽屉 */
+QFrame#summaryPanel {{
+    background-color: {card_secondary};
+    border: 1px solid {card_stroke};
+    border-radius: 8px;
+}}
+QLabel#summaryKey {{
+    color: {text_secondary};
+    font-size: 12px;
+    background-color: transparent;
+}}
+QLabel#summaryValue {{
+    color: {text};
+    font-size: 14px;
+    font-weight: 600;
+    background-color: transparent;
+}}
+QWidget#sideDrawer {{
+    background-color: {drawer_scrim};
 }}
 
 /* ════════════ 页面结构 ════════════ */

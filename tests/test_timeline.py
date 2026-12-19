@@ -643,5 +643,189 @@ class TestReorder(_Base):
         self.assertAlmostEqual(self.view.px_per_sec, 30.0)
 
 
+class TestMiddleClickSplit(_Base):
+    """中键点击时间轴：在鼠标位置发出 clip_split_requested（序列全局秒）"""
+
+    def _clips(self):
+        from gui.widgets.timeline import TimelineClip
+        return [
+            TimelineClip(source='a.mp4', name='a.mp4',
+                         start=0.0, end=10.0, duration=10.0),
+            TimelineClip(source='b.mp4', name='b.mp4',
+                         start=2.0, end=8.0, duration=8.0),
+        ]
+
+    def _prepare(self, selected=0, clips=None):
+        self.view.set_sequence(
+            self._clips() if clips is None else clips, selected=selected)
+        self.view.set_px_per_sec(20.0)
+        self.view.resize(800, 140)
+        self.view.show()
+        QApplication.processEvents()
+
+    def _event(self, kind, scene_x, scene_y, button, buttons):
+        point = self.view.mapFromScene(QPointF(scene_x, scene_y))
+        return QMouseEvent(kind, QPointF(point),
+                           QPointF(self.view.mapToGlobal(point)),
+                           button, buttons, Qt.KeyboardModifier.NoModifier)
+
+    def _middle_press(self, seconds, scene_y=None):
+        if scene_y is None:
+            scene_y = D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H / 2
+        event = self._event(
+            QEvent.Type.MouseButtonPress, self.view.time_to_x(seconds),
+            scene_y, Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.MiddleButton)
+        self.view.mousePressEvent(event)
+        return event
+
+    def _middle_release(self, seconds, scene_y=None):
+        if scene_y is None:
+            scene_y = D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H / 2
+        event = self._event(
+            QEvent.Type.MouseButtonRelease, self.view.time_to_x(seconds),
+            scene_y, Qt.MouseButton.MiddleButton,
+            Qt.MouseButton.NoButton)
+        self.view.mouseReleaseEvent(event)
+        return event
+
+    def _watch_signals(self):
+        """记录中键裁断不应触发的既有信号，并单独收集 clip_split_requested"""
+        names = ('seek_requested', 'range_changed', 'clip_selected',
+                 'clip_trim_changed', 'clip_dropped', 'clip_delete_requested',
+                 'clip_moved', 'scrub_started', 'scrub_finished',
+                 'zoom_changed')
+        captured = {name: [] for name in names}
+        for name in names:
+            signal = getattr(self.view, name)
+            signal.connect(
+                lambda *args, key=name: captured[key].append(args))
+        splits = []
+        self.view.clip_split_requested.connect(splits.append)
+        return captured, splits
+
+    def test_middle_click_first_clip_emits_time_without_other_effects(self):
+        self._prepare(selected=1)
+        captured, splits = self._watch_signals()
+        playhead_before = self.view.playhead
+        selection_before = self.view.selection
+        selected_before = self.view.selected_index
+        event = self._middle_press(3.0)
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(len(splits), 1)
+        self.assertAlmostEqual(splits[0], 3.0, places=6)
+        for name, values in captured.items():
+            self.assertEqual(values, [], f'中键裁断不应发出 {name}')
+        self.assertEqual(self.view.selected_index, selected_before)
+        self.assertEqual(self.view.selection, selection_before)
+        self.assertAlmostEqual(self.view.playhead, playhead_before)
+        self.assertEqual(self.view._drag_mode, '')
+        self.assertFalse(self.view._scrubbing)
+
+    def test_middle_click_second_clip_emits_sequence_global_time(self):
+        self._prepare(selected=0)
+        captured, splits = self._watch_signals()
+        selected_before = self.view.selected_index
+        event = self._middle_press(13.0)
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(len(splits), 1)
+        # 第二段 offset=10、入点 2：鼠标 13s 必须发序列全局 13s，不是段内 3s
+        self.assertAlmostEqual(splits[0], 13.0, places=6)
+        self.assertNotAlmostEqual(splits[0], 3.0, places=3)
+        self.assertEqual(self.view.selected_index, selected_before)
+        for name in ('seek_requested', 'range_changed', 'clip_selected',
+                     'clip_trim_changed', 'clip_dropped',
+                     'clip_delete_requested', 'clip_moved', 'scrub_started',
+                     'scrub_finished', 'zoom_changed'):
+            self.assertEqual(captured[name], [], f'中键裁断不应发出 {name}')
+
+    def test_middle_click_on_ruler_also_emits(self):
+        self._prepare(selected=0)
+        captured, splits = self._watch_signals()
+        y = D.TIMELINE_RULER_H / 2
+        event = self._middle_press(5.0, scene_y=y)
+        self.assertTrue(event.isAccepted())
+        self.assertEqual(len(splits), 1)
+        self.assertAlmostEqual(splits[0], 5.0, places=6)
+        self.assertEqual(captured['seek_requested'], [])
+        self.assertEqual(captured['scrub_started'], [])
+
+    def test_middle_click_empty_track_emits_nothing(self):
+        self.view.clear_sequence()
+        # 旧单段时长仍在，但没有序列片段 → 不响应中键裁断
+        self.assertEqual(self.view.clips, [])
+        self.assertGreater(self.view.duration, 0)
+        captured, splits = self._watch_signals()
+        self._middle_press(3.0)
+        self.assertEqual(splits, [])
+        self.assertEqual(captured['seek_requested'], [])
+        self.assertEqual(captured['scrub_started'], [])
+
+    def test_middle_click_legacy_single_mode_emits_nothing(self):
+        self.view.set_duration(10.0)
+        captured, splits = self._watch_signals()
+        self._middle_press(3.0)
+        self.assertEqual(splits, [])
+        self.assertEqual(captured['seek_requested'], [])
+        self.assertEqual(captured['clip_trim_changed'], [])
+
+    def test_middle_click_zero_duration_sequence_emits_nothing(self):
+        from gui.widgets.timeline import TimelineClip
+        self._prepare(selected=0, clips=[
+            TimelineClip(source='a.mp4', name='a.mp4',
+                         start=5.0, end=5.0, duration=10.0),
+        ])
+        self.assertTrue(self.view.clips)
+        self.assertEqual(self.view.duration, 0.0)
+        captured, splits = self._watch_signals()
+        self._middle_press(0.1)
+        self.assertEqual(splits, [])
+        self.assertEqual(captured['seek_requested'], [])
+
+    def test_left_click_still_emits_seek_requested(self):
+        self._prepare(selected=0)
+        captured, splits = self._watch_signals()
+        y = D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H / 2
+        self.view.mousePressEvent(self._event(
+            QEvent.Type.MouseButtonPress, self.view.time_to_x(5.0), y,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        self.view.mouseReleaseEvent(self._event(
+            QEvent.Type.MouseButtonRelease, self.view.time_to_x(5.0), y,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+        self.assertEqual(splits, [])
+        self.assertTrue(captured['seek_requested'])
+        self.assertAlmostEqual(captured['seek_requested'][-1][0], 5.0,
+                               places=6)
+        self.assertAlmostEqual(self.view.playhead, 5.0, places=6)
+        self.assertTrue(captured['scrub_started'])
+        self.assertTrue(captured['scrub_finished'])
+
+    def test_middle_press_release_leaves_left_click_intact(self):
+        self._prepare(selected=0)
+        captured, splits = self._watch_signals()
+        self._middle_press(13.0)
+        self._middle_release(13.0)
+        self.assertEqual(len(splits), 1)
+        self.assertEqual(captured['seek_requested'], [])
+        self.assertEqual(captured['clip_trim_changed'], [])
+        self.assertEqual(captured['scrub_started'], [])
+        self.assertEqual(captured['scrub_finished'], [])
+        self.assertEqual(self.view._drag_mode, '')
+        self.assertFalse(self.view._scrubbing)
+        # 中键之后左键仍走正常的「按下 - 释放」定位流程
+        y = D.TIMELINE_RULER_H + D.TIMELINE_TRACK_H / 2
+        self.view.mousePressEvent(self._event(
+            QEvent.Type.MouseButtonPress, self.view.time_to_x(5.0), y,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.LeftButton))
+        self.view.mouseReleaseEvent(self._event(
+            QEvent.Type.MouseButtonRelease, self.view.time_to_x(5.0), y,
+            Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton))
+        self.assertTrue(captured['seek_requested'])
+        self.assertAlmostEqual(captured['seek_requested'][-1][0], 5.0,
+                               places=6)
+        self.assertAlmostEqual(self.view.playhead, 5.0, places=6)
+        self.assertEqual(len(splits), 1)
+
+
 if __name__ == '__main__':
     unittest.main()

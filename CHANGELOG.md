@@ -4,6 +4,25 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.5（2026-12-19）
+
+### 新增
+
+- **自定义背景图片**：设置页新增「自定义背景」卡片，支持选择 JPG / PNG / WEBP / BMP / GIF（QImageReader 校验可读），调整图片透明度（0–100%）、背景模糊（0–30 px）、当前主题柔和遮罩（0–80%）与填充方式（铺满裁剪 / 完整显示 / 拉伸）。`MainWindow.centralWidget` 换成 `BackgroundHost`，缓存缩放 / 裁剪 / 模糊结果；壁纸启用时页面 / 侧栏 / 卡片走玻璃 token（`ThemeManager.set_glass_background`），高级设置抽屉保持不透明可读。配置落在 `AppSettings.background_*`。
+- **任务型二级导航**：左侧改为可展开的一级模块 + 二级任务树（视频 → 格式转换 / 压缩体积 / 批量处理；图片 → 格式转换；音频 → 格式转换；剪辑 → 视频剪辑），点一级模块展开并进入上次任务，箭头单独收起，rail 图标自动展开，Ctrl+1..5 / 历史回放兼容旧索引。
+- **精简转换主页 + 高级设置抽屉**：主页右栏改为输出方案摘要与常用项（画质 / 图片质量 / 音频码率），完整 `ParamPanel` 移入右侧 780px 抽屉（Esc / 遮罩 / 收起按钮关闭）；新增 `BatchPage` 嵌入批量页面，视频页新增「压缩体积」任务模式（目标大小、预计码率、开始压缩）。
+- **时间轴裁剪**：时间轴中键在鼠标位置裁断片段；时间轴卡「裁剪」按钮 / `Ctrl+K` 从游标裁成两段，新增 `Sequence.split` / `split_at`、`MIN_CLIP_SPAN=0.01` 及边界中文提示。
+
+### 修复
+
+- **真实导入多段导出静音**：`InfoWorker` 合并 `get_streams()` 的 `streams / audio_codec`，剪辑页也会回填已上轨（含拆分）片段的 `has_audio / audio_codec`，不再因 `has_audio=False` 使用 `anullsrc` 覆盖原音轨。
+- **非帧对齐切点多停一帧**：多段导出每段在 `fps` 前加入 `setpts=PTS-STARTPTS`，并在输出侧 `-t` 封顶到 Σ 段时长，修复 0.813s 切点 +33ms / 多一帧（同时裁掉 AAC 尾填）。
+- **导入/裁剪后提示**：修正 `video-editing.md` 信号清单漏列 `clip_split_requested`，并补写音轨元数据与导出帧对齐契约。
+
+### 测试
+
+- 全量 offscreen 用例与 `ruff check .` 通过；新增自定义背景、玻璃 QSS、应用设置、任务导航、紧凑转换页、批量页守卫、裁剪 / 音轨 / 导出回归用例，并补齐独立 QA（真实 viewport 中键链路与 InfoWorker → 拆分 → 导出闭环）。
+
 ## v5.7.4（2026-12-13）
 
 ### 新增
@@ -406,4 +425,3 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 - 视频拼接（concat）与主题切换为 GUI 专属，TUI 不提供。
 - TUI 运行依赖 `textual`（已加入 `requirements.txt`；GUI 不需要）。
 - 冻结环境冒烟可用 `MC_TUI_SMOKE=1` 只验证「可导入」、不启动界面。
-

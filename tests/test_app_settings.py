@@ -105,6 +105,12 @@ class TestAppSettingsExtended(unittest.TestCase):
         self.assertEqual(settings.default_output_dir, '')
         self.assertEqual(settings.history_limit, 20)
         self.assertTrue(settings.hardware_acceleration)
+        self.assertFalse(settings.background_enabled)
+        self.assertEqual(settings.background_image, '')
+        self.assertEqual(settings.background_opacity, 35)
+        self.assertEqual(settings.background_blur, 0)
+        self.assertEqual(settings.background_dim, 20)
+        self.assertEqual(settings.background_fit, 'cover')
 
     def test_roundtrip_all_fields(self):
         settings = AppSettings.load(self.path)
@@ -114,6 +120,8 @@ class TestAppSettingsExtended(unittest.TestCase):
         settings.set_default_output_dir(r'D:\输出')
         settings.set_history_limit(50)
         settings.set_hardware_acceleration(False)
+        settings.set_background(enabled=True, image=r'D:\wall.jpg',
+                                opacity=55, blur=6, dim=30, fit='contain')
         loaded = AppSettings.load(self.path)
         self.assertEqual(loaded.motion_mode, 'off')
         self.assertEqual(loaded.preview_quality, 'smooth')
@@ -121,10 +129,17 @@ class TestAppSettingsExtended(unittest.TestCase):
         self.assertEqual(loaded.default_output_dir, r'D:\输出')
         self.assertEqual(loaded.history_limit, 50)
         self.assertFalse(loaded.hardware_acceleration)
+        self.assertTrue(loaded.background_enabled)
+        self.assertEqual(loaded.background_image, r'D:\wall.jpg')
+        self.assertEqual(loaded.background_opacity, 55)
+        self.assertEqual(loaded.background_blur, 6)
+        self.assertEqual(loaded.background_dim, 30)
+        self.assertEqual(loaded.background_fit, 'contain')
         raw = json.loads(self.path.read_text(encoding='utf-8'))
         self.assertEqual(raw['preview_quality'], 'smooth')
         self.assertEqual(raw['history_limit'], 50)
         self.assertFalse(raw['hardware_acceleration'])
+        self.assertEqual(raw['background_opacity'], 55)
 
     def test_invalid_values_fall_back(self):
         self.path.write_text(json.dumps({
@@ -133,6 +148,12 @@ class TestAppSettingsExtended(unittest.TestCase):
             'proxy_cache_mode': 'forever',
             'default_output_dir': 123,
             'history_limit': 'many',
+            'background_enabled': 'yes',
+            'background_image': 42,
+            'background_opacity': 999,
+            'background_blur': -10,
+            'background_dim': 'lots',
+            'background_fit': 'zoom',
         }), encoding='utf-8')
         settings = AppSettings.load(self.path)
         self.assertEqual(settings.motion_mode, 'system')
@@ -141,6 +162,12 @@ class TestAppSettingsExtended(unittest.TestCase):
         self.assertEqual(settings.default_output_dir, '')
         self.assertEqual(settings.history_limit, 20)
         self.assertTrue(settings.hardware_acceleration)
+        self.assertFalse(settings.background_enabled)
+        self.assertEqual(settings.background_image, '')
+        self.assertEqual(settings.background_opacity, 100)
+        self.assertEqual(settings.background_blur, 0)
+        self.assertEqual(settings.background_dim, 20)
+        self.assertEqual(settings.background_fit, 'cover')
 
     def test_history_limit_is_clamped(self):
         settings = AppSettings.load(self.path)
@@ -157,6 +184,17 @@ class TestAppSettingsExtended(unittest.TestCase):
         settings.set_default_output_dir('  D:\\out  ')
         self.assertTrue(self.path.is_file())
         self.assertEqual(AppSettings.load(self.path).default_output_dir, r'D:\out')
+
+    def test_background_values_are_clamped_and_saved(self):
+        settings = AppSettings.load(self.path)
+        settings.set_background(enabled=True, image='  C:/wall.jpg  ',
+                                opacity=101, blur=100, dim=-4, fit='contain')
+        loaded = AppSettings.load(self.path)
+        self.assertEqual(loaded.background_image, 'C:/wall.jpg')
+        self.assertEqual(loaded.background_opacity, 100)
+        self.assertEqual(loaded.background_blur, 30)
+        self.assertEqual(loaded.background_dim, 0)
+        self.assertEqual(loaded.background_fit, 'contain')
 
 
 if __name__ == '__main__':

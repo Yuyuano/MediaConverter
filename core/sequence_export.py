@@ -10,7 +10,12 @@ FFmpeg **多输入 + concat filter**（而不是 concat demuxer）：每段素�
 * 视频：``[k:v]`` → 裁剪 / 旋转 / 翻转（与预览同源的
   :func:`core.command_builder.build_transform_filters`）→
   ``scale=W:H:force_original_aspect_ratio=decrease`` → ``pad=W:H:(ow-iw)/2:(oh-ih)/2``
-  → ``setsar=1`` → ``fps=FPS`` → ``format=yuv420p`` → ``[vN]``；
+  → ``setsar=1`` → ``setpts=PTS-STARTPTS`` → ``fps=FPS`` →
+  ``format=yuv420p`` → ``[vN]``；
+  ``-ss`` 非帧对齐时 FFmpeg 解码出的首帧 PTS 可能略大于 0（例如 0.813s
+  切到 30fps 素材是 0.020s），不重置时间戳会让 ``fps`` 丢掉首帧并在段尾
+  多停一帧；每段先 ``setpts=PTS-STARTPTS`` 再统一帧率，concat 的帧数才与
+  Σ 段时长一致；输出侧再用 ``-t`` 封顶到 Σ 段时长，裁掉 AAC 尾帧填充；
 * 音频：有音轨的段用 ``[k:a]``；没有音轨的段追加
   ``-f lavfi -t <span> -i anullsrc=r=48000:cl=stereo`` 作为它的音频输入
   （按 ``clip.has_audio`` 决定，不用 ``[k:a]`` 猜流）→
@@ -245,6 +250,7 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
             f'scale={width}:{height}:force_original_aspect_ratio=decrease',
             f'pad={width}:{height}:(ow-iw)/2:(oh-ih)/2',
             'setsar=1',
+            'setpts=PTS-STARTPTS',
             f'fps={_format_number(fps)}',
             'format=yuv420p',
         ])
@@ -280,6 +286,10 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
     if normalized.metadata_artist:
         cmd.extend(['-metadata', f'artist={normalized.metadata_artist}'])
         notes.append(f'作者元数据：{normalized.metadata_artist}')
+
+    # 输出侧封顶到 Σ span：AAC 尾帧填充可能让容器 / 音频比序列多约 20ms。
+    # 视频已由 setpts + fps 量化到段时长，这里只裁掉多出的编码尾填。
+    cmd.extend(['-t', format_timecode(total_duration)])
 
     # ── 输出 / 分段（与 core.export_plan 的分段参数保持一致）──
     segment_pattern = None

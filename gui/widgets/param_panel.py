@@ -114,7 +114,9 @@ class ParamPanel(QWidget):
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QScrollArea.Shape.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        # 参数面板现在放在右侧抽屉里：桌面宽度下不会出现横向滚动条；窄窗口
+        # 时宁可出现滚动条，也不能把右侧的分辨率 / 码率控件裁掉半截。
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
         scroll.setViewportMargins(0, 0, 4, 0)
         self._scroll = scroll
 
@@ -130,7 +132,7 @@ class ParamPanel(QWidget):
         video_layout.setSpacing(D.SPACE_SM)
 
         # ── Section 1: 基础参数 ──
-        self._sec_basic = CollapsibleSection("基础参数", expanded=True)
+        self._sec_basic = CollapsibleSection("画面与质量", expanded=True)
         bl = self._sec_basic.content_layout
 
         res_group = QGroupBox("分辨率")
@@ -246,7 +248,7 @@ class ParamPanel(QWidget):
         video_layout.addWidget(self._sec_basic)
 
         # ── Section 2: 编码设置 ──
-        self._sec_encode = CollapsibleSection("编码设置", expanded=False)
+        self._sec_encode = CollapsibleSection("编码", expanded=False)
         el = self._sec_encode.content_layout
 
         codec_group = QGroupBox("视频编码器")
@@ -354,7 +356,7 @@ class ParamPanel(QWidget):
         video_layout.addWidget(self._sec_encode)
 
         # ── Section 3: 音频 / 画面 / 压缩 ──
-        self._sec_audio = CollapsibleSection("音频 · 画面 · 压缩", expanded=False)
+        self._sec_audio = CollapsibleSection("音频、裁剪与压缩", expanded=False)
         al = self._sec_audio.content_layout
 
         video_inner_audio = QGroupBox("视频内音频编码")

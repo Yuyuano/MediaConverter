@@ -58,7 +58,7 @@ from core.paths import tmp_dir
 from core.preview_pipeline import (
     MISSING_LIBRARY_HINT, PreviewPipeline, PreviewUnavailable,
 )
-from core.sequence import Sequence, SequenceClip
+from core.sequence import MIN_CLIP_SPAN, Sequence, SequenceClip
 from core.sequence_export import build_sequence_plan
 from core.sprites import cleanup_sprites
 from gui import design as D
@@ -606,16 +606,27 @@ class EditPage(QWidget):
         return combo
 
     def _build_timeline_card(self) -> Card:
-        card = Card("时间轴", "从视频池拖入 · 拖动换位 · 滚轮缩放 · 拖动手柄 · Shift 吸附关键帧")
+        card = Card(
+            "时间轴",
+            "从视频池拖入 · 拖动换位 · 中键裁断 · 滚轮缩放 · 拖动手柄 · Shift 吸附关键帧")
         self.timeline = TimelineView()
         self.timeline.setMinimumWidth(D.TIMELINE_MIN_W)
         self.timeline.setToolTip(
             "滚轮缩放；拖动入/出点手柄；Shift 吸附关键帧；"
-            "从视频池拖入素材；拖动素材块换位")
+            "从视频池拖入素材；拖动素材块换位；中键点击裁断片段")
         card.add(self.timeline)
 
         bottom = QHBoxLayout()
         bottom.setSpacing(D.SPACE_SM)
+        self.btn_split = QPushButton("裁剪")
+        self.btn_split.setObjectName("ghostBtn")
+        D.apply_control_height(self.btn_split, D.H_BUTTON)
+        self.btn_split.setToolTip(
+            "从游标位置把所在片段裁剪为两段（Ctrl+K）；"
+            "也可在时间轴上中键点击鼠标位置裁断")
+        self.btn_split.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_split.setEnabled(False)
+        bottom.addWidget(self.btn_split)
         self.btn_remove_clip = QPushButton("移除片段")
         self.btn_remove_clip.setObjectName("ghostBtn")
         D.apply_control_height(self.btn_remove_clip, D.H_BUTTON)
@@ -624,7 +635,7 @@ class EditPage(QWidget):
         bottom.addWidget(self.btn_remove_clip)
         self.label_timeline_hint = QLabel(
             "拖入视频后点选片段；拖动左右手柄设置入点/出点；点击轨道定位；"
-            "拖动素材块与其他片段换位；"
+            "中键点击轨道裁断为两段；拖动素材块与其他片段换位；"
             "时间轴聚焦时 ←/→ 逐帧、Shift+←/→ 逐关键帧；Alt+I / Alt+O 设入/出点")
         self.label_timeline_hint.setObjectName("dialogHint")
         self.label_timeline_hint.setWordWrap(True)
@@ -708,10 +719,13 @@ class EditPage(QWidget):
         self.timeline.clip_dropped.connect(self._on_clip_dropped)
         self.timeline.clip_delete_requested.connect(self._remove_clip_at)
         self.timeline.clip_moved.connect(self._on_clip_moved)
+        self.timeline.clip_split_requested.connect(
+            self._on_clip_split_requested)
         self.progress_panel.cancel_requested.connect(self._on_cancel)
         self.slider_zoom.valueChanged.connect(self._on_zoom_slider)
         self.btn_zoom_fit.clicked.connect(self.timeline.fit_to_width)
         self.btn_remove_clip.clicked.connect(self._remove_selected_clip)
+        self.btn_split.clicked.connect(self._split_at_playhead)
         self.advanced.changed.connect(self._on_advanced_changed)
         self.advanced.analysis_requested.connect(self._on_analysis_requested)
         self.advanced.keyframe_jump_requested.connect(self._on_seek_requested)
@@ -764,6 +778,7 @@ class EditPage(QWidget):
         # Alt 组合避免与时间码输入框里的普通字符输入冲突
         bind("Alt+I", lambda: self._set_cut('start'))
         bind("Alt+O", lambda: self._set_cut('end'))
+        bind("Ctrl+K", self._split_at_playhead)
         bind("Ctrl+Shift+C", lambda: self.btn_crop_box.toggle())
         bind("Delete", self._remove_selected_clip,
              Qt.ShortcutContext.WidgetWithChildrenShortcut, self.timeline)
@@ -948,6 +963,7 @@ class EditPage(QWidget):
         self.label_time.setText(format_timecode(0.0))
         self.label_duration.setText("/ 00:00:00.000")
         self.label_selection.setText("选区时长：—")
+        self.btn_split.setEnabled(False)
         self.btn_remove_clip.setEnabled(False)
         self._sync_controls_from_model()
         self._update_preview_aspect()
@@ -971,15 +987,19 @@ class EditPage(QWidget):
         except (TypeError, ValueError):
             fps = 0.0
         streams = info.get('streams') or []
-        has_audio = any(isinstance(stream, dict)
-                        and str(stream.get('type')) == 'audio'
-                        for stream in streams)
+        audio_stream = next(
+            (stream for stream in streams
+             if isinstance(stream, dict)
+             and str(stream.get('type')) == 'audio'), None)
+        has_audio = audio_stream is not None
         has_audio = has_audio or bool(info.get('audio_codec'))
         return SequenceClip(source=path, duration=duration,
                             start=0.0, end=duration,
                             width=width, height=height, fps=fps,
                             has_audio=has_audio,
-                            audio_codec=str(info.get('audio_codec') or ''))
+                            audio_codec=str(
+                                info.get('audio_codec')
+                                or (audio_stream or {}).get('codec') or ''))
 
     def _on_info_ready(self, filepath: str, info: dict):
         self._info_worker = None
@@ -1149,6 +1169,7 @@ class EditPage(QWidget):
             self.check_stream_copy.setChecked(False)
         self.check_stream_copy.setEnabled(not multi)
         self._multi_clip = multi
+        self.btn_split.setEnabled(bool(view_clips) and self._selected >= 0)
         self.btn_remove_clip.setEnabled(bool(view_clips) and self._selected >= 0)
         self.label_duration.setText(
             f"/ {format_timecode(self._sequence.total_duration())}")
@@ -1194,6 +1215,74 @@ class EditPage(QWidget):
         self._last_play_pos = None
         self._play_armed = True
         self.btn_play.setText("播放")
+
+    # ── 裁剪：在某个位置把片段裁成前后两段 ────────────────
+    def _split_at_playhead(self):
+        """「裁剪」按钮 / Ctrl+K：从游标位置把所在片段裁剪为两段"""
+        if not self._sequence.clips:
+            self.status_message.emit("请先把视频拖到时间轴")
+            return False
+        return self._split_sequence_at(self.timeline.playhead)
+
+    def _on_clip_split_requested(self, seconds: float):
+        """时间轴中键点击：在鼠标位置裁断所在片段"""
+        self._split_sequence_at(seconds)
+
+    def _split_sequence_at(self, seconds: float) -> bool:
+        """在序列时间 ``seconds`` 处把所在片段裁成前后两段。
+
+        鼠标中键（鼠标位置）与「裁剪」按钮（游标位置）共用。裁断后选中后一段
+        并把预览定位到裁断点，两段紧邻、播放可无缝续接；总时长与导出内容不变。
+        空轨道 / 片段边界 / 距片段两端不足 ``MIN_CLIP_SPAN`` 时提示并返回
+        ``False``（序列保持原样）。
+        """
+        if not self._sequence.clips:
+            self.status_message.emit("请先把视频拖到时间轴")
+            return False
+        index, local = self._sequence.locate(seconds)
+        if index < 0:
+            return False
+        clip = self._sequence.clips[index]
+        source_time = clip.start + local
+        new_index = self._sequence.split(index, source_time)
+        if new_index is None:
+            self.status_message.emit(
+                "无法裁剪：请把鼠标/游标移到片段内部，"
+                f"距两端至少 {MIN_CLIP_SPAN:g} 秒")
+            return False
+        self._stop_playback_for_edit()
+        self._selected = new_index
+        self._refresh_timeline()
+        self._select_sequence_clip(new_index, position=source_time)
+        self._position_playhead_at_clip_start(new_index)
+        boundary = self._clip_offset(new_index)
+        self.status_message.emit(
+            f"已裁剪为两段：{format_timecode(boundary)}")
+        return True
+
+    def _position_playhead_at_clip_start(self, index: int):
+        """裁断后把游标 / 预览停在新段起点（同一素材不重开，直接精确 seek）。
+
+        不经过 ``Sequence.locate`` 重定位：浮点求和在段边界上可能差 1 ulp，
+        直接按新段起点定位才不会偶发落到前一段。
+        """
+        clip = self._sequence.clips[index]
+        offset = self._clip_offset(index)
+        self._play_timer.stop()
+        self._last_play_pos = None
+        self._play_armed = True
+        self.btn_play.setText("播放")
+        self.timeline.set_playhead(offset)
+        self.label_time.setText(format_timecode(offset))
+        if self._pipeline is None or self._pipeline.closed:
+            return
+        desired = self._preview_source_for(clip)
+        if self._pipeline_source == desired:
+            self._pipeline.seek(clip.start, exact=True)
+        self._pipeline.set_ab_loop(
+            clip.start,
+            clip.end if clip.end is not None else clip.out_point)
+        self._pipeline.set_paused(True)
 
     def _on_clip_moved(self, from_index: int, to_index: int):
         """时间轴拖拽换位：插入序号 → ``Sequence.move`` 的最终下标
@@ -1709,10 +1798,28 @@ class EditPage(QWidget):
 
     def _on_streams_ready(self, filepath: str, streams):
         self._streams_worker = None
-        self._streams_by_source[filepath] = list(streams or [])
+        values = [dict(stream) for stream in (streams or [])
+                  if isinstance(stream, dict)]
+        self._streams_by_source[filepath] = values
+        # InfoWorker 现在会一并带回轨道信息；StreamsWorker 异步返回时仍需
+        # 回填已经上轨（包括已拆分）的片段，避免它们停留在 has_audio=False
+        # 而让多段导出给真实音轨补上 anullsrc。
+        audio = next((stream for stream in values
+                      if str(stream.get('type') or '') == 'audio'), None)
+        has_audio = audio is not None
+        audio_codec = str((audio or {}).get('codec') or '')
+        if values:
+            info = self._pool_info.get(filepath)
+            if isinstance(info, dict):
+                info['streams'] = values
+                info['audio_codec'] = audio_codec
+            for clip in self._sequence.clips:
+                if clip.source == filepath:
+                    clip.has_audio = has_audio
+                    clip.audio_codec = audio_codec
         if filepath != self._media_path:
             return
-        self._streams = list(streams or [])
+        self._streams = values
         self.advanced.set_streams(self._streams)
 
     # ══════════════════════════════════════════════════════

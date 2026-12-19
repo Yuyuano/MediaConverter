@@ -171,7 +171,7 @@ class TestConstruction(_Base):
         keys = self._shortcut_keys()
         for sequence in ('Ctrl+O', 'Ctrl+E', 'Ctrl+P', 'Space',
                          'Left', 'Right', 'Shift+Left', 'Shift+Right',
-                         'Alt+I', 'Alt+O'):
+                         'Alt+I', 'Alt+O', 'Ctrl+K'):
             self.assertIn(QKeySequence(sequence).toString(), keys, sequence)
         # 方向键必须只作用于时间轴（否则会抢走时间码输入框的光标移动）
         for shortcut in self.page.findChildren(QShortcut):
@@ -731,6 +731,251 @@ class TestMultiClip(_Base):
         self.assertAlmostEqual(clip.end, 3.0)
         self.assertAlmostEqual(self.page.timeline.selection[1],
                               self.page._clip_offset(1) + 3.0)
+
+
+class TestSplitClip(_Base):
+    """裁剪：时间轴中键按鼠标位置裁断 + 「裁剪」按钮从游标位置裁成两段。"""
+
+    def _add_clip(self, name: str, duration: float, width: int = 1280,
+                  height: int = 720, fps: float = 30.0, audio: bool = True):
+        path = str(self.dir / name)
+        Path(path).write_bytes(b'x')
+        self.page._pool_info[path] = {
+            'valid': True, 'duration': duration, 'width': width,
+            'height': height, 'fps': fps,
+            'audio_codec': 'aac' if audio else '',
+        }
+        self.page.media_pool.add_paths([path])
+        self.assertTrue(self.page._append_clip(path), name)
+        return path
+
+    def _install_pipeline(self, position: float = 0.0,
+                          paused: bool = True) -> _FakePipeline:
+        pipeline = _FakePipeline(position, paused)
+        self.page._pipeline = pipeline
+        self.page._pipeline_source = self.page._current_clip().source
+        self.addCleanup(self._drop_pipeline)
+        return pipeline
+
+    def _drop_pipeline(self):
+        try:
+            self.page._play_timer.stop()
+            self.page._pipeline = None
+            self.page._pipeline_source = ''
+        except RuntimeError:
+            pass
+
+    def _collect_status(self):
+        messages = []
+        self.page.status_message.connect(messages.append)
+        return messages
+
+    def test_split_button_defaults_and_shortcut(self):
+        self.assertEqual(self.page.btn_split.text(), "裁剪")
+        self.assertFalse(self.page.btn_split.isEnabled())
+        self.assertIn("游标", self.page.btn_split.toolTip())
+        self.assertIn("中键", self.page.btn_split.toolTip())
+        self.assertIn("中键", self.page.timeline.toolTip())
+        self.assertIn(QKeySequence("Ctrl+K").toString(),
+                      self._shortcut_keys())
+        self._add_clip('a.mp4', 10.0)
+        self.assertTrue(self.page.btn_split.isEnabled())
+
+    def test_split_button_disabled_after_last_clip_removed(self):
+        self._add_clip('a.mp4', 10.0)
+        self.assertTrue(self.page.btn_split.isEnabled())
+        self.page._remove_clip_at(0)
+        self.assertFalse(self.page.btn_split.isEnabled())
+        self.assertEqual(len(self.page._sequence.clips), 0)
+
+    def test_button_splits_at_playhead_into_two_parts(self):
+        source = self._add_clip('a.mp4', 10.0)
+        messages = self._collect_status()
+        self.page.timeline.set_playhead(4.0)
+        self.assertTrue(self.page._split_at_playhead())
+        clips = self.page._sequence.clips
+        self.assertEqual(len(clips), 2)
+        self.assertEqual([clip.source for clip in clips], [source, source])
+        self.assertAlmostEqual(clips[0].start, 0.0)
+        self.assertAlmostEqual(clips[0].end, 4.0)
+        self.assertAlmostEqual(clips[1].start, 4.0)
+        self.assertAlmostEqual(clips[1].end, 10.0)
+        self.assertAlmostEqual(self.page._sequence.total_duration(), 10.0)
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(self.page.timeline.selected_index, 1)
+        self.assertEqual(len(self.page.timeline.clips), 2)
+        self.assertAlmostEqual(self.page.timeline.playhead, 4.0)
+        self.assertAlmostEqual(self.page._model.start, 4.0)
+        self.assertAlmostEqual(self.page._model.end, 10.0)
+        self.assertEqual(self.page.input_start.text(), '00:00:04.000')
+        self.assertEqual(self.page.input_end.text(), '00:00:10.000')
+        self.assertEqual(self.page.label_time.text(), '00:00:04.000')
+        self.assertTrue(any('裁剪为两段' in message for message in messages))
+        # 两段序列：走多段导出限制（与手动拖入两段一致）
+        self.assertFalse(self.page.check_stream_copy.isEnabled())
+        self.assertFalse(self.page.advanced_card.isEnabled())
+        self.assertIn('2 段合并', self.page.label_output_preview.text())
+
+    def test_button_splits_trimmed_clip_using_source_time(self):
+        self._add_clip('a.mp4', 10.0)
+        self.page._set_cut_value('start', 2.0)
+        self.page._set_cut_value('end', 8.0)
+        self.page.timeline.set_playhead(5.0)      # 序列 5s = 源内 7s
+        self.assertTrue(self.page._split_at_playhead())
+        clips = self.page._sequence.clips
+        self.assertEqual(len(clips), 2)
+        self.assertAlmostEqual(clips[0].start, 2.0)
+        self.assertAlmostEqual(clips[0].end, 7.0)
+        self.assertAlmostEqual(clips[1].start, 7.0)
+        self.assertAlmostEqual(clips[1].end, 8.0)
+        self.assertAlmostEqual(self.page.timeline.duration, 6.0)
+        self.assertAlmostEqual(self.page.timeline.playhead, 5.0)
+        self.assertAlmostEqual(self.page.timeline.selection[0], 5.0)
+        self.assertAlmostEqual(self.page.timeline.selection[1], 6.0)
+        self.assertAlmostEqual(self.page._model.start, 7.0)
+        self.assertAlmostEqual(self.page._model.end, 8.0)
+        self.assertEqual(self.page._selected, 1)
+
+    def test_middle_click_signal_splits_at_mouse_position(self):
+        self._add_clip('a.mp4', 10.0)
+        self.page.timeline.clip_split_requested.emit(6.5)
+        clips = self.page._sequence.clips
+        self.assertEqual(len(clips), 2)
+        self.assertAlmostEqual(clips[0].end, 6.5, places=6)
+        self.assertAlmostEqual(clips[1].start, 6.5, places=6)
+        self.assertEqual(self.page._selected, 1)
+        self.assertAlmostEqual(self.page.timeline.playhead, 6.5, places=6)
+        self.assertAlmostEqual(self.page._model.start, 6.5, places=6)
+
+    def test_split_selects_clip_under_playhead_even_if_not_selected(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 5.0)
+        self.assertEqual(self.page._selected, 1)
+        self.page.timeline.set_playhead(3.0)      # 游标在未选中的第一段内
+        self.assertTrue(self.page._split_at_playhead())
+        clips = self.page._sequence.clips
+        self.assertEqual([clip.source for clip in clips],
+                         [first, first, second])
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual(self.page.timeline.selected_index, 1)
+        self.assertEqual(self.page._media_path, first)
+        self.assertAlmostEqual(self.page._model.start, 3.0)
+        self.assertAlmostEqual(self.page._model.end, 10.0)
+        self.assertAlmostEqual(self.page.timeline.playhead, 3.0)
+        self.assertAlmostEqual(self.page.timeline.duration, 15.0)
+
+    def test_split_rejects_boundaries_edges_and_empty_timeline(self):
+        messages = self._collect_status()
+        self.assertFalse(self.page._split_at_playhead())
+        self.assertEqual(len(self.page._sequence.clips), 0)
+        self.assertTrue(any('请先把视频拖到时间轴' in m for m in messages))
+
+        self._add_clip('a.mp4', 10.0)
+        for position in (0.0, 0.005, 9.995, 10.0, -1.0, 12.0):
+            self.assertFalse(self.page._split_sequence_at(position),
+                             f'position={position}')
+        self.assertEqual(len(self.page._sequence.clips), 1)
+        self.assertAlmostEqual(self.page._sequence.total_duration(), 10.0)
+        self.assertTrue(any('无法裁剪' in m for m in messages))
+
+        # 两段序列的段边界同样不可裁剪（不会生成 0 秒片段）
+        self._add_clip('b.mp4', 5.0)
+        self.assertFalse(self.page._split_sequence_at(10.0))
+        self.assertEqual(len(self.page._sequence.clips), 2)
+        self.assertAlmostEqual(self.page._sequence.total_duration(), 15.0)
+
+    def test_split_stops_playback_and_seeks_same_source_pipeline(self):
+        self._add_clip('a.mp4', 10.0)
+        pipeline = self._install_pipeline(position=3.0, paused=False)
+        self.page._play_timer.start()
+        self.page.timeline.set_playhead(4.0)
+        self.assertTrue(self.page._split_at_playhead())
+        self.assertTrue(pipeline.paused)
+        self.assertFalse(self.page._play_timer.isActive())
+        self.assertEqual(self.page.btn_play.text(), "播放")
+        self.assertAlmostEqual(pipeline.time_pos, 4.0, places=6)
+        self.assertEqual(pipeline.seeks[-1], (4.0, True))
+        self.assertEqual(pipeline.ab_loops[-1], (4.0, 10.0))
+        self.assertEqual(pipeline.opened, [], '同一素材不应重新 loadfile')
+
+    def test_split_switches_source_for_non_selected_clip(self):
+        first = self._add_clip('a.mp4', 10.0)
+        second = self._add_clip('b.mp4', 10.0)
+        pipeline = self._install_pipeline(position=2.0, paused=True)
+        self.assertEqual(self.page._pipeline_source, second)
+        self.page.timeline.set_playhead(4.0)      # 第一段内
+        self.assertTrue(self.page._split_at_playhead())
+        self.assertEqual(pipeline.opened, [first])
+        self.assertEqual(pipeline.starts, [4.0])
+        self.assertEqual(self.page._pipeline_source, first)
+        self.assertAlmostEqual(pipeline.time_pos, 4.0, places=6)
+        self.assertEqual(self.page._selected, 1)
+        self.assertEqual([clip.source for clip in self.page._sequence.clips],
+                         [first, first, second])
+
+    def test_split_preserves_clip_metadata_on_both_parts(self):
+        source = self._add_clip('a.mp4', 10.0, width=1920, height=1080,
+                                fps=25.0, audio=True)
+        self.page.timeline.set_playhead(4.0)
+        self.assertTrue(self.page._split_at_playhead())
+        left, right = self.page._sequence.clips
+        for clip in (left, right):
+            self.assertEqual(clip.source, source)
+            self.assertEqual(clip.duration, 10.0)
+            self.assertEqual((clip.width, clip.height), (1920, 1080))
+            self.assertEqual(clip.fps, 25.0)
+            self.assertTrue(clip.has_audio)
+            self.assertEqual(clip.audio_codec, 'aac')
+
+    def test_clip_from_info_uses_streams_for_audio_metadata(self):
+        info = {
+            'valid': True, 'duration': 10.0, 'width': 1280, 'height': 720,
+            'fps': 30.0,
+            'streams': [
+                {'index': 0, 'type': 'video', 'codec': 'h264'},
+                {'index': 1, 'type': 'audio', 'codec': 'aac'},
+            ],
+        }
+        clip = EditPage._clip_from_info(str(self.dir / 'a.mp4'), info)
+        self.assertIsNotNone(clip)
+        self.assertTrue(clip.has_audio)
+        self.assertEqual(clip.audio_codec, 'aac')
+
+    def test_streams_ready_backfills_both_split_parts(self):
+        source = self._add_clip('a.mp4', 10.0, audio=False)
+        self.page.timeline.set_playhead(4.0)
+        self.assertTrue(self.page._split_at_playhead())
+        self.assertEqual([clip.has_audio for clip in self.page._sequence.clips],
+                         [False, False])
+        streams = [
+            {'index': 0, 'type': 'video', 'codec': 'h264'},
+            {'index': 1, 'type': 'audio', 'codec': 'aac'},
+        ]
+        self.page._on_streams_ready(source, streams)
+        clips = self.page._sequence.clips
+        self.assertEqual([clip.has_audio for clip in clips], [True, True])
+        self.assertEqual([clip.audio_codec for clip in clips], ['aac', 'aac'])
+        info = self.page._pool_info[source]
+        self.assertEqual(info['streams'], streams)
+        self.assertEqual(info['audio_codec'], 'aac')
+
+    def test_export_after_split_uses_sequence_plan(self):
+        self._add_clip('a.mp4', 10.0)
+        self.page.timeline.set_playhead(4.0)
+        self.assertTrue(self.page._split_at_playhead())
+        plan = MagicMock(name='ExportPlan')
+        plan.cmd = ['ffmpeg', '-i', 'a', '-i', 'a', 'out.mp4']
+        self.page._start_export_plan = MagicMock()
+        with patch('gui.pages.edit_page.build_sequence_plan',
+                   return_value=plan) as build:
+            self.page._on_export()
+        build.assert_called_once()
+        clips = build.call_args.args[1]
+        self.assertEqual(len(clips), 2)
+        self.assertAlmostEqual(clips[0].span, 4.0)
+        self.assertAlmostEqual(clips[1].span, 6.0)
+        self.assertAlmostEqual(sum(clip.span for clip in clips), 10.0)
+        self.page._start_export_plan.assert_called_once_with(plan)
 
 
 class TestPlaybackSequence(_Base):
