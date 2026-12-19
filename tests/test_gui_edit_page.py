@@ -18,6 +18,7 @@ sys.path.insert(0, str(Path(__file__).parent))
 
 from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QKeySequence, QShortcut  # noqa: E402
+from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QSizePolicy  # noqa: E402
 
 from core import proxy_cache  # noqa: E402
@@ -454,12 +455,16 @@ class TestResponsiveLayout(_Base):
 
     def test_preview_controls_wrap_on_narrow_page(self):
         self._layout(1069)
-        expanded = self.page.preview_controls.is_stacked()
-        self.page.resize(760, 760)
-        QApplication.processEvents()
-        self.assertTrue(self.page.preview_controls.is_stacked(),
-                        '窄页面下预览控制条必须换行，而不是把按钮压扁')
-        del expanded
+        # 1069px 跨到 760px 时，Linux offscreen 的布局请求会晚于一次
+        # processEvents 才落到子控件；复用 _layout() 的二次 resize，并让
+        # 事件循环真正转一小圈，避免 CI 上把「尚未重排」误判成不换行。
+        self._layout(760)
+        QTest.qWait(30)
+        self.assertTrue(
+            self.page.preview_controls.is_stacked(),
+            '窄页面下预览控制条必须换行，而不是把按钮压扁'
+            f'（width={self.page.preview_controls.width()}, '
+            f'needed={self.page.preview_controls._needed_width()}）')
 
     def test_analysis_buttons_wrap_into_grid(self):
         self._layout(1069)
