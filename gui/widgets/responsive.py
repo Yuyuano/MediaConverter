@@ -193,9 +193,10 @@ class ResponsiveRow(QWidget):
         self._maybe_relayout()
 
     def _maybe_relayout(self):
-        # 允许比期望宽度窄一个间距刻度：控件本身还能再收缩几个像素，
-        # 否则「差 1~2px」会触发整行堆叠，白白多出几行高度。
-        stacked = self.width() + D.SPACE_MD < self._needed_width()
+        # 允许比期望宽度窄半个微间距：控件本身还能再收缩几个像素，
+        # 否则「差 1~2px」会触发整行堆叠；但不能像原先那样容忍 12px，
+        # 否则 Ubuntu 字体度量下 512px 容器（期望 523px）会把预览按钮压扁。
+        stacked = self.width() + D.SPACE_XS < self._needed_width()
         if stacked != self._stacked:
             self._apply(stacked)
 
