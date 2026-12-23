@@ -87,7 +87,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-latest]
+        os: [windows-latest, ubuntu-latest, macos-15]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -154,7 +154,9 @@ jobs:
             artifact: release-windows
           - os: ubuntu-latest
             artifact: release-linux
-          - os: macos-latest
+          # 固定到 macos-15（arm64）：macos-latest 当前指向 macos-26，容量紧张时
+          # 任务可能 15 分钟拿不到 runner 被取消；macos-15 与产物架构一致。
+          - os: macos-15
             artifact: release-macos
     timeout-minutes: 60
     steps:
