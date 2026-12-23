@@ -508,8 +508,11 @@ class TestInstallPipeline(unittest.TestCase):
                     contextlib.redirect_stdout(out):
                 installed = fetch.install_libmpv(dest)
 
-            self.assertEqual(mkdtemp_calls[0].get('dir'), str(dest),
-                             '临时下载/解压目录必须在 --dest 下（不写用户临时目录）')
+            # Windows runner 的 %TEMP% 是 8.3 短路径，而 install_libmpv 会先 resolve dest：
+            # 比较解析后的真实路径（与 test_paths / platform.md 的 _real() 约定一致）。
+            self.assertEqual(
+                Path(mkdtemp_calls[0].get('dir')).resolve(), dest.resolve(),
+                '临时下载/解压目录必须在 --dest 下（不写用户临时目录）')
             self.assertEqual(license_calls, [temp_root],
                              '许可证必须下载到 0700 临时目录，而不是直接写 dest')
             self.assertFalse(temp_root.exists(), '下载压缩包与解压目录必须清理')

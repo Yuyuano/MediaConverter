@@ -1083,9 +1083,11 @@ class TestManualChecksumHint(_UpdateCase):
     def test_checksum_hint_only_shown_on_manual_paths(self):
         """自动更新路径不展示手动核对提示；手动路径（非 Windows / 源码 / 浏览器）展示"""
         settings = _settings(self.tmp, auto_check=False)
-        auto_modal = UpdateModal(
-            _update_result(), settings, _portable_build(self.tmp))
+        # 资产匹配在 __init__ 里按平台能力决定（非 Windows 时 _asset=None，恒为手动路径）；
+        # 因此“自动更新路径”的窗口必须在 Windows 平台夹具内构造，才能在 POSIX CI 上覆盖该分支。
         with windows_platform():
+            auto_modal = UpdateModal(
+                _update_result(), settings, _portable_build(self.tmp))
             self.assertEqual(auto_modal._manual_checksum_text(), '')
         with _posix():
             self.assertNotEqual(auto_modal._manual_checksum_text(), '')

@@ -309,7 +309,9 @@ class TestOutputDirSeparation(_GuiBase):
 
     def test_preview_does_not_create_directory(self):
         self._load()
-        target = self.dir / 'exports' / 'nested'
+        # Windows runner 的 %TEMP% 是 8.3 短路径，resolve_output_dir 返回 realpath；
+        # 断言用解析后的真实路径（macOS /var → /private/var 同理）。
+        target = (self.dir / 'exports' / 'nested').resolve()
         self.page.combo_output.setCurrentText(str(target))
         self.page._update_export_preview()
         self.assertFalse(target.exists())
@@ -319,7 +321,7 @@ class TestOutputDirSeparation(_GuiBase):
 
     def test_export_creates_directory(self):
         self._load()
-        target = self.dir / 'exports' / 'nested'
+        target = (self.dir / 'exports' / 'nested').resolve()
         self.page.combo_output.setCurrentText(str(target))
         self.page._start_export = MagicMock()
         self.page._on_export()
@@ -338,7 +340,7 @@ class TestOutputDirSeparation(_GuiBase):
         self.page.status_message.connect(messages.append)
         self.page._on_export()
         output = self.page._start_export.call_args.args[0]
-        self.assertEqual(Path(output).parent, self.dir)
+        self.assertEqual(Path(output).parent.resolve(), self.dir.resolve())
         self.assertTrue(any('无效的输出目录' in m for m in messages))
 
 
