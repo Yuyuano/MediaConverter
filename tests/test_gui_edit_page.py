@@ -1395,6 +1395,18 @@ class TestAdvancedFeatures(_Base):
         self.assertEqual(model.segment_seconds, 60)
         self.assertIn('分段', self.page.label_output_preview.text())
 
+    def test_interpolate_mode_combo_syncs_to_model(self):
+        self._load(30.0)
+        combo = self.page.advanced.combo_interpolate
+        self.assertEqual(combo.currentData(), '')  # 默认关闭
+        combo.setCurrentIndex(combo.findData('libplacebo'))
+        self.page._preview_timer.stop()
+        self.assertTrue(self.page._model.interpolate)
+        self.assertEqual(self.page._model.interpolate_mode, 'libplacebo')
+        combo.setCurrentIndex(0)
+        self.page._preview_timer.stop()
+        self.assertFalse(self.page._model.interpolate)
+
     def test_streams_fill_track_combos(self):
         self._load(30.0)
         streams = [

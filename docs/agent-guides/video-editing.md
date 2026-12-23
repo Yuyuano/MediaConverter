@@ -135,7 +135,7 @@
 |---|---|---|
 | 变速不变调 | 视频 `setpts=PTS/speed` + 音频 `atempo`（>2 或 <0.5 自动串联） | 输出时长 = 选区 / speed |
 | 降噪 | `hqdn3d`（快）/ `nlmeans`（质量好、慢） | 预览只应用 hqdn3d；nlmeans 仅导出生效 |
-| 补帧 60fps | `minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc` | 实验性：CPU/显存占用高，可能产生伪影 |
+| 补帧 60fps | 默认 `minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:scd=fdiff`；可选 `libplacebo=fps=60:frame_mixer=linear` | `minterpolate` 是 CPU 运动补偿插帧（实验性、慢、可能产生伪影；显式 `scd=fdiff` 在转场处切换）；`libplacebo` 是 GPU 时间帧混合（快，但运动画面可能有重影，需 FFmpeg 含 libplacebo 且 Vulkan 可用；缺失时自动回退 `minterpolate` 并写 notes）；无音频滤镜且源音频与容器兼容时 `-c:a copy`（如 MP4 + AAC） |
 | 响度归一化 | `loudnorm=I=-16:TP=-1.5:LRA=11`；分析用 `-af loudnorm:print_format=json` | 单遍处理；分析报告在日志面板 |
 | 静音切除 | `silenceremove=start_periods=1:start_threshold=-40dB:stop_periods=-1:...` | 仅音频链 |
 | 去黑场/静音自动修剪 | `blackdetect` + `silencedetect` 分析 → `suggest_trim_bounds()` → 改入/出点 | 只裁片头/片尾，不改中间内容 |

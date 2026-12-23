@@ -1,6 +1,6 @@
 import unittest
 from unittest.mock import MagicMock
-from core.command_builder import CommandBuilder
+from core.command_builder import CommandBuilder, can_copy_audio
 from core.ffmpeg import GPUStatus, GPU_OK
 from core.options import ConvertOptions
 
@@ -121,6 +121,7 @@ class TestCommandBuilder(unittest.TestCase):
         self.assertIn('palettegen', result[1])
         self.assertIn('paletteuse', result[1])
         self.assertIn('-loop', result)
+        self.assertIn('-an', result)
 
     def test_build_gif_opts_custom(self):
         opts = ConvertOptions(width=320, fps=10, quality=8)
@@ -386,6 +387,55 @@ class TestGpuRateControlAndLookahead(unittest.TestCase):
         opts = ConvertOptions(codec='libvpx-vp9', use_gpu=False, lookahead=16)
         args = self.builder.build_video_opts('.webm', opts)
         self.assertNotIn('-rc-lookahead', args)
+
+
+class TestAudioCopy(unittest.TestCase):
+    """只改视频时音频直接流复制（``-c:a copy``）的兼容性判定。"""
+
+    def setUp(self):
+        self.mgr = MagicMock()
+        self.builder = CommandBuilder(self.mgr)
+
+    def test_can_copy_audio_compatibility(self):
+        self.assertTrue(can_copy_audio('aac', '.mp4'))
+        self.assertTrue(can_copy_audio('opus', '.mkv'))
+        self.assertTrue(can_copy_audio('opus', '.webm'))
+        self.assertFalse(can_copy_audio('opus', '.mp4'))
+        self.assertFalse(can_copy_audio('aac', '.webm'))
+        self.assertFalse(can_copy_audio('', '.mp4'))
+        self.assertFalse(can_copy_audio('aac', '.unknown'))
+
+    def test_build_video_opts_copies_compatible_audio(self):
+        opts = ConvertOptions(quality=23)
+        result = self.builder.build_video_opts(
+            '.mp4', opts, source_audio_codec='aac')
+        self.assertEqual(result[result.index('-c:a') + 1], 'copy')
+        self.assertNotIn('-b:a', result)
+
+    def test_build_video_opts_reencodes_incompatible_audio(self):
+        opts = ConvertOptions(quality=23)
+        result = self.builder.build_video_opts(
+            '.mp4', opts, source_audio_codec='opus')
+        self.assertEqual(result[result.index('-c:a') + 1], 'aac')
+        self.assertIn('-b:a', result)
+
+    def test_explicit_audio_options_disable_copy(self):
+        opts = ConvertOptions(audio_codec='aac', audio_bitrate='128k')
+        result = self.builder.build_video_opts(
+            '.mp4', opts, source_audio_codec='aac')
+        self.assertEqual(result[result.index('-c:a') + 1], 'aac')
+        self.assertEqual(result[result.index('-b:a') + 1], '128k')
+
+    def test_lossless_audio_has_no_bitrate(self):
+        result = self.builder.build_audio_opts('.flac', ConvertOptions())
+        self.assertEqual(result, ['-c:a', 'flac'])
+        result = self.builder.build_audio_opts('.wav', ConvertOptions())
+        self.assertEqual(result, ['-c:a', 'pcm_s16le'])
+
+    def test_explicit_copy_audio_codec_has_no_bitrate(self):
+        opts = ConvertOptions(audio_codec='copy')
+        result = self.builder.build_audio_opts('.mp4', opts)
+        self.assertEqual(result, ['-c:a', 'copy'])
 
 
 if __name__ == '__main__':

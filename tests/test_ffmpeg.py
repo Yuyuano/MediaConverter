@@ -711,5 +711,33 @@ class TestFfmpegHashLocation(unittest.TestCase):
         history.assert_not_called()
 
 
+class TestFilterAvailability(unittest.TestCase):
+    """可选滤镜（libplacebo）可用性探测与缓存。"""
+
+    def test_parse_filter_names_from_filters_output(self):
+        text = (
+            "Filters:\r\n"
+            "  T.. = Timeline support\r\n"
+            " TS aap               AA->A      Apply Affine\r\n"
+            " .. libplacebo        N->V       GPU filters\r\n"
+            " .. minterpolate      V->V       Frame rate\r\n"
+        )
+        names = FFmpegManager._parse_filter_names(text)
+        self.assertIn('libplacebo', names)
+        self.assertIn('minterpolate', names)
+        self.assertIn('aap', names)
+
+    def test_has_filter_caches_result_and_no_path(self):
+        mgr = FFmpegManager()
+        self.assertFalse(mgr.has_filter('libplacebo'))
+        mgr.ffmpeg_path = '/fake/ffmpeg'
+        ok = MagicMock(returncode=0, stdout=' .. libplacebo N->V desc\n')
+        with patch('subprocess.run', return_value=ok) as run:
+            self.assertTrue(mgr.has_filter('libplacebo'))
+            self.assertTrue(mgr.has_filter('libplacebo'))
+            run.assert_called_once()
+            self.assertFalse(mgr.has_filter('nonexistent'))
+
+
 if __name__ == '__main__':
     unittest.main()

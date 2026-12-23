@@ -220,9 +220,9 @@ class MediaProbe:
         filepath = os.path.abspath(filepath)
         cmd = [
             self._ffprobe_path, '-v', 'error',
-            '-select_streams', 'v:0',
-            '-show_entries', 'stream=width,height,duration,r_frame_rate,codec_name,bit_rate',
-            '-show_entries', 'format=duration,size,bit_rate,format_name',
+            '-show_entries',
+            'stream=codec_type,codec_name,width,height,duration,r_frame_rate,bit_rate:'
+            'format=duration,size,bit_rate,format_name',
             '-of', 'json',
             filepath
         ]
@@ -238,22 +238,56 @@ class MediaProbe:
             return {}
 
     def _flatten_info(self, data: dict) -> dict:
-        """把 ffprobe JSON 压平为摘要字典；非对象/异常形状一律容错返回空结构"""
+        """把 ffprobe JSON 压平为摘要字典；非对象/异常形状一律容错返回空结构
+
+        同时提取首个视频流摘要与首个音频流编码（``audio_codec``），供命令
+        构建判断能否 ``-c:a copy`` 直接复制音频。
+        """
         if not isinstance(data, dict):
             return {}
         info = {}
         streams = data.get('streams') or []
-        if isinstance(streams, list) and streams and isinstance(streams[0], dict):
-            s = streams[0]
-            for k in ('width', 'height', 'duration', 'r_frame_rate', 'codec_name', 'bit_rate'):
-                if k in s and s[k] is not None:
-                    info[k] = str(s[k])
+        if isinstance(streams, list):
+            video = None
+            audio_codec = None
+            for stream in streams:
+                if not isinstance(stream, dict):
+                    continue
+                kind = stream.get('codec_type')
+                if kind == 'video' and video is None:
+                    video = stream
+                elif kind == 'audio' and audio_codec is None:
+                    codec = stream.get('codec_name')
+                    if codec:
+                        audio_codec = str(codec)
+            if video is None:
+                # 兼容旧调用 / 测试桩：没有 codec_type 字段时按首个流当视频流
+                first = streams[0] if streams else None
+                if (isinstance(first, dict)
+                        and first.get('codec_type') in (None, '')):
+                    video = first
+            if video is not None:
+                for k in ('width', 'height', 'duration', 'r_frame_rate',
+                          'codec_name', 'bit_rate'):
+                    if k in video and video[k] is not None:
+                        info[k] = str(video[k])
+            if audio_codec:
+                info['audio_codec'] = audio_codec
         fmt = data.get('format') or {}
         if isinstance(fmt, dict):
             for k in ('duration', 'size', 'bit_rate', 'format_name'):
                 if k in fmt and fmt[k] is not None:
                     info[k] = str(fmt[k])
         return info
+
+    def get_cached_info(self, filepath: str) -> dict:
+        """只读文件信息缓存（不触发 ffprobe）；未命中返回空字典
+
+        供命令构建判断源音频编码等「可选优化」使用：不发额外子进程，
+        预探测过（导入文件时的 InfoWorker）就有结果，否则保守回退。
+        """
+        cached = self._cache_get(self._cache_key(filepath))
+        return dict(cached) if cached is not None else {}
 
     def get_duration(self, filepath: str) -> float:
         info = self.get_info(filepath)
@@ -527,7 +561,8 @@ class MediaProbe:
     def detect_crop(self, filepath: str) -> Optional[Dict]:
         if not self._ffmpeg_path:
             return None
-        cmd = [self._ffmpeg_path, '-i', os.path.abspath(filepath), '-vf', 'cropdetect=24:2',
+        cmd = [self._ffmpeg_path, '-hide_banner', '-nostats', '-an',
+               '-i', os.path.abspath(filepath), '-vf', 'cropdetect=24:2',
                '-f', 'null', '-']
         try:
             _code, _out, stderr = self._run_capture(cmd, FFMPEG_SUBPROCESS_TIMEOUT)
@@ -543,8 +578,9 @@ class MediaProbe:
     def extract_thumbnail(self, input_file: str, output_image: str, time_sec: float = 1.0) -> bool:
         if not self._ffmpeg_path:
             return False
-        cmd = [self._ffmpeg_path, '-y', '-ss', str(time_sec),
-               '-i', os.path.abspath(input_file), '-vframes', '1', '-q:v', '2', output_image]
+        cmd = [self._ffmpeg_path, '-hide_banner', '-loglevel', 'error', '-y',
+               '-ss', str(time_sec), '-i', os.path.abspath(input_file),
+               '-frames:v', '1', '-an', '-update', '1', '-q:v', '2', output_image]
         try:
             code, _out, _err = self._run_capture(cmd, FFMPEG_SUBPROCESS_TIMEOUT)
         except (OSError, subprocess.SubprocessError):

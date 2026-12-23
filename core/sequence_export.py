@@ -307,8 +307,6 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
             f'fps={_format_number(fps)}',
             'format=yuv420p',
         ])
-        if vaapi:
-            chain.append('format=nv12,hwupload')
         filters.append(f'[{index}:v]{",".join(chain)}[v{index}]')
     if remove_audio:
         concat_inputs = ''.join(f'[v{index}]' for index in range(len(clip_list)))
@@ -321,7 +319,13 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
             f'[v{index}][a{index}]' for index in range(len(clip_list)))
         filters.append(
             f'{concat_inputs}concat=n={len(clip_list)}:v=1:a=1[outv][outa]')
-    cmd.extend(['-filter_complex', ';'.join(filters), '-map', '[outv]'])
+    video_out = '[outv]'
+    if vaapi:
+        # concat 在软件帧上完成后再上传显存；逐段 hwupload 会让 concat 吃到
+        # 硬件帧（不支持），与 export_plan 的「上传放最后」保持一致。
+        filters.append('[outv]format=nv12,hwupload[vout_hw]')
+        video_out = '[vout_hw]'
+    cmd.extend(['-filter_complex', ';'.join(filters), '-map', video_out])
     if not remove_audio:
         cmd.extend(['-map', '[outa]'])
 

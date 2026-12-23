@@ -210,8 +210,11 @@ class TestCommandShape(unittest.TestCase):
         clips = [_clip(_src('a.mp4'), 4.0)]
         gpu_plan = _plan(model=model, clips=clips,
                          converter=_VaapiConverter(), use_gpu=True)
-        self.assertIn('format=nv12,hwupload',
-                      _value_after(gpu_plan.cmd, '-filter_complex'))
+        graph = _value_after(gpu_plan.cmd, '-filter_complex')
+        self.assertIn('format=nv12,hwupload', graph)
+        self.assertLess(graph.index('concat='), graph.index('hwupload'),
+                        'concat 必须在软件帧完成，之后才 hwupload')
+        self.assertEqual(_value_after(gpu_plan.cmd, '-map'), '[vout_hw]')
         self.assertEqual(_value_after(gpu_plan.cmd, '-c:v'), 'h264_vaapi')
         cpu_plan = _plan(model=model, clips=clips,
                          converter=_VaapiConverter(), use_gpu=False)

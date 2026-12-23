@@ -33,6 +33,11 @@ ROTATIONS = (0, 90, 180, 270)
 #: 降噪算法（关闭 / 快速 / 高质量）
 DENOISE_MODES = ('hqdn3d', 'nlmeans')
 
+#: 补帧方式：minterpolate = CPU 运动补偿插帧（默认，质量优先）；
+#: libplacebo = GPU 时间帧混合（快，但运动画面可能有重影，且需要 FFmpeg
+#: 含 libplacebo 滤镜与可用 Vulkan 设备）
+INTERPOLATE_MODES = ('minterpolate', 'libplacebo')
+
 #: 水印 / 画中画位置
 WATERMARK_POSITIONS = ('左上', '右上', '左下', '右下', '居中')
 
@@ -217,7 +222,8 @@ class EditModel:
     # ── 高级处理（导出时生效；预览只反映裁剪/旋转/降噪等轻量项）──
     speed: float = 1.0                 # 变速不变调（视频 setpts + 音频 atempo）
     denoise: str = ''                  # '' / 'hqdn3d'（快） / 'nlmeans'（质量好）
-    interpolate: bool = False          # 补帧到 60fps（minterpolate，实验性）
+    interpolate: bool = False          # 补帧到 60fps（实验性）
+    interpolate_mode: str = 'minterpolate'  # 'minterpolate' / 'libplacebo'
     loudnorm: bool = False             # 响度归一化 loudnorm=I=-16:TP=-1.5:LRA=11
     silence_remove: bool = False       # 静音切除 silenceremove
     subtitle_file: str = ''            # 烧录字幕文件（.ass/.srt）
@@ -282,6 +288,7 @@ class EditModel:
         self.speed = _to_speed(self.speed)
         self.denoise = _text(self.denoise)
         self.interpolate = bool(self.interpolate)
+        self.interpolate_mode = _text(self.interpolate_mode)
         self.loudnorm = bool(self.loudnorm)
         self.silence_remove = bool(self.silence_remove)
         self.subtitle_file = _text(self.subtitle_file)
@@ -401,6 +408,10 @@ class EditModel:
         denoise = _text(self.denoise)
         if denoise and denoise not in DENOISE_MODES:
             problems.append('未知的降噪算法')
+        interpolate_mode = _text(self.interpolate_mode)
+        if (interpolate_mode
+                and interpolate_mode not in INTERPOLATE_MODES):
+            problems.append('未知的补帧方式')
         position = _text(self.watermark_position)
         if position not in WATERMARK_POSITIONS:
             problems.append('未知的水印位置')
@@ -470,6 +481,9 @@ class EditModel:
         speed = min(SPEED_RANGE[1], max(SPEED_RANGE[0], speed_value))
         denoise = _text(self.denoise)
         denoise = denoise if denoise in DENOISE_MODES else ''
+        interpolate_mode = _text(self.interpolate_mode)
+        if interpolate_mode not in INTERPOLATE_MODES:
+            interpolate_mode = 'minterpolate'
         position = _text(self.watermark_position)
         position = position if position in WATERMARK_POSITIONS else '右下'
         size = _optional_int(self.watermark_size)
@@ -487,6 +501,7 @@ class EditModel:
             height=height, fps=fps,
             flip_h=bool(self.flip_h), flip_v=bool(self.flip_v),
             speed=speed, denoise=denoise, interpolate=bool(self.interpolate),
+            interpolate_mode=interpolate_mode,
             loudnorm=bool(self.loudnorm),
             silence_remove=bool(self.silence_remove),
             subtitle_file=_text(self.subtitle_file).strip(),

@@ -7,6 +7,7 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
 from core.command_builder import CommandBuilder  # noqa: E402
+from core.ffmpeg import GPUStatus, GPU_OK  # noqa: E402
 from core.edit import EditModel  # noqa: E402
 from core.export_plan import (  # noqa: E402
     atempo_chain, build_export_plan,
@@ -123,7 +124,29 @@ class TestVideoFilters(unittest.TestCase):
 
     def test_interpolate_filter(self):
         plan = _plan(EditModel(interpolate=True))
-        self.assertIn('minterpolate=fps=60', _value_after(plan.cmd, '-vf'))
+        vf = _value_after(plan.cmd, '-vf')
+        self.assertIn('minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:scd=fdiff', vf)
+
+    def test_libplacebo_interpolate_filter(self):
+        plan = _plan(EditModel(interpolate=True,
+                               interpolate_mode='libplacebo'))
+        vf = _value_after(plan.cmd, '-vf')
+        self.assertEqual(vf, 'libplacebo=fps=60:frame_mixer=linear')
+        self.assertTrue(any('libplacebo' in note for note in plan.notes))
+
+    def test_libplacebo_falls_back_when_filter_missing(self):
+        converter = _StubConverter()
+        converter.has_filter = lambda name: False
+        output = str(Path('C:/tmp') / 'out.mp4')
+        plan = build_export_plan(
+            converter, 'C:/tmp/in.mp4', output,
+            EditModel(interpolate=True, interpolate_mode='libplacebo'),
+            source_duration=30.0)
+        assert plan is not None
+        self.assertIn(
+            'minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:scd=fdiff',
+            _value_after(plan.cmd, '-vf'))
+        self.assertTrue(any('回退 minterpolate' in note for note in plan.notes))
 
     def test_loudnorm_and_silence_remove(self):
         plan = _plan(EditModel(loudnorm=True, silence_remove=True))
@@ -151,6 +174,41 @@ class TestVideoFilters(unittest.TestCase):
         video = _value_after(plan.cmd, '-vf')
         self.assertIn('drawtext=', video)
         self.assertIn('x=24:y=24', video)
+
+
+class TestAudioCopyInExport(unittest.TestCase):
+    """仅视频处理且源音频兼容时，高级导出直接复制音频。"""
+
+    def _plan_with_codec(self, model, codec, filename='out.mp4'):
+        converter = _StubConverter()
+        converter.get_cached_info = lambda _path: (
+            {'audio_codec': codec} if codec else {})
+        output = str(Path('C:/tmp') / filename)
+        plan = build_export_plan(
+            converter, 'C:/tmp/in.mp4', output, model, source_duration=30.0)
+        assert plan is not None
+        return plan
+
+    def test_video_only_export_copies_compatible_audio(self):
+        plan = self._plan_with_codec(EditModel(interpolate=True), 'aac')
+        cmd = plan.cmd
+        self.assertEqual(_value_after(cmd, '-c:a'), 'copy')
+        self.assertNotIn('-b:a', cmd)
+        self.assertNotIn('-af', cmd)
+
+    def test_audio_chain_forces_reencode(self):
+        plan = self._plan_with_codec(EditModel(loudnorm=True), 'aac')
+        self.assertEqual(_value_after(plan.cmd, '-c:a'), 'aac')
+        self.assertIn('-b:a', plan.cmd)
+
+    def test_incompatible_container_audio_reencodes(self):
+        plan = self._plan_with_codec(EditModel(interpolate=True), 'opus')
+        self.assertEqual(_value_after(plan.cmd, '-c:a'), 'aac')
+
+    def test_watermark_branch_also_copies_audio(self):
+        plan = self._plan_with_codec(
+            EditModel(watermark_image='C:/tmp/logo.png'), 'aac')
+        self.assertEqual(_value_after(plan.cmd, '-c:a'), 'copy')
 
 
 class TestWatermarkOverlay(unittest.TestCase):
@@ -217,6 +275,42 @@ class TestSegment(unittest.TestCase):
         plan = _plan(EditModel(segment_seconds=60), 'out.mp3')
         self.assertIsNone(plan.segment_pattern)
         self.assertTrue(any('只对视频输出生效' in note for note in plan.notes))
+
+
+class TestVaapiUploadOrder(unittest.TestCase):
+    """VAAPI 帧上传必须在所有 CPU 滤镜 / overlay 之后。"""
+
+    @staticmethod
+    def _vaapi_converter():
+        converter = _StubConverter()
+        converter.gpu_type = 'vaapi'
+        converter.command_builder._mgr.gpu_type = 'vaapi'
+        converter.command_builder._mgr.gpu_status = GPUStatus(
+            hardware_type='vaapi', encoder='h264_vaapi', hwaccel='vaapi',
+            usable=True, reason=GPU_OK)
+        return converter
+
+    def test_upload_after_interpolate_filter(self):
+        output = str(Path('C:/tmp') / 'out.mp4')
+        plan = build_export_plan(
+            self._vaapi_converter(), 'C:/tmp/in.mp4', output,
+            EditModel(interpolate=True), source_duration=30.0, use_gpu=True)
+        assert plan is not None
+        vf = _value_after(plan.cmd, '-vf')
+        self.assertTrue(vf.endswith('format=nv12,hwupload'))
+        self.assertLess(vf.index('minterpolate'), vf.index('format=nv12,hwupload'))
+
+    def test_upload_after_watermark_overlay(self):
+        output = str(Path('C:/tmp') / 'out.mp4')
+        plan = build_export_plan(
+            self._vaapi_converter(), 'C:/tmp/in.mp4', output,
+            EditModel(watermark_image='C:/tmp/logo.png'),
+            source_duration=30.0, use_gpu=True)
+        assert plan is not None
+        graph = _value_after(plan.cmd, '-filter_complex')
+        self.assertIn('[vout]format=nv12,hwupload[vout_hw]', graph)
+        self.assertLess(graph.index('overlay='), graph.index('hwupload'))
+        self.assertEqual(_value_after(plan.cmd, '-map'), '[vout_hw]')
 
 
 class TestGpuEncoderOptions(unittest.TestCase):

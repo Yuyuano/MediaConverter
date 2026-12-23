@@ -587,6 +587,67 @@ class TestBuildCommand(unittest.TestCase):
         self.assertNotIn('-vaapi_device', cmd)
         self.assertIn('-hwaccel', cmd)
 
+    def test_build_command_copies_compatible_audio_from_cache(self):
+        with patch.object(self.conv, 'get_cached_info',
+                          return_value={'audio_codec': 'aac'}):
+            cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4',
+                                          ConvertOptions(quality=23))
+        self.assertEqual(cmd[cmd.index('-c:a') + 1], 'copy')
+        self.assertNotIn('-b:a', cmd)
+
+    def test_build_command_reencodes_unknown_audio(self):
+        cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4',
+                                      ConvertOptions(quality=23))
+        self.assertEqual(cmd[cmd.index('-c:a') + 1], 'aac')
+        self.assertIn('-b:a', cmd)
+
+    def test_video_to_image_uses_single_frame_flags(self):
+        cmd = self.conv.build_command(self._src('in.mp4'), 'out.jpg',
+                                      ConvertOptions())
+        self.assertIn('-frames:v', cmd)
+        self.assertNotIn('-vframes', cmd)
+        self.assertIn('-an', cmd)
+        self.assertIn('-update', cmd)
+
+    def test_qsv_with_filters_downloads_frames_to_nv12(self):
+        """FFmpeg 9+ 的 -hwaccel qsv 默认输出 qsv 帧，CPU 滤镜会直接失败。"""
+        self.conv._ffmpeg_mgr.gpu_type = 'intel'
+        self.conv._ffmpeg_mgr._hwaccel = 'qsv'
+        cmd = self.conv.build_command(
+            self._src('in.mp4'), 'out.mp4',
+            ConvertOptions(use_gpu=True, width=160, height=120, quality=23))
+        self.assertIn('-hwaccel_output_format', cmd)
+        self.assertEqual(
+            cmd[cmd.index('-hwaccel_output_format') + 1], 'nv12')
+
+    def test_qsv_without_filters_keeps_zero_copy_qsv_output(self):
+        self.conv._ffmpeg_mgr.gpu_type = 'intel'
+        self.conv._ffmpeg_mgr._hwaccel = 'qsv'
+        cmd = self.conv.build_command(
+            self._src('in.mp4'), 'out.mp4',
+            ConvertOptions(use_gpu=True, quality=23))
+        self.assertEqual(
+            cmd[cmd.index('-hwaccel_output_format') + 1], 'qsv')
+
+    def test_qsv_with_software_encoder_downloads_frames(self):
+        self.conv._ffmpeg_mgr.gpu_type = 'intel'
+        self.conv._ffmpeg_mgr._hwaccel = 'qsv'
+        cmd = self.conv.build_command(
+            self._src('in.mp4'), 'out.mp4',
+            ConvertOptions(use_gpu=True, codec='libx264', quality=23))
+        self.assertEqual(
+            cmd[cmd.index('-hwaccel_output_format') + 1], 'nv12')
+
+    def test_non_qsv_hwaccels_do_not_add_output_format(self):
+        for hwaccel in ('cuda', 'd3d11va', 'videotoolbox', 'vaapi'):
+            with self.subTest(hwaccel=hwaccel):
+                self.conv._ffmpeg_mgr._hwaccel = hwaccel
+                with patch('core.converter.vaapi_devices', return_value=[]):
+                    cmd = self.conv.build_command(
+                        self._src('in.mp4'), 'out.mp4',
+                        ConvertOptions(use_gpu=True, width=160, quality=23))
+                self.assertNotIn('-hwaccel_output_format', cmd)
+
 
 class TestRunFfmpegCompletionDetection(unittest.TestCase):
     """回归：FFmpeg 已成功完成却报"转换失败，返回码: None"。

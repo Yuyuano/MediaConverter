@@ -355,6 +355,29 @@ class MediaConverter:
         """显卡硬件与硬件编码能力检测结论（core.ffmpeg.GPUStatus）"""
         return self._ffmpeg_mgr.gpu_status
 
+    def _qsv_output_format(self, opts: ConvertOptions, output_ext: str) -> str:
+        """QSV 硬件解码的输出像素格式（避免 CPU 滤镜接不住 qsv 帧）
+
+        FFmpeg 对 ``-hwaccel qsv`` 的旧兼容默认值是把解码帧留在 qsv 显存格式，
+        一旦滤镜链里有任何 CPU 滤镜（crop / scale / fps / 降噪 / 补帧…）就会报
+        "Impossible to convert between the formats"。这里在需要 CPU 处理或输出
+        编码器不是 QSV 时显式下载为 ``nv12``；无滤镜且仍是 QSV 编码时保留
+        ``qsv`` 零拷贝路径（同时避免未来 FFmpeg 改默认值带来的行为漂移）。
+        """
+        try:
+            has_filters = bool(self._cmd_builder.build_filter(opts))
+        except (AttributeError, TypeError, ValueError):
+            has_filters = True
+        if has_filters:
+            return 'nv12'
+        codec = opts.codec
+        if not codec:
+            try:
+                codec = self._cmd_builder.get_gpu_encoder(output_ext)
+            except (AttributeError, TypeError, ValueError):
+                codec = None
+        return 'qsv' if str(codec or '').lower().endswith('_qsv') else 'nv12'
+
     def _vaapi_device(self) -> Optional[str]:
         """
         VAAPI 渲染节点（仅当硬件解码走 VAAPI 时返回到可用节点）
@@ -557,6 +580,20 @@ class MediaConverter:
     def get_streams(self, filepath: str) -> List[Dict]:
         """音轨 / 字幕轨列表（多轨选择；失败返回空列表）"""
         return self._probe.get_streams(filepath)
+
+    def get_cached_info(self, filepath: str) -> dict:
+        """只读探测缓存（不触发 ffprobe）；未命中返回空字典"""
+        return self._probe.get_cached_info(filepath)
+
+    def has_filter(self, name: str) -> bool:
+        """当前 FFmpeg 是否包含指定滤镜（可选滤镜可用性判断用）"""
+        checker = getattr(self._ffmpeg_mgr, 'has_filter', None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker(name))
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return False
 
     @property
     def command_builder(self) -> CommandBuilder:
@@ -964,7 +1001,11 @@ class MediaConverter:
     def _map_gpu_preset(self, preset: str) -> str:
         return self._cmd_builder.map_gpu_preset(preset)
 
-    def _build_video_opts(self, output_ext: str, opts: ConvertOptions) -> List[str]:
+    def _build_video_opts(self, output_ext: str, opts: ConvertOptions,
+                          source_audio_codec: Optional[str] = None) -> List[str]:
+        if source_audio_codec:
+            return self._cmd_builder.build_video_opts(
+                output_ext, opts, source_audio_codec=source_audio_codec)
         return self._cmd_builder.build_video_opts(output_ext, opts)
 
     def _build_gif_opts(self, opts: ConvertOptions) -> List[str]:
@@ -1563,6 +1604,9 @@ class MediaConverter:
             if device:
                 cmd.extend(['-vaapi_device', device])
             cmd.extend(['-hwaccel', self.hwaccel])
+            if str(self.hwaccel).lower() == 'qsv':
+                cmd.extend(['-hwaccel_output_format',
+                            self._qsv_output_format(opts, output_ext)])
         if opts.start_time:
             cmd.extend(['-ss', opts.start_time])
         if opts.trim_duration:
@@ -1593,13 +1637,24 @@ class MediaConverter:
                 cmd.append(output_file)
                 return cmd
             else:
+                source_audio_codec = ''
+                try:
+                    info = self.get_cached_info(input_file)
+                except (OSError, ValueError, TypeError):
+                    info = {}
+                if isinstance(info, dict):
+                    source_audio_codec = str(info.get('audio_codec') or '')
                 cmd.extend(self._strip_extra_args(
-                    self._build_video_opts(output_ext, opts), extra_args))
+                    self._build_video_opts(
+                        output_ext, opts, source_audio_codec),
+                    extra_args))
         elif is_image_output:
             if is_video_input:
                 if not opts.start_time:
                     cmd.extend(['-ss', '00:00:00'])
-                cmd.extend(['-vframes', '1'])
+                # 单帧图片：-frames:v 替代已弃用的 -vframes，-update 1 避免
+                # image2 muxer 报「filename 不含序列模式」告警并走序列逻辑。
+                cmd.extend(['-frames:v', '1', '-an', '-update', '1'])
             cmd.extend(self._strip_extra_args(
                 self._build_image_opts(output_ext, opts), extra_args))
         elif is_audio_output:

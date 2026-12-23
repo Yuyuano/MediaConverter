@@ -72,6 +72,34 @@ class TestMediaProbe(unittest.TestCase):
             self.assertEqual(result['duration'], '60.0')
             self.assertEqual(result['bit_rate'], '1000000')
 
+    def test_get_info_extracts_audio_codec_and_video_stream(self):
+        mock_data = {
+            'streams': [
+                {'codec_type': 'audio', 'codec_name': 'aac', 'duration': '60.0'},
+                {'codec_type': 'video', 'codec_name': 'h264', 'width': 1920,
+                 'height': 1080, 'r_frame_rate': '30/1'},
+            ],
+            'format': {'duration': '60.0', 'format_name': 'mp4'},
+        }
+        with self._capture(json.dumps(mock_data)):
+            result = self.probe.get_info('test.mp4')
+        self.assertEqual(result['codec_name'], 'h264')
+        self.assertEqual(result['width'], '1920')
+        self.assertEqual(result['audio_codec'], 'aac')
+
+    def test_get_cached_info_does_not_spawn_probe(self):
+        mock_data = {
+            'streams': [{'codec_type': 'video', 'codec_name': 'h264',
+                         'width': 640, 'height': 360}],
+            'format': {'duration': '5'},
+        }
+        with self._capture(json.dumps(mock_data)) as mock_capture:
+            self.assertEqual(self.probe.get_cached_info('test.mp4'), {})
+            self.probe.get_info('test.mp4')
+            cached = self.probe.get_cached_info('test.mp4')
+            self.assertEqual(cached['codec_name'], 'h264')
+            mock_capture.assert_called_once()
+
     def test_get_duration_from_cache(self):
         mock_data = {
             'streams': [{'duration': '60.0'}],

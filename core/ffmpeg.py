@@ -296,6 +296,10 @@ class FFmpegManager:
         #: 最近一次指纹校验发现的变更告警（空串 = 一致 / 尚未校验）；由
         #: MediaConverter.init() 转成 UI 可读的 warning 日志行。
         self.ffmpeg_hash_warning: str = ''
+        #: 滤镜列表缓存（键为 ffmpeg 路径，值为滤镜名集合）；供 libplacebo
+        #: 等可选滤镜的可用性判断使用，避免每次导出都重跑 -filters。
+        self._filter_cache: dict = {}
+        self._filter_lock = threading.Lock()
 
     # ── 路径查找 ──
 
@@ -629,6 +633,51 @@ class FFmpegManager:
             return r.stdout or ''
         except (OSError, subprocess.SubprocessError):
             return ''
+
+    @staticmethod
+    def _parse_filter_names(text: str) -> set:
+        """从 ``ffmpeg -filters`` 输出解析滤镜名集合（忽略表头 / 说明行）"""
+        names = set()
+        for line in str(text or '').splitlines():
+            parts = line.split()
+            if len(parts) < 4:
+                continue
+            flags, name, io = parts[0], parts[1], parts[2]
+            if (len(flags) in (2, 3) and '->' in io
+                    and set(flags) <= set('.TSC|')):
+                names.add(name)
+        return names
+
+    def _list_filters(self) -> set:
+        """读取并缓存当前 FFmpeg 的滤镜名集合（失败返回空集合）"""
+        path = self.ffmpeg_path
+        if not path:
+            return set()
+        with self._filter_lock:
+            cached = self._filter_cache.get(path)
+            if cached is not None:
+                return set(cached)
+        try:
+            r = subprocess.run(
+                [path, '-hide_banner', '-filters'], stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, encoding='utf-8',
+                errors='replace', timeout=10, **pc.no_window_kwargs())
+        except (OSError, subprocess.SubprocessError):
+            return set()
+        if r.returncode != 0:
+            return set()
+        names = self._parse_filter_names(r.stdout or '')
+        if names:
+            with self._filter_lock:
+                self._filter_cache[path] = set(names)
+        return names
+
+    def has_filter(self, name: str) -> bool:
+        """当前 FFmpeg 是否包含指定滤镜（如 ``libplacebo``）"""
+        wanted = str(name or '').strip()
+        if not wanted or not self.ffmpeg_path:
+            return False
+        return wanted in self._list_filters()
 
     @staticmethod
     def _build_message(reason: str, display: str, vendor: str, required: str) -> str:

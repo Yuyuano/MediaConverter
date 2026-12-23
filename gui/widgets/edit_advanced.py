@@ -116,12 +116,19 @@ class AdvancedPanel(QWidget):
             (field_label("降噪"), self.combo_denoise),
         )))
 
-        self.check_interpolate = QCheckBox("补帧到 60fps")
-        self.check_interpolate.setToolTip(
-            "minterpolate 补帧（实验性）：对普通视频很慢且可能产生伪影，"
-            "建议只对动画 / 慢镜头使用")
-        self.check_interpolate.toggled.connect(self._emit_changed)
-        grid.addWidget(self.check_interpolate)
+        self.combo_interpolate = self._compact_combo(QComboBox())
+        self.combo_interpolate.addItem("关闭", '')
+        self.combo_interpolate.addItem(
+            "minterpolate（CPU 运动补偿，默认）", 'minterpolate')
+        self.combo_interpolate.addItem(
+            "libplacebo（GPU 帧混合，快）", 'libplacebo')
+        self.combo_interpolate.setToolTip(
+            "补帧到 60fps：minterpolate 为 CPU 运动补偿插帧（慢、质量好，"
+            "默认）；libplacebo 用 GPU 做时间帧混合（快，运动画面可能有重影，"
+            "需要 FFmpeg 含 libplacebo 滤镜且 Vulkan 可用）")
+        self.combo_interpolate.currentIndexChanged.connect(self._emit_changed)
+        grid.addWidget(
+            FieldRow(field_label("补帧 60fps"), self.combo_interpolate))
 
         self.check_loudnorm = QCheckBox("响度归一化")
         self.check_loudnorm.setToolTip("loudnorm=I=-16:TP=-1.5:LRA=11")
@@ -296,10 +303,12 @@ class AdvancedPanel(QWidget):
 
     def get_values(self) -> dict:
         """读取界面值（键名与 ``EditModel`` 高级字段一致）"""
+        interpolate_mode = str(self.combo_interpolate.currentData() or '')
         return {
             'speed': float(self.spin_speed.value()),
             'denoise': str(self.combo_denoise.currentData() or ''),
-            'interpolate': self.check_interpolate.isChecked(),
+            'interpolate': bool(interpolate_mode),
+            'interpolate_mode': interpolate_mode or 'minterpolate',
             'loudnorm': self.check_loudnorm.isChecked(),
             'silence_remove': self.check_silence_remove.isChecked(),
             'subtitle_file': self.edit_subtitle_file.text().strip(),

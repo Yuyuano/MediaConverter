@@ -54,7 +54,10 @@ reason ∈ ok | no_hardware | encoder_missing | driver_too_old | driver_missing 
 - 码率控制（`ConvertOptions.rate_control`）：厂商无关值 `vbr/cbr/cq/cqp`，映射为 NVIDIA/AMD `-rc`、VAAPI `-rc_mode`；`cbr/vbr` 且设置 `bitrate` 时优先 `-b:v`，不再追加质量参数；Intel 保持 `-global_quality`（无独立 `-rc` 映射）。
 - lookahead（`ConvertOptions.lookahead`，0-250）：NVIDIA `-rc-lookahead`、Intel `-look_ahead 1 -look_ahead_depth N`、AMD `-preanalysis true -preanalysis_depth N`；VideoToolbox / VAAPI 忽略；软件 `libx264/libx265` 使用 `-rc-lookahead`。
 - 硬件家族判定：优先按编码器后缀（`_nvenc/_amf/_qsv/_videotoolbox/_vaapi`），显式选择硬件编码器时不会误当成软件 x264。
-- **VAAPI**：`build_video_opts` / `build_img_to_video_cmd` 在滤镜链末尾追加 `format=nv12,hwupload`，图片转视频时不写死 `-pix_fmt yuv420p`；`core/converter.py` 在 `-i` 之前注入 `-vaapi_device`。
+- **VAAPI**：`build_video_opts` / `build_img_to_video_cmd` 在滤镜链末尾追加 `format=nv12,hwupload`，图片转视频时不写死 `-pix_fmt yuv420p`；`core/converter.py` 在 `-i` 之前注入 `-vaapi_device`。`export_plan` / `sequence_export` 的 `hwupload` 必须放在**所有 CPU 滤镜 / overlay / concat 之后**（先上传会让后续 CPU 滤镜拿到显存帧失败）。
+- **Intel QSV 解码**：FFmpeg 9+ 的 `-hwaccel qsv` 默认输出 qsv 显存帧，出现任何 CPU 滤镜（crop / scale / fps / 降噪 / 补帧…）或输出不是 `*_qsv` 编码器时会报 `Impossible to convert between the formats`；`MediaConverter._qsv_output_format()` 因此显式追加 `-hwaccel_output_format nv12`（需要下载到系统内存）或 `qsv`（无滤镜且 QSV 编码的零拷贝）。其它硬件家族默认输出软件帧，不追加该参数。
+- **音频流复制**：`can_copy_audio(source_codec, output_ext)` 按目标容器白名单判断能否 `-c:a copy`；`build_video_opts(..., source_audio_codec=...)` 在未显式指定音频编码/码率且源音频兼容时直接复制（如 MP4 + AAC），FLAC/PCM 不追加无意义的 `-b:a`。
+- **补帧后端**：`EditModel.interpolate_mode` 默认 `minterpolate`（CPU 运动补偿）；`libplacebo` 是 GPU 时间帧混合（`frame_mixer=linear`，非运动补偿、可能有重影），需要 FFmpeg 含 `libplacebo` 滤镜与可用 Vulkan。`FFmpegManager.has_filter()` 解析并缓存 `ffmpeg -filters`；`build_export_plan()` 在滤镜缺失时回退 `minterpolate` 并在 notes 说明。
 
 ## 失败回退
 

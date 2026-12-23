@@ -312,8 +312,11 @@ def build_export_plan(converter, input_file: str, output_file: str,
     # ── 视频滤镜链 ──
     base_opts = normalized.to_options(ext, source_duration)
     video_chain = _base_video_chain(builder, base_opts)
-    if opts.use_gpu and getattr(converter, 'gpu_type', '') == 'vaapi':
-        video_chain.append('format=nv12,hwupload')
+    # VAAPI 帧上传必须放在所有 CPU 滤镜之后（见下方 video_chain 末尾 /
+    # 复杂图 overlay 之后），否则 denoise / interpolate / 字幕 / 水印
+    # 这些 CPU 滤镜会拿到显存帧直接失败。
+    vaapi_upload = bool(
+        opts.use_gpu and getattr(converter, 'gpu_type', '') == 'vaapi')
     if normalized.denoise == 'hqdn3d':
         video_chain.append('hqdn3d')
         notes.append('降噪：hqdn3d（快速）')
@@ -321,8 +324,31 @@ def build_export_plan(converter, input_file: str, output_file: str,
         video_chain.append('nlmeans=s=1.0:p=7:r=15')
         notes.append('降噪：nlmeans（质量优先，较慢）')
     if normalized.interpolate:
-        video_chain.append('minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc')
-        notes.append('补帧到 60fps（minterpolate，实验性：显存/CPU 占用高）')
+        interpolate_mode = normalized.interpolate_mode
+        libplacebo_ok = False
+        if interpolate_mode == 'libplacebo':
+            checker = getattr(converter, 'has_filter', None)
+            if callable(checker):
+                try:
+                    libplacebo_ok = bool(checker('libplacebo'))
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    libplacebo_ok = False
+            else:
+                libplacebo_ok = True
+        if libplacebo_ok:
+            # libplacebo 的 frame_mixer 是时间帧混合（非运动补偿）：GPU 快，
+            # 但快速运动画面会有重影，作为用户显式选择的备选方式。
+            video_chain.append('libplacebo=fps=60:frame_mixer=linear')
+            notes.append('补帧到 60fps（libplacebo GPU 帧混合：快速，运动画面可能有重影）')
+        else:
+            # scd=fdiff 显式开启帧差场景切换检测：转场处直接复制/切换而不是做
+            # 跨镜头运动补偿，避免转场产生鬼影（不同 FFmpeg 版本默认值可能变化）。
+            video_chain.append(
+                'minterpolate=fps=60:mi_mode=mci:mc_mode=aobmc:scd=fdiff')
+            if interpolate_mode == 'libplacebo':
+                notes.append('当前 FFmpeg 不含 libplacebo 滤镜，补帧已回退 minterpolate')
+            else:
+                notes.append('补帧到 60fps（minterpolate，实验性：显存/CPU 占用高）')
     if abs(normalized.speed - 1.0) > 1e-9:
         video_chain.append(f'setpts=PTS/{normalized.speed:.6g}')
         notes.append(f'变速 {normalized.speed:g}×（视频 setpts）')
@@ -375,6 +401,10 @@ def build_export_plan(converter, input_file: str, output_file: str,
         filters, video_out = _watermark_overlay_filters(
             normalized, watermark_index, video_chain,
             shortest=loop_watermark)
+        if vaapi_upload:
+            hw_out = '[vout_hw]'
+            filters.append(f'{video_out}format=nv12,hwupload{hw_out}')
+            video_out = hw_out
         if audio_chain:
             filters.append(f'{audio_in}{",".join(audio_chain)}[aout]')
         cmd.extend(['-filter_complex', ';'.join(filters)])
@@ -390,7 +420,9 @@ def build_export_plan(converter, input_file: str, output_file: str,
         if normalized.audio_track is not None:
             notes.append(f'音轨选择：第 {normalized.audio_track + 1} 条')
     else:
-        if is_video_output and video_chain:
+        if is_video_output and (video_chain or vaapi_upload):
+            if vaapi_upload:
+                video_chain.append('format=nv12,hwupload')
             cmd.extend(['-vf', ','.join(video_chain)])
         if audio_chain:
             cmd.extend(['-af', ','.join(audio_chain)])
@@ -416,10 +448,21 @@ def build_export_plan(converter, input_file: str, output_file: str,
                         '-c:v', 'mjpeg', '-disposition:v', 'attached_pic'])
             notes.append('专辑封面以 attached_pic 方式嵌入')
     else:
-        codec_args = builder.build_video_opts(ext, opts)
+        source_audio_codec = ''
+        if not audio_chain and not opts.remove_audio:
+            getter = getattr(converter, 'get_cached_info', None)
+            if callable(getter):
+                try:
+                    info = getter(input_file)
+                except (OSError, ValueError, TypeError):
+                    info = {}
+                if isinstance(info, dict):
+                    source_audio_codec = str(info.get('audio_codec') or '')
+        codec_args = builder.build_video_opts(
+            ext, opts, source_audio_codec=source_audio_codec)
         codec_args = _strip_filter_args(codec_args)
         cmd.extend(codec_args)
-        if opts.remove_audio:
+        if opts.remove_audio and '-an' not in cmd:
             cmd.extend(['-an'])
 
     # ── 元数据（覆盖 -map_metadata 0 中的同名项）──

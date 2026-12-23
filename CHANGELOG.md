@@ -4,6 +4,19 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.7（2026-12-23）
+
+### 转换命令优化
+
+- **补帧方式可选**：剪辑页「补帧 60fps」改为下拉选项，默认 `minterpolate`（CPU 运动补偿，显式 `scd=fdiff` 在转场处切换避免跨镜头鬼影），可选 `libplacebo`（GPU 时间帧混合，快速但运动画面可能有重影；需要 FFmpeg 含 `libplacebo` 滤镜与可用 Vulkan，缺失时自动回退 `minterpolate` 并在导出说明中提示）。
+- **音频流复制**：ffprobe 摘要新增 `audio_codec`；常规转换与剪辑高级导出在无音频处理、未显式指定音频编码/码率且源音频与目标容器兼容时使用 `-c:a copy`（如 MP4 + AAC），避免不必要的重编码；FLAC/PCM 不再追加无意义的 `-b:a`；GIF 输出补 `-an`，单帧图片输出改用 `-frames:v 1 -an -update 1`，cropdetect / 缩略图命令补充 `-an` 等参数。
+- **Intel QSV 解码修复**：FFmpeg 9+ 的 `-hwaccel qsv` 默认输出 qsv 显存帧，配合 CPU 滤镜会报格式无法转换；现在按需显式追加 `-hwaccel_output_format nv12`（有 CPU 滤镜或软件编码）或 `qsv`（无滤镜 QSV 零拷贝），CUDA / D3D11VA / VideoToolbox / VAAPI 路径保持原行为。
+- **VAAPI 上传顺序修复**：高级导出与多段导出的 `format=nv12,hwupload` 移到所有 CPU 滤镜 / overlay / concat 之后，避免后续 CPU 滤镜拿到显存帧失败。
+
+### 测试
+
+- 全量 **2483 个用例通过**（`QT_QPA_PLATFORM=offscreen`，skipped=20），`ruff check .` 通过；新增音频流复制、QSV 输出格式、补帧后端选择 / 回退、VAAPI 上传顺序等回归用例。
+
 ## v5.7.6（2026-12-23）
 
 ### 安全与供应链

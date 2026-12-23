@@ -99,6 +99,53 @@ _LEGACY_GPU_ENCODERS = {
 # （给它们传 -preset 会被 FFmpeg 忽略或直接报“option not found”）
 _PRESETLESS_GPU_TYPES = ('apple', 'vaapi')
 
+#: 各输出容器可安全流复制的音频编码器（``None`` 表示容器不限制）
+#: 只收录封装层明确支持的常见编码；不在表内的保守走重编码，避免
+#: ``-c:a copy`` 把不兼容音频塞进容器导致转码失败或生成异常文件。
+_COPY_SAFE_AUDIO_CODECS = {
+    '.mp4': frozenset({'aac', 'mp3', 'ac3', 'eac3', 'alac', 'flac'}),
+    '.m4v': frozenset({'aac', 'mp3', 'ac3', 'eac3', 'alac', 'flac'}),
+    '.mov': frozenset({
+        'aac', 'mp3', 'ac3', 'eac3', 'alac', 'flac',
+        'pcm_s16le', 'pcm_s16be', 'pcm_s24le', 'pcm_s24be',
+        'pcm_s32le', 'pcm_s32be', 'pcm_f32le', 'pcm_f32be',
+    }),
+    '.mkv': None,
+    '.webm': frozenset({'opus', 'vorbis'}),
+    '.avi': frozenset({
+        'mp3', 'mp2', 'ac3', 'eac3', 'aac',
+        'pcm_s16le', 'pcm_u8', 'pcm_s24le',
+    }),
+    '.flv': frozenset({'aac', 'mp3'}),
+    '.ts': frozenset({'aac', 'mp3', 'ac3', 'eac3', 'mp2'}),
+    '.m2ts': frozenset({'aac', 'mp3', 'ac3', 'eac3', 'mp2'}),
+    '.wmv': frozenset({'wmav2', 'wmapro', 'mp3'}),
+}
+
+
+def can_copy_audio(source_codec: Optional[str], output_ext: str) -> bool:
+    """源音频编码能否在目标容器里直接流复制（``-c:a copy``）
+
+    用于避免「只处理视频（裁剪/缩放/降噪/补帧…）却把音频重编码成 AAC
+    192k」造成的世代损失与额外耗时。编码或容器未知 / 不在安全表内一律
+    返回 ``False``，保守地走重编码。
+
+    Args:
+        source_codec: 源首个音频流的编码器名（如 ``aac`` / ``opus``）
+        output_ext: 目标扩展名（含点，如 ``.mp4``）
+
+    Returns:
+        bool: 是否可以安全使用 ``-c:a copy``
+    """
+    codec = str(source_codec or '').strip().lower()
+    if not codec:
+        return False
+    ext = str(output_ext or '').strip().lower()
+    if ext not in _COPY_SAFE_AUDIO_CODECS:
+        return False
+    allowed = _COPY_SAFE_AUDIO_CODECS[ext]
+    return allowed is None or codec in allowed
+
 # 厂商无关的码率控制模式 → 各硬件编码器自己的取值
 _RATE_CONTROL_MAP = {
     'nvidia': {'vbr': 'vbr', 'cbr': 'cbr', 'cq': 'vbr', 'cqp': 'constqp'},
@@ -414,7 +461,8 @@ class CommandBuilder:
             return p_map.get(preset, 'medium')
         return preset
 
-    def build_video_opts(self, output_ext: str, opts: ConvertOptions) -> List[str]:
+    def build_video_opts(self, output_ext: str, opts: ConvertOptions,
+                         source_audio_codec: Optional[str] = None) -> List[str]:
         args = []
         ext = output_ext.lower()
 
@@ -480,7 +528,8 @@ class CommandBuilder:
             else:
                 args.extend(['-preset', opts.preset])
 
-        args.extend(self.build_audio_opts(ext, opts))
+        args.extend(self.build_audio_opts(
+            ext, opts, source_audio_codec=source_audio_codec))
         if opts.extra_args:
             args.extend(validate_extra_args(opts.extra_args))
         return args
@@ -503,14 +552,21 @@ class CommandBuilder:
         fps_val = _safe_fps(opts.fps) or 30
         filter_parts.append(f"fps={fps_val}")
         filter_parts.append(f"split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse")
-        args = ['-vf', ','.join(filter_parts), '-loop', '0']
+        # GIF 容器没有音频：显式 -an，避免 FFmpeg 仍去映射/处理音轨
+        args = ['-vf', ','.join(filter_parts), '-loop', '0', '-an']
         if opts.extra_args:
             args.extend(validate_extra_args(opts.extra_args))
         return args
 
-    def build_audio_opts(self, ext: str, opts: ConvertOptions) -> List[str]:
+    def build_audio_opts(self, ext: str, opts: ConvertOptions,
+                         source_audio_codec: Optional[str] = None) -> List[str]:
         if opts.remove_audio:
             return ['-an']
+        # 用户未指定音频编码 / 码率且源音频与目标容器兼容时直接流复制：
+        # 避免只改视频（裁剪/缩放/降噪/补帧…）却把音频重编码造成世代损失。
+        if (not opts.audio_codec and not opts.audio_bitrate
+                and can_copy_audio(source_audio_codec, ext)):
+            return ['-c:a', 'copy']
         audio_codec_map = {
             '.webm': 'libopus', '.wmv': 'wmav2',
             '.mp4': 'aac', '.mov': 'aac', '.m4v': 'aac',
@@ -520,6 +576,11 @@ class CommandBuilder:
             '.m4a': 'aac', '.wma': 'wmav2',
         }
         codec = opts.audio_codec or audio_codec_map.get(ext, 'aac')
+        if codec == 'copy':
+            return ['-c:a', 'copy']
+        # FLAC / PCM 是无损编码，没有码率语义（-b:a 会被静默忽略）
+        if codec == 'flac' or str(codec).startswith('pcm_'):
+            return ['-c:a', codec]
         br = opts.audio_bitrate or DEFAULT_AUDIO_BITRATE
         return ['-c:a', codec, '-b:a', br]
 

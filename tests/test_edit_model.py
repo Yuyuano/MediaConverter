@@ -127,6 +127,21 @@ class TestPreviewFilterParity(unittest.TestCase):
         self.assertIn('fps=30.0', EditModel(fps=30).to_mpv_vf())
         self.assertEqual(EditModel().to_mpv_vf(), '')
 
+    def test_interpolate_mode_defaults_and_validation(self):
+        self.assertEqual(EditModel().interpolate_mode, 'minterpolate')
+        self.assertEqual(
+            EditModel(interpolate=True).normalized().interpolate_mode,
+            'minterpolate')
+        self.assertEqual(
+            EditModel(interpolate=True,
+                      interpolate_mode='libplacebo').normalized().interpolate_mode,
+            'libplacebo')
+        self.assertIn('未知的补帧方式',
+                      EditModel(interpolate_mode='bad').validate())
+        self.assertEqual(
+            EditModel(interpolate_mode='bad').normalized().interpolate_mode,
+            'minterpolate')
+
 
 class TestExportCommandShape(unittest.TestCase):
     """P0-1 审查结论固化：入点/出点用输入侧 -ss/-t（帧精确且不牺牲速度）。"""
