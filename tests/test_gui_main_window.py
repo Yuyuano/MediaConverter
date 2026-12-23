@@ -35,6 +35,7 @@ from PyQt6.QtWidgets import QApplication, QMenu, QMessageBox  # noqa: E402
 from core import updater  # noqa: E402
 from core.app_settings import AppSettings  # noqa: E402
 from core.constants import APP_VERSION  # noqa: E402
+from core.options import ConvertOptions  # noqa: E402
 from gui import design as D  # noqa: E402
 from gui.main_window import MainWindow, _as_text, _fmt_to_media_type  # noqa: E402
 from gui.widgets.history_table import HistoryTable  # noqa: E402
@@ -88,6 +89,7 @@ class _StubConverter:
         self.gpu_name = ''
         self.init = MagicMock(return_value=True)
         self.cleanup = MagicMock()
+        self.reset_cancellation = MagicMock()
         self.get_default_opts = MagicMock(return_value=None)
         self.build_command = MagicMock(return_value=None)
         self.get_info = MagicMock(return_value={})
@@ -482,6 +484,28 @@ class TestTaskNavigation(_GuiTestBase):
         with patch('gui.pages.batch_page.QMessageBox.warning') as warn:
             window.batch_page._start_batch()
         warn.assert_called_once()
+
+    def test_batch_start_resets_cancellation_on_ui_thread(self):
+        """批量对话框起 worker 前，UI 线程先做取消授权（P0-2 同类根因）。"""
+        window = self._window()
+        page = window.batch_page
+        page._files = [str(self.dir / 'a.mp4')]
+        (self.dir / 'a.mp4').write_bytes(b'x')
+        page._format_combos = [MagicMock()]
+        page._format_combos[0].currentText.return_value = 'mp4'
+        page._batch_output_dir = ''
+        worker_cls = MagicMock()
+        converter = MagicMock()
+        converter.get_default_opts.return_value = ConvertOptions()
+        page._converter = converter
+        with patch('gui.dialogs.batch_dialog.BatchWorker', worker_cls):
+            page._start_batch()
+        converter.reset_cancellation.assert_called_once()
+        self.assertTrue(worker_cls.called)
+        # 关窗确认会检查「批量任务是否在跑」：替身 worker 永不回调，测试结束前
+        # 复位运行态，否则 tearDown 的 close() 会弹真实确认框。
+        page._is_running = False
+        page._worker = None
 
 
 class TestCustomBackground(_GuiTestBase):

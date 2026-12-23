@@ -6,6 +6,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from core import analysis
 from core import platform_compat as pc
+from gui.workers.info_worker import ensure_converter_initialized
 
 logger = logging.getLogger('MediaConverter')
 
@@ -42,9 +43,9 @@ class AnalysisWorker(QThread):
     def run(self):
         try:
             if not getattr(self.converter, 'ffmpeg_path', None):
-                init = getattr(self.converter, 'init', None)
-                if callable(init):
-                    init()
+                # 与 InfoWorker 共用单飞初始化，避免分析线程与信息探测并发跑
+                # GPU 实测 / 写 FFmpegManager 状态。
+                ensure_converter_initialized(self.converter)
             if not getattr(self.converter, 'ffmpeg_path', None):
                 for kind in self.kinds:
                     self.analysis_failed.emit(kind, '未找到 FFmpeg')
@@ -57,7 +58,10 @@ class AnalysisWorker(QThread):
                     return
                 self._run_kind(kind)
         except (OSError, RuntimeError, ValueError) as exc:
-            logger.warning("媒体分析线程异常: %s", exc)
+            logger.exception("媒体分析线程异常: %s", exc)
+            self.analysis_failed.emit('', str(exc))
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.exception("媒体分析线程未预期异常: %s", exc)
             self.analysis_failed.emit('', str(exc))
 
     def _run_kind(self, kind: str):
@@ -148,6 +152,7 @@ class StreamsWorker(QThread):
     """探测音轨 / 字幕轨列表（多轨选择下拉框用）"""
 
     streams_ready = pyqtSignal(str, object)
+    failed = pyqtSignal(str, str)
 
     def __init__(self, converter, filepath: str):
         super().__init__()
@@ -163,4 +168,13 @@ class StreamsWorker(QThread):
             if not self.isInterruptionRequested():
                 self.streams_ready.emit(self.filepath, list(streams or []))
         except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("探测媒体轨道失败: %s", exc)
+            logger.exception("探测媒体轨道失败（%s）: %s", self.filepath, exc)
+            self.failed.emit(self.filepath, str(exc))
+            # 失败也要给出空结果：否则页面会一直认为「轨道尚未探测」并反复重试
+            if not self.isInterruptionRequested():
+                self.streams_ready.emit(self.filepath, [])
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.exception("探测媒体轨道异常（%s）: %s", self.filepath, exc)
+            self.failed.emit(self.filepath, str(exc))
+            if not self.isInterruptionRequested():
+                self.streams_ready.emit(self.filepath, [])

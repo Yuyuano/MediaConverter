@@ -19,14 +19,19 @@
 用法::
 
     python pack_release.py                      # 版本取 core.constants.APP_VERSION
-    python pack_release.py --dist dist-release   # 指定输出目录（默认 dist-release/）
+    python pack_release.py --dist dist-release   # 指定输出目录（默认 dist-release/，必须在项目内）
     python pack_release.py --version v5.6.0      # 覆盖包名中的版本（默认自动加 v 前缀）
 
 四个输入目录来自 ``build.py --ui both --variant both``：
 ``MediaConverter/``、``MediaConverter-slim/``、``MediaConverterTUI/``、``MediaConverterTUI-slim/``。
+
+安全约束：``--dist`` 必须位于项目目录内（防止误写项目外路径）；归档先写入同目录
+``.partial`` 临时文件，成功后再原子替换，失败不会留下半截产物，也不会破坏已有的
+同名归档。
 """
 
 import argparse
+import os
 import sys
 import tarfile
 import zipfile
@@ -127,21 +132,45 @@ def iter_product_files(src_dir: Path) -> List[Path]:
     return [path for path in sorted(src_dir.rglob('*')) if path.is_file()]
 
 
+def _partial_path(out_path: Path) -> Path:
+    """归档写入时使用的同目录临时文件（成功后 ``os.replace`` 到最终路径）。"""
+    return out_path.with_name(f'.{out_path.name}.partial')
+
+
+def _remove_quietly(path: Path) -> None:
+    """删除临时文件；清理失败不掩盖原始错误。"""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def make_zip(src_dir: Path, zip_path: Path, compresslevel: int = 6) -> None:
     """把目录压成 zip，zip 内保留目录本身作为顶层前缀
+
+    先写同目录 ``.partial`` 临时文件，成功后再原子替换目标文件：写盘中途失败
+    不会留下损坏的 ``.zip``，也不会提前删掉已有的旧归档。
 
     Args:
         src_dir: 待压缩的产物目录
         zip_path: 输出 zip 路径（父目录自动创建）
         compresslevel: 压缩级别（1 最快 / 9 最小）
     """
+    zip_path = Path(zip_path)
     zip_path.parent.mkdir(parents=True, exist_ok=True)
-    if zip_path.exists():
-        zip_path.unlink()
-    with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED, compresslevel=compresslevel) as zf:
-        for path in iter_product_files(src_dir):
-            arcname = arcname_for(src_dir.name, path.relative_to(src_dir))
-            zf.write(path, arcname)
+    files = iter_product_files(src_dir)
+    partial = _partial_path(zip_path)
+    _remove_quietly(partial)
+    try:
+        with zipfile.ZipFile(partial, 'w', zipfile.ZIP_DEFLATED,
+                             compresslevel=compresslevel) as zf:
+            for path in files:
+                arcname = arcname_for(src_dir.name, path.relative_to(src_dir))
+                zf.write(path, arcname)
+        os.replace(partial, zip_path)
+    except OSError:
+        _remove_quietly(partial)
+        raise
 
 
 def archive_mode(path: Path, stat_mode: int) -> int:
@@ -167,31 +196,40 @@ def archive_mode(path: Path, stat_mode: int) -> int:
 def make_tar_gz(src_dir: Path, tar_path: Path) -> None:
     """把目录压成 tar.gz，保留可执行权限位（Linux / macOS 便携归档）
 
+    与 :func:`make_zip` 一样先写 ``.partial`` 临时文件再原子替换。
+
     Args:
         src_dir: 待压缩的产物目录
         tar_path: 输出 ``.tar.gz`` 路径（父目录自动创建）
     """
+    tar_path = Path(tar_path)
     tar_path.parent.mkdir(parents=True, exist_ok=True)
-    if tar_path.exists():
-        tar_path.unlink()
-    with tarfile.open(tar_path, 'w:gz') as tf:
-        # 顶层目录条目单独写入，解压时目录权限也能保留（zip 不需要，保持历史结构）
-        tf.addfile(tf.gettarinfo(str(src_dir), arcname=src_dir.name))
-        for path in sorted(src_dir.rglob('*')):
-            relative = path.relative_to(src_dir)
-            arcname = arcname_for(src_dir.name, relative)
-            if path.is_symlink():
-                # .app 内的 Frameworks 软链：只记录链接本身，不跟随
-                info = tf.gettarinfo(str(path), arcname=arcname)
-                tf.addfile(info)
-            elif path.is_dir():
-                info = tf.gettarinfo(str(path), arcname=arcname)
-                tf.addfile(info)
-            else:
-                info = tf.gettarinfo(str(path), arcname=arcname)
-                info.mode = archive_mode(path, info.mode)
-                with open(path, 'rb') as handle:
-                    tf.addfile(info, handle)
+    entries = sorted(src_dir.rglob('*'))
+    partial = _partial_path(tar_path)
+    _remove_quietly(partial)
+    try:
+        with tarfile.open(partial, 'w:gz') as tf:
+            # 顶层目录条目单独写入，解压时目录权限也能保留（zip 不需要，保持历史结构）
+            tf.addfile(tf.gettarinfo(str(src_dir), arcname=src_dir.name))
+            for path in entries:
+                relative = path.relative_to(src_dir)
+                arcname = arcname_for(src_dir.name, relative)
+                if path.is_symlink():
+                    # .app 内的 Frameworks 软链：只记录链接本身，不跟随
+                    info = tf.gettarinfo(str(path), arcname=arcname)
+                    tf.addfile(info)
+                elif path.is_dir():
+                    info = tf.gettarinfo(str(path), arcname=arcname)
+                    tf.addfile(info)
+                else:
+                    info = tf.gettarinfo(str(path), arcname=arcname)
+                    info.mode = archive_mode(path, info.mode)
+                    with open(path, 'rb') as handle:
+                        tf.addfile(info, handle)
+        os.replace(partial, tar_path)
+    except OSError:
+        _remove_quietly(partial)
+        raise
 
 
 def make_archive(src_dir: Path, out_path: Path) -> None:
@@ -248,7 +286,15 @@ def pack(root: Path, dist: Path, version: str) -> List[Path]:
 
     Raises:
         FileNotFoundError: 四个产物目录都不存在
+        ValueError: ``dist`` 不在 ``root`` 项目目录内（防止误写项目外路径）
     """
+    root_resolved = Path(root).resolve()
+    dist = Path(dist)
+    dist_resolved = dist.resolve()
+    if dist_resolved == root_resolved or root_resolved not in dist_resolved.parents:
+        raise ValueError(
+            f'输出目录必须在项目目录内: {dist}（项目根: {root_resolved}）')
+
     sources = [(folder, product_source(root, folder)) for folder, _ in PACKAGES]
     present = [(folder, src) for folder, src in sources if src is not None]
     if not present:
@@ -283,7 +329,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
         prog='pack_release.py',
         description='把 build.py 的产物目录压成发布归档（Windows .zip / POSIX .tar.gz）',
     )
-    parser.add_argument('--dist', default=str(DEFAULT_DIST), help='输出目录（默认 dist-release/）')
+    parser.add_argument('--dist', default=str(DEFAULT_DIST),
+                        help='输出目录（默认 dist-release/；必须在项目目录内）')
     parser.add_argument(
         '--version',
         default=None,
@@ -315,6 +362,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print(f'[!] {e}')
         print('[!] 请先运行: python build.py --ui both --variant both'
               '（也可以只在当前平台构建 slim 变体）')
+        return 1
+    except ValueError as e:
+        print(f'[!] {e}')
+        print('[!] --dist 必须位于项目目录内（默认 dist-release/），拒绝写入项目外路径')
+        return 1
+    except OSError as e:
+        print(f'[!] 写入发布包失败: {e}')
+        print('[!] 请检查磁盘空间 / 目录权限后重试（已有归档未被破坏）')
         return 1
 
     total = sum(p.stat().st_size for p in produced) / 1024 / 1024

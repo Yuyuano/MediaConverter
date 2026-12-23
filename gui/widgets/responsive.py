@@ -200,6 +200,10 @@ class ResponsiveRow(QWidget):
         if stacked != self._stacked:
             self._apply(stacked)
 
+    def relayout(self):
+        """内容期望宽度变化后由外部显式请求重排（公共入口，别调私有方法）。"""
+        self._maybe_relayout()
+
     def is_stacked(self) -> bool:
         return bool(self._stacked)
 

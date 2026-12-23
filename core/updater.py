@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 from dataclasses import dataclass, field
@@ -46,7 +47,7 @@ from typing import Callable, Dict, Optional, Tuple
 from xml.etree import ElementTree
 
 from core import paths, platform_compat as pc
-from core.atomic import atomic_write_text
+from core.atomic import atomic_write_text, read_json_limited
 from core.constants import (
     APP_RELEASES_URL, APP_REPO_NAME, APP_REPO_OWNER, APP_VERSION,
 )
@@ -85,6 +86,25 @@ _RATE_LIMIT_MESSAGE = (
 )
 
 _VERSION_RE = re.compile(r'[vV]?(\d+(?:\.\d+)*)')
+
+#: 更新包大小上限（1 GiB）：``auto_download`` 默认开启，慢而不断的连接不能无限写盘
+MAX_UPDATE_BYTES = 1024 ** 3
+#: 单次下载的整体时限（秒）：单次 socket 超时管不住「缓慢但持续」的连接
+MAX_DOWNLOAD_SECONDS = 30 * 60
+#: 元数据响应（Release JSON / Atom 源 / SHA256SUMS）读取上限（字节）
+MAX_META_BYTES = 2 * 1024 * 1024
+#: Release Atom 源读取上限（字节）
+MAX_FEED_BYTES = 4 * 1024 * 1024
+#: 受信任的 GitHub 主机（HTTPS only）：更新检查 / 下载 / 打开页面只允许这些主机。
+#: 另接受 ``*.githubusercontent.com`` 子域（GitHub 资产 CDN）。
+TRUSTED_UPDATE_HOSTS = frozenset({
+    'github.com',
+    'api.github.com',
+    'objects.githubusercontent.com',
+    'release-assets.githubusercontent.com',
+    'raw.githubusercontent.com',
+    'codeload.github.com',
+})
 
 
 class UpdateCancelled(Exception):
@@ -409,10 +429,10 @@ class UpdateSettings:
         data: Dict[str, object] = {}
         try:
             if target.is_file():
-                raw = json.loads(target.read_text(encoding='utf-8'))
+                raw = read_json_limited(target)
                 if isinstance(raw, dict):
                     data = raw
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+        except (OSError, ValueError, TypeError) as exc:
             logger.debug(f"更新设置读取失败，使用默认值: {exc}")
         return cls(
             auto_check=_as_bool(data.get('auto_check'), True),
@@ -549,7 +569,12 @@ class UpdateSettings:
             return None
         candidate = Path(self.downloaded_path)
         try:
+            if candidate.is_symlink():
+                logger.warning("更新包缓存路径是符号链接，放弃复用并重新下载")
+                self.forget_download()
+                return None
             if not candidate.is_file():
+                self.forget_download()
                 return None
             expected = normalize_sha256(self.downloaded_sha256)
             if not expected:
@@ -557,7 +582,11 @@ class UpdateSettings:
                 self.forget_download()
                 return None
             actual = file_sha256(candidate)
-        except OSError:
+        except OSError as exc:
+            # 读失败（权限 / 文件被占用 / 磁盘错误）同样清掉脏记录，
+            # 否则每次启动都会重新尝试计算大文件哈希并再次失败。
+            logger.warning(f"读取更新包缓存失败，清除缓存记录: {exc}")
+            self.forget_download()
             return None
         if actual != expected:
             logger.warning("更新包缓存校验失败（文件已被改动），已删除并要求重新下载")
@@ -578,36 +607,101 @@ class UpdateSettings:
 # ══════════════════════════════════════════════════════════
 #  GitHub 网络访问
 # ══════════════════════════════════════════════════════════
+def is_trusted_update_url(url: object) -> bool:
+    """URL 是否为受信任的 GitHub HTTPS 地址（更新链的出口白名单）。
+
+    只接受 ``https://`` + :data:`TRUSTED_UPDATE_HOSTS` 中的主机（或
+    ``*.githubusercontent.com`` 子域）；拒绝 ``http:`` / ``file:`` / 带用户信息
+    的地址，也不接受任意第三方主机。API / Atom 返回的资产地址、``SHA256SUMS``
+    地址、Release 页面地址以及 ``open_url`` 都必须先通过本检查。
+    """
+    try:
+        parts = urllib.parse.urlsplit(str(url or '').strip())
+    except ValueError:
+        return False
+    if parts.scheme.lower() != 'https':
+        return False
+    if parts.username or parts.password:
+        return False
+    host = (parts.hostname or '').lower().rstrip('.')
+    if not host:
+        return False
+    if host in TRUSTED_UPDATE_HOSTS:
+        return True
+    return host.endswith('.githubusercontent.com')
+
+
+def _require_trusted_url(url: object, what: str = '更新地址') -> str:
+    """校验 URL 属于受信任的 GitHub 域；不通过时抛 :class:`UpdateError`。"""
+    text = str(url or '').strip()
+    if not is_trusted_update_url(text):
+        raise UpdateError(
+            f'{what}不受信任（仅允许 GitHub 的 HTTPS 地址）：{text or "(空)"}')
+    return text
+
+
+class _TrustedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """只允许重定向到受信任的 GitHub HTTPS 地址。
+
+    urllib 默认跟随重定向且不限制协议：``https://github.com/...`` 可被
+    重定向到 ``http://``（降级）或任意主机。这里在每一跳上重新做白名单校验，
+    不通过就抛 :class:`urllib.error.URLError`，由调用方按网络错误处理。
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not is_trusted_update_url(newurl):
+            raise urllib.error.URLError(
+                f'拒绝重定向到不受信任的地址：{newurl}')
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _urlopen(request: urllib.request.Request, timeout: float):
+    """带出口白名单 / 重定向校验的 urlopen（所有网络请求共用）。"""
+    opener = urllib.request.build_opener(_TrustedRedirectHandler())
+    return opener.open(request, timeout=timeout)
+
+
+def _read_limited(response, limit: int, what: str) -> bytes:
+    """最多读取 ``limit`` 字节；超限抛 ``ValueError``（防元数据响应耗尽内存）。"""
+    raw = response.read(int(limit) + 1)
+    if len(raw) > int(limit):
+        raise ValueError(f'{what}过大（超过 {int(limit)} 字节上限）')
+    return raw
+
+
 def _http_get_json(url: str, timeout: float) -> object:
     """请求 GitHub API 并解析 JSON（测试可整体 mock 本函数）。"""
-    request = urllib.request.Request(url, headers={
+    target = _require_trusted_url(url, '更新检查地址')
+    request = urllib.request.Request(target, headers={
         'User-Agent': USER_AGENT,
         'Accept': 'application/vnd.github+json',
         'X-GitHub-Api-Version': '2022-11-28',
     })
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read()
+    with _urlopen(request, timeout) as response:
+        raw = _read_limited(response, MAX_META_BYTES, '更新检查响应')
     return json.loads(raw.decode('utf-8', errors='replace'))
 
 
 def _http_get_text(url: str, timeout: float) -> str:
     """请求一个文本资源（Release Atom 源）；测试可整体 mock 本函数。"""
-    request = urllib.request.Request(url, headers={
+    target = _require_trusted_url(url, '更新检查地址')
+    request = urllib.request.Request(target, headers={
         'User-Agent': USER_AGENT,
         'Accept': 'application/atom+xml, application/xml;q=0.9, */*;q=0.8',
     })
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        raw = response.read()
+    with _urlopen(request, timeout) as response:
+        raw = _read_limited(response, MAX_FEED_BYTES, 'Release Atom 源')
     return raw.decode('utf-8', errors='replace')
 
 
 def _open_stream(url: str, timeout: float):
     """打开下载流（测试可整体 mock 本函数）。"""
-    request = urllib.request.Request(url, headers={
+    target = _require_trusted_url(url, '更新包下载地址')
+    request = urllib.request.Request(target, headers={
         'User-Agent': USER_AGENT,
         'Accept': 'application/octet-stream',
     })
-    return urllib.request.urlopen(request, timeout=timeout)
+    return _urlopen(request, timeout)
 
 
 # ══════════════════════════════════════════════════════════
@@ -643,8 +737,9 @@ def file_sha256(path: Path, chunk_size: int = 1024 * 1024) -> str:
 
 def _fetch_text(url: str, timeout: float) -> str:
     """下载一个小的文本附件（``SHA256SUMS``）；测试可通过 mock ``_open_stream`` 覆盖。"""
-    with _open_stream(url, timeout) as response:
-        raw = response.read()
+    target = _require_trusted_url(url, '校验文件地址')
+    with _open_stream(target, timeout) as response:
+        raw = _read_limited(response, MAX_META_BYTES, '校验文件')
     return raw.decode('utf-8', errors='replace')
 
 
@@ -692,31 +787,49 @@ def resolve_expected_sha256(
 
     取值优先级：
 
-    1. Release API 里该资产的 ``digest`` 字段（``sha256:<hex>``）；
-    2. 同一 Release 的 ``SHA256SUMS*`` 附件里对应文件名的条目。
+    1. 同一 Release 的 ``SHA256SUMS*`` 附件里对应文件名的条目（独立资产）；
+    2. Release API 里该资产的 ``digest`` 字段（``sha256:<hex>``）。
+
+    两者都存在时**交叉核对**：不一致直接拒绝安装（fail-closed）。优先
+    ``SHA256SUMS`` 是为了让期望值来自另一条下载路径，而不是只依赖 API JSON
+    里同源字段；但二者仍同属一个 Release，无法在没有签名 / 证书固定的前提下
+    防住「发布者账号或仓库被攻破」——这是已文档化的残余风险。
 
     Raises:
         UpdateError: 两者都拿不到，或校验文件里没有这个文件名。
             **这是 fail-closed 设计**：没有可信校验值时不安装，而不是放行。
     """
-    digest = normalize_sha256(getattr(asset, 'digest', ''))
-    if digest:
-        return digest
+    api_digest = normalize_sha256(getattr(asset, 'digest', ''))
+    sums_digest = ''
+    sums_reason = ''
     sums_assets = find_sums_assets(tuple(assets or ()))
-    if not sums_assets:
-        raise UpdateError('该版本未提供更新包校验值（SHA256），已拒绝安装')
-    wanted = Path(asset.name).name.lower()
-    for sums_asset in sums_assets:
-        try:
-            table = parse_sums(_fetch_text(sums_asset.url, timeout))
-        except (urllib.error.URLError, TimeoutError, OSError,
-                http.client.HTTPException) as exc:
-            logger.debug("读取校验文件失败 %s: %s", sums_asset.name, exc)
-            continue
-        digest = table.get(wanted, '')
-        if digest:
-            return digest
-    raise UpdateError(f'校验文件里没有 {asset.name} 的 SHA256，已拒绝安装')
+    if sums_assets:
+        wanted = Path(asset.name).name.lower()
+        for sums_asset in sums_assets:
+            try:
+                table = parse_sums(_fetch_text(sums_asset.url, timeout))
+            except (urllib.error.URLError, TimeoutError, OSError,
+                    http.client.HTTPException, ValueError) as exc:
+                sums_reason = str(exc)
+                logger.debug("读取校验文件失败 %s: %s", sums_asset.name, exc)
+                continue
+            candidate = table.get(wanted, '')
+            if candidate:
+                sums_digest = candidate
+                break
+            sums_reason = f'校验文件里没有 {asset.name} 的 SHA256'
+    if sums_digest:
+        if api_digest and api_digest != sums_digest:
+            logger.warning(
+                "更新包校验值来源不一致: API digest=%s, SHA256SUMS=%s",
+                api_digest, sums_digest)
+            raise UpdateError('更新包校验值不一致（API 摘要与 SHA256SUMS 不符），已拒绝安装')
+        return sums_digest
+    if api_digest:
+        return api_digest
+    if sums_assets:
+        raise UpdateError(sums_reason or f'校验文件里没有 {asset.name} 的 SHA256，已拒绝安装')
+    raise UpdateError('该版本未提供更新包校验值（SHA256），已拒绝安装')
 
 
 def parse_release(payload: object) -> ReleaseInfo:
@@ -741,6 +854,11 @@ def parse_release(payload: object) -> ReleaseInfo:
             url = str(item.get('browser_download_url') or '')
             if not name or not url:
                 continue
+            if not is_trusted_update_url(url):
+                # 非 GitHub HTTPS 地址的附件不进入候选：即使响应被构造，
+                # 也绝不把它当成可下载 / 可打开的更新包（fail-closed）。
+                logger.warning("忽略不受信任的 Release 附件地址: %s (%s)", name, url)
+                continue
             assets.append(ReleaseAsset(
                 name=name,
                 url=url,
@@ -748,12 +866,14 @@ def parse_release(payload: object) -> ReleaseInfo:
                 content_type=str(item.get('content_type') or ''),
                 digest=str(item.get('digest') or ''),
             ))
+    raw_page = str(payload.get('html_url') or '')
+    page_url = raw_page if is_trusted_update_url(raw_page) else APP_RELEASES_URL
     return ReleaseInfo(
         version=version,
         tag=tag or f'v{version}',
         title=str(payload.get('name') or payload.get('tag_name') or f'v{version}'),
         notes=str(payload.get('body') or ''),
-        page_url=str(payload.get('html_url') or APP_RELEASES_URL),
+        page_url=page_url,
         published_at=str(payload.get('published_at') or ''),
         assets=tuple(assets),
     )
@@ -797,8 +917,16 @@ def parse_release_feed(text: str) -> ReleaseInfo:
     Raises:
         ValueError: XML 非法或没有可用版本号。
     """
+    raw_text = str(text or '')
+    if len(raw_text.encode('utf-8', errors='replace')) > MAX_FEED_BYTES:
+        raise ValueError('Release 源过大，已拒绝解析')
+    lowered = raw_text.lower()
+    if '<!doctype' in lowered or '<!entity' in lowered:
+        # 拒绝 DOCTYPE / ENTITY 声明：ElementTree 不抗实体膨胀（billion laughs），
+        # 且 Atom 源本身不需要 DTD；降级路径恰好只在网络异常时启用，必须收紧。
+        raise ValueError('Release 源包含不允许的 DOCTYPE / ENTITY 声明')
     try:
-        root = ElementTree.fromstring(str(text or ''))
+        root = ElementTree.fromstring(raw_text)
     except ElementTree.ParseError as exc:
         raise ValueError(f'Release 源格式异常：{exc}') from exc
 
@@ -814,7 +942,8 @@ def parse_release_feed(text: str) -> ReleaseInfo:
         page_url = APP_RELEASES_URL
         for link in entry.findall(f'{_ATOM_NS}link'):
             href = str(link.get('href') or '')
-            if href and str(link.get('rel') or 'alternate') == 'alternate':
+            if (href and str(link.get('rel') or 'alternate') == 'alternate'
+                    and is_trusted_update_url(href)):
                 page_url = href
                 break
         candidate = ReleaseInfo(
@@ -846,7 +975,7 @@ def _check_via_release_feed(
     try:
         return UpdateCheckResult(
             True, current, latest=parse_release_feed(_http_get_text(RELEASES_FEED_URL, timeout)))
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, UpdateError) as exc:
         logger.debug(f"Release Atom 源降级检查也失败: {exc}")
         return None
 
@@ -889,7 +1018,7 @@ def check_for_update(
             return fallback
         reason = getattr(exc, 'reason', exc)
         return UpdateCheckResult(False, current, error=f'无法连接 GitHub：{reason}')
-    except (ValueError, TypeError, KeyError, json.JSONDecodeError) as exc:
+    except (ValueError, TypeError, KeyError, json.JSONDecodeError, UpdateError) as exc:
         return UpdateCheckResult(False, current, error=f'更新信息解析失败：{exc}')
 
 
@@ -962,10 +1091,10 @@ def update_asset_for(
 
 
 def updates_dir() -> Path:
-    """程序内的更新缓存目录（``tmp/updates``）。"""
+    """程序内的更新缓存目录（``tmp/updates``，POSIX 下按 0700 创建）。"""
     directory = paths.tmp_dir() / 'updates'
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError:
         pass
     return directory
@@ -988,6 +1117,33 @@ def _within_updates_dir(path: Path) -> bool:
         return False
 
 
+def _content_length(response) -> int:
+    """安全解析 ``Content-Length``；缺失 / 非数字 / 非正数一律按 0（未知）处理。
+
+    畸形响应头不能让 ``ValueError`` 逃出 ``download_update`` 的异常契约。
+    """
+    try:
+        raw = response.headers.get('Content-Length')
+    except (AttributeError, TypeError):
+        return 0
+    if raw is None:
+        return 0
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
+def _declared_asset_size(asset: ReleaseAsset) -> int:
+    """API 声明的资产大小；非法值按 0（未知）处理。"""
+    try:
+        value = int(asset.size or 0)
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
 def download_update(
     asset: ReleaseAsset,
     dest_dir: Optional[Path] = None,
@@ -996,6 +1152,8 @@ def download_update(
     cancel: Optional[threading.Event] = None,
     expected_sha256: Optional[str] = None,
     assets: Optional[Tuple[ReleaseAsset, ...]] = None,
+    max_bytes: Optional[int] = None,
+    overall_timeout: Optional[float] = None,
 ) -> Path:
     """下载更新包到 ``tmp/updates``，**校验 SHA256 通过后**才落盘，返回本地路径。
 
@@ -1006,44 +1164,81 @@ def download_update(
         progress: 进度回调 ``(已下载字节, 总字节)``；总字节未知时为 0
         cancel: 取消事件；置位后抛 :class:`UpdateCancelled`
         expected_sha256: 期望的 SHA256；为空时按
-            :func:`resolve_expected_sha256` 从 ``asset.digest`` / ``SHA256SUMS`` 附件解析
+            :func:`resolve_expected_sha256` 从 ``SHA256SUMS`` 附件 / ``asset.digest`` 解析
         assets: 该 Release 的全部附件（解析 ``SHA256SUMS`` 用）；为空时只用 ``asset`` 自身
+        max_bytes: 覆盖单包大小上限（默认 :data:`MAX_UPDATE_BYTES`）
+        overall_timeout: 覆盖整体下载时限（秒，默认 :data:`MAX_DOWNLOAD_SECONDS`）
 
     Raises:
         UpdateCancelled: 用户取消
         UpdateError: 网络 / 磁盘 / 下载不完整 / **校验值缺失或 SHA256 不匹配**
+            / 超过大小上限或整体时限 / 下载地址不受信任
 
-    安全约定（fail-closed）：下载内容先写 ``.part``，比对 SHA256 成功后才
-    ``os.replace`` 成正式文件；任何校验失败都会删除临时文件并抛错，绝不把未校验的
-    字节留在缓存目录里。
+    安全约定（fail-closed）：
+
+    * 下载内容先写入同目录的**唯一临时文件**（``tempfile.mkstemp``，0600 +
+      ``O_EXCL``；不再用可预测的 ``<name>.part``，避免被预置符号链接跟随），
+      边写边算 SHA256；比对成功后才 ``os.replace`` 成正式文件，任何失败都会删除
+      临时文件，绝不把未校验的字节留在缓存目录里；
+    * 有硬大小上限（默认 1 GiB）与整体时限（默认 30 分钟）：``auto_download``
+      默认开启，慢而不断的连接不能无限写盘；
+    * 下载地址必须是受信任的 GitHub HTTPS 地址，重定向也逐跳校验（禁止降级到
+      ``http:`` 或跳转到第三方主机）。
     """
     target_dir = Path(dest_dir) if dest_dir is not None else updates_dir()
     try:
-        target_dir.mkdir(parents=True, exist_ok=True)
+        target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
     except OSError as exc:
         raise UpdateError(f'无法创建更新缓存目录：{exc}') from exc
 
     filename = Path(asset.name).name
-    if not filename or filename in ('.', '..'):
+    if (not filename or filename in ('.', '..')
+            or any(ord(char) < 32 for char in filename)):
         raise UpdateError('更新包文件名无效')
     target = target_dir / filename
-    part = target.with_name(target.name + '.part')
+    if target.is_symlink():
+        raise UpdateError('更新包目标路径是符号链接，已拒绝写入')
     if cancel is not None and cancel.is_set():
         raise UpdateCancelled()
 
+    limit = MAX_UPDATE_BYTES if max_bytes is None else int(max_bytes)
+    if limit <= 0:
+        raise UpdateError('更新包大小上限无效')
+    declared = _declared_asset_size(asset)
+    if declared > limit:
+        raise UpdateError(
+            f'更新包过大（{declared} 字节，超过上限 {limit} 字节），已拒绝下载')
+    overall = MAX_DOWNLOAD_SECONDS if overall_timeout is None else float(overall_timeout)
+    deadline = time.monotonic() + max(0.0, overall)
+
+    part_name: Optional[str] = None
     try:
-        with _open_stream(asset.url, timeout) as response:
-            total = int(response.headers.get('Content-Length') or 0) or int(asset.size or 0)
+        url = _require_trusted_url(asset.url, '更新包下载地址')
+        with _open_stream(url, timeout) as response:
+            total = _content_length(response) or declared
+            if total > limit:
+                raise UpdateError(
+                    f'更新包过大（{total} 字节，超过上限 {limit} 字节），已拒绝下载')
+            fd, part_name = tempfile.mkstemp(
+                prefix=f'.{filename}.', suffix='.part', dir=str(target_dir))
+            digest = hashlib.sha256()
             downloaded = 0
-            with open(part, 'wb') as handle:
+            with os.fdopen(fd, 'wb') as handle:
                 while True:
                     if cancel is not None and cancel.is_set():
                         raise UpdateCancelled()
+                    if time.monotonic() > deadline:
+                        raise UpdateError(
+                            f'下载超时（超过 {int(overall)} 秒），已中止下载')
                     chunk = response.read(DOWNLOAD_CHUNK_SIZE)
                     if not chunk:
                         break
                     handle.write(chunk)
+                    digest.update(chunk)
                     downloaded += len(chunk)
+                    if downloaded > limit:
+                        raise UpdateError(
+                            f'更新包超过大小上限（{limit} 字节），已中止下载')
                     if progress is not None:
                         try:
                             progress(downloaded, total)
@@ -1053,25 +1248,38 @@ def download_update(
             raise UpdateError('下载到的更新包为空')
         if total > 0 and downloaded != total:
             raise UpdateError(f'下载不完整（{downloaded}/{total} 字节）')
-        expected = normalize_sha256(expected_sha256)
-        if not expected:
+        # 重读已落盘的临时文件复核摘要：既校验传输内容，也覆盖「写入完成 →
+        # os.replace」之间临时文件被同用户其它进程改动的窗口。
+        actual = file_sha256(Path(part_name))
+        if actual != digest.hexdigest():
+            raise UpdateError('更新包临时文件在写入后被改动，已拒绝安装')
+        if expected_sha256:
+            expected = normalize_sha256(expected_sha256)
+            if not expected:
+                # 调用方给了显式校验值但格式非法：fail-closed，绝不悄悄回退到自动解析
+                raise UpdateError('更新包校验值格式无效，已拒绝安装')
+        else:
             expected = resolve_expected_sha256(
                 tuple(assets) if assets else (asset,), asset,
                 timeout=min(float(timeout or 15.0), 15.0))
-        actual = file_sha256(part)
         if actual != expected:
             logger.warning(f"更新包 SHA256 不匹配: 期望 {expected}，实际 {actual}")
             raise UpdateError('更新包校验失败（SHA256 不匹配），已拒绝安装')
-        os.replace(part, target)
+        os.replace(part_name, target)
+        part_name = None
         return target
     except UpdateCancelled:
-        _safe_unlink(part)
+        if part_name:
+            _safe_unlink(Path(part_name))
         raise
     except UpdateError:
-        _safe_unlink(part)
+        if part_name:
+            _safe_unlink(Path(part_name))
         raise
-    except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-        _safe_unlink(part)
+    except (urllib.error.URLError, TimeoutError, OSError,
+            ValueError, http.client.HTTPException) as exc:
+        if part_name:
+            _safe_unlink(Path(part_name))
         raise UpdateError(f'下载失败：{exc}') from exc
 
 
@@ -1079,13 +1287,43 @@ def download_update(
 #  小工具
 # ══════════════════════════════════════════════════════════
 def open_url(url: str) -> bool:
-    """用系统默认浏览器打开链接；失败返回 False（不抛异常）。"""
+    """用系统默认浏览器打开链接；失败返回 False（不抛异常）。
+
+    只允许受信任的 GitHub HTTPS 地址（防止被构造的 API / Atom 响应把任意 URL
+    送进浏览器）；不安全地址直接拒绝并返回 False。
+    """
     if not url:
+        return False
+    if not is_trusted_update_url(url):
+        logger.warning("拒绝打开不受信任的链接: %s", url)
         return False
     try:
         return bool(webbrowser.open(url))
     except (OSError, webbrowser.Error):
         return False
+
+
+def manual_checksum_hint(result: object) -> str:
+    """非 Windows 手动下载更新包时给用户的 SHA256 核对提示（纯本地，不发网络）。
+
+    POSIX 平台没有应用内更新器（不生成 ``.ps1``、不启动 PowerShell），只能手动
+    下载 Release 包。这里把 API 已返回的资产 ``digest``（若有）或 ``SHA256SUMS``
+    附件位置展示给用户，让手动路径也有可核对的锚点。
+    """
+    latest = getattr(result, 'latest', None)
+    assets = tuple(getattr(latest, 'assets', ()) or ())
+    lines = []
+    for asset in assets:
+        digest = normalize_sha256(getattr(asset, 'digest', ''))
+        if digest:
+            lines.append(f'{asset.name}  SHA256 {digest}')
+    if lines:
+        return '手动下载后请核对 SHA256：\n' + '\n'.join(lines)
+    sums_asset = find_sums_asset(assets)
+    if sums_asset is not None:
+        return (f'请从 Release 页面下载 {sums_asset.name} 核对 SHA256'
+                f'（{sums_asset.url}），确认一致后再安装。')
+    return '该版本未提供 SHA256 校验文件；请只从官方 Release 页面下载。'
 
 
 def format_bytes(value: object) -> str:

@@ -22,16 +22,13 @@ from core import presets as preset_store
 from core.options import ConvertOptions, MAX_LOOKAHEAD, RATE_CONTROLS
 from core.validators import parse_size
 
-#: 码率控制的中文显示文案。**取值与顺序来自 core.options.RATE_CONTROLS**，
-#: 不要在 GUI 里再写一份 {"vbr","cbr","cq","cqp"} 字面量。
-_RATE_CONTROL_LABELS = {
-    'vbr': "VBR（可变码率）",
-    'cbr': "CBR（恒定码率）",
-    'cq': "CQ（恒定质量）",
-    'cqp': "CQP（恒定 QP）",
-}
+#: 码率控制的中文显示文案（取值与顺序来自 core.options.RATE_CONTROLS）。
+#: 标签表收敛到 gui.labels，避免与剪辑页 / 批量对话框各写一份。
+from gui.labels import RATE_CONTROL_LABELS as _RATE_CONTROL_LABELS
 from gui import design as D
+from gui.helpers import escape_rich_text
 from gui.widgets.responsive import ResponsiveRow
+from gui.widgets.rate_control import configure_rate_control
 # 通用表单件已外移到 form_helpers；这里导入后原样 re-export，
 # 保证 `from gui.widgets.param_panel import CollapsibleSection` 等既有引用不断。
 from .form_helpers import (  # noqa: F401  (re-export 供既有引用)
@@ -54,14 +51,8 @@ _GPU_REASON_LABELS = {
     'verify_failed': '硬件编码实测失败',
 }
 
-# 识别不到具体型号时的厂商展示名（Windows 三厂商文案保持不变）
-_GPU_VENDOR_LABELS = {
-    'nvidia': 'NVIDIA',
-    'amd': 'AMD',
-    'intel': 'Intel',
-    'apple': 'Apple (VideoToolbox)',
-    'vaapi': 'Intel/AMD (VAAPI)',
-}
+# 识别不到具体型号时的厂商展示名（与 main_window 共用 gui.labels 的同一份）
+from gui.labels import GPU_VENDOR_LABELS as _GPU_VENDOR_LABELS
 
 # 厂商 → GPU 编码器下拉项 [(codec_id, 显示文案)]；第一项为默认选中项。
 # Windows 三厂商保持原有单条文案（零回归）；macOS 用 VideoToolbox、
@@ -310,28 +301,20 @@ class ParamPanel(QWidget):
         gpu_rc_row.addWidget(_field_label("码率控制"))
         self.combo_rate_control = QComboBox()
         D.apply_control_height(self.combo_rate_control, D.H_INPUT)
-        self.combo_rate_control.addItem("自动（跟随质量 / 码率）", "")
-        for _value in RATE_CONTROLS:
-            self.combo_rate_control.addItem(
-                _RATE_CONTROL_LABELS.get(_value, _value.upper()), _value)
-        self.combo_rate_control.setToolTip(
-            "仅硬件编码生效；CBR / VBR 优先使用上方码率，其余使用质量值")
         gpu_rc_row.addWidget(self.combo_rate_control, 1)
         gpu_vl.addLayout(gpu_rc_row)
 
         gpu_la_row = QHBoxLayout()
         gpu_la_row.setSpacing(D.SPACE_SM)
         self.check_lookahead = QCheckBox("启用 lookahead")
-        self.check_lookahead.setToolTip(
-            "硬件编码的前瞻帧数（NVENC / QSV / AMF）；软件 x264/x265 同样支持")
         self.spin_lookahead = QSpinBox()
-        self.spin_lookahead.setRange(0, MAX_LOOKAHEAD)
-        self.spin_lookahead.setValue(16)
-        self.spin_lookahead.setSuffix(" 帧")
-        self.spin_lookahead.setEnabled(False)
-        D.apply_control_height(self.spin_lookahead, D.H_INPUT)
+        configure_rate_control(
+            self.combo_rate_control, self.check_lookahead,
+            self.spin_lookahead,
+            tooltip="仅硬件编码生效；CBR / VBR 优先使用上方码率，其余使用质量值",
+            lookahead_tooltip="硬件编码的前瞻帧数（NVENC / QSV / AMF）；"
+                              "软件 x264/x265 同样支持")
         self.spin_lookahead.setMinimumWidth(96)
-        self.check_lookahead.toggled.connect(self.spin_lookahead.setEnabled)
         gpu_la_row.addWidget(self.check_lookahead)
         gpu_la_row.addWidget(self.spin_lookahead)
         gpu_la_row.addStretch()
@@ -389,6 +372,7 @@ class ParamPanel(QWidget):
         D.apply_control_height(self.btn_replace_audio, D.H_BUTTON)
         self.btn_replace_audio.clicked.connect(self._select_replace_audio)
         self.label_replace_audio = QLabel("")
+        self.label_replace_audio.setTextFormat(Qt.TextFormat.PlainText)
         self.label_replace_audio.setObjectName("dialogHint")
         audio_action_layout.addWidget(self.check_remove_audio)
         audio_action_layout.addWidget(self.btn_replace_audio)
@@ -746,7 +730,8 @@ class ParamPanel(QWidget):
                 output_format=self._output_format,
             )
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "保存失败", f"无法保存预设：{exc}")
+            QMessageBox.warning(
+                self, "保存失败", escape_rich_text(f"无法保存预设：{exc}"))
             return
         self.refresh_presets(str(record.get('name', '')))
 
@@ -756,7 +741,8 @@ class ParamPanel(QWidget):
             return
         name = str(record.get('name', ''))
         reply = QMessageBox.question(
-            self, "删除预设", f"确定删除预设「{name}」吗？",
+            self, "删除预设",
+            escape_rich_text(f"确定删除预设「{name}」吗？"),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -765,7 +751,8 @@ class ParamPanel(QWidget):
         try:
             preset_store.delete_preset(name, self._media_type or 'video')
         except OSError as exc:
-            QMessageBox.warning(self, "删除失败", f"无法删除预设：{exc}")
+            QMessageBox.warning(
+                self, "删除失败", escape_rich_text(f"无法删除预设：{exc}"))
             return
         self.refresh_presets()
 
@@ -777,7 +764,7 @@ class ParamPanel(QWidget):
         try:
             imported, skipped = preset_store.import_presets(Path(path))
         except (OSError, ValueError) as exc:
-            QMessageBox.warning(self, "导入失败", str(exc))
+            QMessageBox.warning(self, "导入失败", escape_rich_text(str(exc)))
             return
         self.refresh_presets()
         message = f"已导入 {imported} 个预设"

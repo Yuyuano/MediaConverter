@@ -167,9 +167,16 @@ class UpdateDialog(QDialog):
         self.btn_never.setVisible(False)
         self.btn_later.setText("关闭")
         self.btn_page.setText("打开 Release 页面")
-        self.status_label.setText(
-            f"{updater.MANUAL_UPDATE_HINT}：程序内自动更新仅支持 Windows，"
-            f"当前系统为 {updater.platform_display_name()}。")
+        self.status_label.setText(self._manual_status_text())
+
+    def _manual_status_text(self) -> str:
+        """非 Windows 手动下载提示：附上可核对的 SHA256 期望值（锚点）。"""
+        text = (f"{updater.MANUAL_UPDATE_HINT}：程序内自动更新仅支持 Windows，"
+                f"当前系统为 {updater.platform_display_name()}。")
+        checksum = updater.manual_checksum_hint(self._result)
+        if checksum:
+            text += "\n" + checksum
+        return text
 
     def _package_hint(self) -> str:
         if not self._auto_update_supported:
@@ -194,9 +201,7 @@ class UpdateDialog(QDialog):
             return
         if not self._auto_update_supported:
             # 非 Windows：不下载任何更新包，只引导用户手动下载
-            self.status_label.setText(
-                f"{updater.MANUAL_UPDATE_HINT}：程序内自动更新仅支持 Windows，"
-                f"当前系统为 {updater.platform_display_name()}。")
+            self.status_label.setText(self._manual_status_text())
             self._refresh_actions()
             return
         if self._build_info.is_source:
@@ -349,11 +354,14 @@ class UpdateDialog(QDialog):
             self.btn_apply.setEnabled(True)
 
     def _open_page(self):
+        checksum = updater.manual_checksum_hint(self._result)
         if updater.open_url(self._result.page_url):
-            self.status_label.setText("已用系统浏览器打开下载页。")
+            text = "已用系统浏览器打开下载页。"
         else:
-            self.status_label.setText(
-                f"无法打开浏览器，请手动访问：{self._result.page_url}")
+            text = f"无法打开浏览器，请手动访问：{self._result.page_url}"
+        if checksum:
+            text += "\n" + checksum
+        self.status_label.setText(text)
 
     def _on_apply(self):
         if self._applying:

@@ -1,4 +1,5 @@
 import re
+import math
 import logging
 from dataclasses import dataclass
 from typing import Optional, List, Tuple
@@ -47,6 +48,120 @@ _VALID_RATE_CONTROLS = frozenset(RATE_CONTROLS)
 # AV1 / H.265 的 lookahead 深度可配范围较宽，统一限制在 0-MAX_LOOKAHEAD 之间
 
 
+def _finite_number(value) -> Optional[float]:
+    """把 int / float 收敛成有限浮点数；布尔、非数字、NaN、inf 返回 ``None``"""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _sanitize_quality(value):
+    if value is None:
+        return None
+    number = _finite_number(value)
+    if number is None:
+        logger.warning("无效 quality %r，已忽略", value)
+        return None
+    if number < 0:
+        logger.warning("quality 不能为负数，已设为 0")
+        return 0
+    return int(number)
+
+
+def _sanitize_fps(value):
+    if value is None:
+        return None
+    number = _finite_number(value)
+    if number is None:
+        logger.warning("无效 fps %r，已忽略", value)
+        return None
+    if number <= 0:
+        logger.warning("fps 必须为正数，已忽略: %r", value)
+        return None
+    return value if isinstance(value, int) else number
+
+
+def _sanitize_dimension(label: str):
+    def _sanitize(value):
+        if value is None:
+            return None
+        number = _finite_number(value)
+        if number is None:
+            logger.warning("无效%s %r，已忽略", label, value)
+            return None
+        if number < 0:
+            return None
+        return int(number)
+    return _sanitize
+
+
+def _sanitize_choice(valid: set, label: str):
+    def _sanitize(value):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            logger.warning("无效%s %r，已忽略", label, value)
+            return None
+        if value and value not in valid:
+            logger.warning("未知%s '%s'，已忽略", label, value)
+            return None
+        return value
+    return _sanitize
+
+
+def _sanitize_pattern(pattern: re.Pattern, label: str):
+    def _sanitize(value):
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            logger.warning("无效%s %r，已忽略", label, value)
+            return None
+        if value and pattern.fullmatch(value) is None:
+            logger.warning("无效%s格式 '%s'，已忽略", label, value)
+            return None
+        return value
+    return _sanitize
+
+
+_sanitize_codec = _sanitize_choice(_VALID_CODECS, '编码器')
+_sanitize_preset = _sanitize_choice(_VALID_PRESETS, '预设')
+_sanitize_audio_codec = _sanitize_choice(_VALID_AUDIO_CODECS, '音频编码器')
+_sanitize_bitrate = _sanitize_pattern(_BITRATE_RE, '比特率')
+_sanitize_time = _sanitize_pattern(_TIME_RE, '时间')
+
+
+def _sanitize_rate_control(value):
+    if value is None:
+        return None
+    text = str(value).strip().lower()
+    if text in ('', 'auto'):
+        return None
+    if text not in _VALID_RATE_CONTROLS:
+        logger.warning("未知码率控制模式 '%s'，已忽略", value)
+        return None
+    return text
+
+
+def _sanitize_lookahead(value):
+    if value is None:
+        return None
+    try:
+        depth = int(value)
+    except (TypeError, ValueError, OverflowError):
+        logger.warning("无效 lookahead %r，已忽略", value)
+        return None
+    if depth < 0:
+        logger.warning("lookahead 不能为负数，已设为 0")
+        depth = 0
+    return min(depth, MAX_LOOKAHEAD)
+
+
 @dataclass
 class ConvertOptions:
     """转换参数配置"""
@@ -79,63 +194,33 @@ class ConvertOptions:
     rate_control: Optional[str] = None
     lookahead: Optional[int] = None
 
+    def __setattr__(self, name, value):
+        """所有字段赋值（构造 / 构造后赋值 / merge_options）统一经过收敛校验。"""
+        sanitizer = _FIELD_SANITIZERS.get(name)
+        if sanitizer is not None:
+            value = sanitizer(value)
+        object.__setattr__(self, name, value)
+
     def __post_init__(self):
-        if self.quality is not None and self.quality < 0:
-            logger.warning(f"quality 不能为负数，已设为 0")
-            self.quality = 0
-        if self.fps is not None and self.fps <= 0:
-            logger.warning(f"fps 必须为正数，已忽略: {self.fps}")
-            self.fps = None
-        if self.codec and self.codec not in _VALID_CODECS:
-            logger.warning(f"未知编码器 '{self.codec}'，已忽略")
-            self.codec = None
-        if self.preset and self.preset not in _VALID_PRESETS:
-            logger.warning(f"未知预设 '{self.preset}'，已忽略")
-            self.preset = None
-        if self.audio_codec and self.audio_codec not in _VALID_AUDIO_CODECS:
-            logger.warning(f"未知音频编码器 '{self.audio_codec}'，已忽略")
-            self.audio_codec = None
-        if self.bitrate and not _BITRATE_RE.match(self.bitrate):
-            logger.warning(f"无效比特率格式 '{self.bitrate}'，已忽略")
-            self.bitrate = None
-        if self.audio_bitrate and not _BITRATE_RE.match(self.audio_bitrate):
-            logger.warning(f"无效音频比特率格式 '{self.audio_bitrate}'，已忽略")
-            self.audio_bitrate = None
-        if self.start_time and not _TIME_RE.match(self.start_time):
-            logger.warning(f"无效开始时间格式 '{self.start_time}'，已忽略")
-            self.start_time = None
-        if self.trim_duration and not _TIME_RE.match(self.trim_duration):
-            logger.warning(f"无效时长格式 '{self.trim_duration}'，已忽略")
-            self.trim_duration = None
-        if self.width is not None and self.width < 0:
-            self.width = None
-        if self.height is not None and self.height < 0:
-            self.height = None
-        if self.crop_w is not None and self.crop_w < 0:
-            self.crop_w = None
-        if self.crop_h is not None and self.crop_h < 0:
-            self.crop_h = None
-        if self.crop_x is not None and self.crop_x < 0:
-            self.crop_x = None
-        if self.crop_y is not None and self.crop_y < 0:
-            self.crop_y = None
-        if self.rate_control:
-            value = str(self.rate_control).strip().lower()
-            if value in ('', 'auto'):
-                self.rate_control = None
-            elif value not in _VALID_RATE_CONTROLS:
-                logger.warning(f"未知码率控制模式 '{self.rate_control}'，已忽略")
-                self.rate_control = None
-            else:
-                self.rate_control = value
-        if self.lookahead is not None:
-            try:
-                depth = int(self.lookahead)
-            except (TypeError, ValueError):
-                logger.warning(f"无效 lookahead '{self.lookahead}'，已忽略")
-                self.lookahead = None
-            else:
-                if depth < 0:
-                    logger.warning("lookahead 不能为负数，已设为 0")
-                    depth = 0
-                self.lookahead = min(depth, MAX_LOOKAHEAD)
+        """字段已在 :meth:`__setattr__` 中逐个校验；保留空实现以兼容 dataclass 约定。"""
+
+
+_FIELD_SANITIZERS = {
+    'width': _sanitize_dimension('宽度'),
+    'height': _sanitize_dimension('高度'),
+    'fps': _sanitize_fps,
+    'quality': _sanitize_quality,
+    'bitrate': _sanitize_bitrate,
+    'audio_bitrate': _sanitize_bitrate,
+    'audio_codec': _sanitize_audio_codec,
+    'codec': _sanitize_codec,
+    'preset': _sanitize_preset,
+    'start_time': _sanitize_time,
+    'trim_duration': _sanitize_time,
+    'crop_w': _sanitize_dimension('裁剪宽度'),
+    'crop_h': _sanitize_dimension('裁剪高度'),
+    'crop_x': _sanitize_dimension('裁剪起点 X'),
+    'crop_y': _sanitize_dimension('裁剪起点 Y'),
+    'rate_control': _sanitize_rate_control,
+    'lookahead': _sanitize_lookahead,
+}

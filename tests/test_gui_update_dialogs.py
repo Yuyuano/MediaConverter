@@ -28,7 +28,9 @@ from platform_fixtures import windows_platform  # noqa: E402
 
 def _asset(name='MediaConverter-v9.9.9-full.zip', size=1024):
     return updater.ReleaseAsset(
-        name=name, url=f'https://example.com/{name}', size=size)
+        name=name,
+        url=f'https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/{name}',
+        size=size)
 
 
 def _result(version='9.9.9', assets=None, current=APP_VERSION):
@@ -359,6 +361,24 @@ class TestNonWindowsDialogs(_GuiTestBase):
             dialog._on_apply()
         opened.assert_called_once()
         self.assertTrue(dialog.btn_apply.isHidden())
+
+    def test_update_dialog_shows_checksum_anchor(self):
+        """非 Windows 手动下载路径也要展示可核对的 SHA256 锚点（P2 更新器 #23）"""
+        digest = 'a' * 64
+        result = _result(assets=[updater.ReleaseAsset(
+            name='MediaConverter-v9.9.9-full.zip',
+            url=('https://github.com/Yuyuano/MediaConverter/releases/download/'
+                 'v9.9.9/MediaConverter-v9.9.9-full.zip'),
+            size=1024, digest=f'sha256:{digest}')])
+        with self._unsupported(), \
+                patch('core.platform_compat.current_platform', return_value='linux'):
+            dialog = self._update(result=result)
+            self.assertIn('SHA256', dialog.status_label.text())
+            self.assertIn(digest, dialog.status_label.text())
+            with patch.object(updater, 'open_url', return_value=True):
+                dialog._open_page()
+            self.assertIn(digest, dialog.status_label.text())
+            self.assertIn('下载页', dialog.status_label.text())
 
 
 class TestUpdateWorkers(unittest.TestCase):

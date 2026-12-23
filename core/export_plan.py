@@ -15,7 +15,10 @@
 * 字幕：外部文件直接烧录；仅给「内嵌字幕轨」时先抽取到 ``tmp/subs/`` 再烧录，
   ``ExportPlan.cleanup_files`` 记录临时文件，导出结束由调用方清理。
 """
+import logging
+import math
 import os
+import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,8 +26,13 @@ from typing import List, Optional, Tuple
 
 from .command_builder import CommandBuilder
 from .constants import AUDIO_EXTS, VIDEO_EXTS
-from .edit import EditModel
+from .edit import EditModel, format_timecode
 from .paths import tmp_dir
+
+logger = logging.getLogger('MediaConverter')
+
+#: 启动清理 ``tmp/subs`` 残留的默认阈值（小时）
+STALE_TMP_HOURS = 24.0
 
 #: 水印 / 画中画位置 → overlay / drawtext 坐标表达式
 _POSITION_EXPR = {
@@ -70,24 +78,85 @@ class ExportPlan:
         return self.output_file
 
 
+def _escape_filter_value(raw: str) -> str:
+    """把任意文本转义成 FFmpeg 滤镜参数值（无引号形式，两级转义）
+
+    FFmpeg 解析滤镜串有两级：
+
+    1. filtergraph 级：``[]',;`` 是结构性字符，``\\`` 用于转义；
+    2. 滤镜参数级：选项以 ``:`` 分隔，``'`` 用于引用、``\\`` 用于转义。
+
+    因此每个特殊字符都要按「参数级先转义、filtergraph 级再转义」处理，
+    且**不加引号**——单引号一旦进入值里就无法在引号内转义，会导致路径被
+    提前截断（实测 ``it's.srt`` 变成 ``its.srt``）。百分号在
+    ``expansion=none`` 的 drawtext 里按字面渲染，无需转义。
+    """
+    out: List[str] = []
+    for char in str(raw):
+        if char == '\\':
+            second = '\\\\'
+        elif char == "'":
+            second = "\\'"
+        elif char == ':':
+            second = '\\:'
+        else:
+            second = char
+        for item in second:
+            if item == '\\':
+                out.append('\\\\')
+            elif item == "'":
+                out.append("\\'")
+            elif item in ',;[]':
+                out.append('\\' + item)
+            else:
+                out.append(item)
+    return ''.join(out)
+
+
 def _escape_filter_path(path: str) -> str:
-    """滤镜参数里的文件路径转义（Windows 反斜杠与冒号）"""
-    text = str(path).replace('\\', '/')
-    return (text.replace('\\', '\\\\')
-            .replace(':', '\\:')
-            .replace("'", "\\'")
-            .replace('[', '\\[')
-            .replace(']', '\\]')
-            .replace(';', '\\;')
-            .replace(',', '\\,'))
+    """滤镜参数里的文件路径转义（无引号、两级转义；保留原始路径分隔符）"""
+    return _escape_filter_value(path)
 
 
 def _escape_drawtext(text: str) -> str:
-    """drawtext 文本转义（冒号 / 单引号 / 逗号 / 分号 / 方括号 / 百分号）"""
-    escaped = str(text)
-    for char in ('\\', '%', ':', "'", ',', ';', '[', ']'):
-        escaped = escaped.replace(char, '\\' + char)
-    return escaped
+    """drawtext 文本转义（配合 ``expansion=none`` 使用，无引号、两级转义）
+
+    ``expansion=none`` 让 ``%``、``%{n}`` 等全部按字面渲染；文本开头的空格会被
+    FFmpeg 的参数解析吞掉，这里单独转义保留（水印文本在
+    :meth:`EditModel.normalized` 中已 strip，此处理只是让辅助函数本身健壮）。
+    """
+    raw = str(text)
+    leading = ''
+    index = 0
+    while index < len(raw) and raw[index] == ' ':
+        leading += '\\\\ '
+        index += 1
+    return leading + _escape_filter_value(raw[index:])
+
+
+def _same_file(left: str, right: str) -> bool:
+    """判断两个路径是否指向同一个文件（大小写 / 符号链接 / 硬链接安全）
+
+    与 ``core.converter._same_file`` 语义一致：两个路径都存在时优先
+    ``os.path.samefile``（按文件 ID 识别硬链接别名），否则退回
+    ``realpath + normcase`` 比较。
+    """
+    if not left or not right:
+        return False
+    try:
+        if os.path.exists(left) and os.path.exists(right):
+            if os.path.samefile(left, right):
+                return True
+    except (OSError, ValueError):
+        pass
+
+    def _normalized(path: str) -> str:
+        try:
+            return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+        except (OSError, ValueError):
+            return os.path.normcase(os.path.abspath(path))
+
+    return _normalized(left) == _normalized(right)
 
 
 def _find_font_file() -> str:
@@ -128,16 +197,25 @@ def atempo_chain(speed: float) -> List[str]:
 
 
 def _watermark_overlay_filters(model: EditModel, input_index: int,
-                               main_chain: List[str]) -> Tuple[List[str], str]:
-    """构造「主画面 + 水印」复杂滤镜图，返回 (滤镜列表, 输出标签)"""
+                               main_chain: List[str], *,
+                               shortest: bool = False) -> Tuple[List[str], str]:
+    """构造「主画面 + 水印」复杂滤镜图，返回 (滤镜列表, 输出标签)
+
+    ``shortest=True`` 用于循环视频水印（``-stream_loop -1`` 的无限输入）：
+    overlay 必须开启 ``shortest=1``，否则主画面结束后仍会反复输出最后一帧，
+    输出永不结束（源时长未知时尤其致命）。
+    """
     x_expr, y_expr = _POSITION_EXPR.get(
         model.watermark_position, _POSITION_EXPR['右下'])
     width = int(model.watermark_size or 200)
     chain = ','.join(main_chain) if main_chain else 'null'
+    overlay = f'overlay={x_expr}:{y_expr}'
+    if shortest:
+        overlay += ':shortest=1'
     filters = [
         f'[{input_index}:v]scale={width}:-1[wm]',
         f'[0:v]{chain}[base]',
-        f'[base][wm]overlay={x_expr}:{y_expr}[vout]',
+        f'[base][wm]{overlay}[vout]',
     ]
     return filters, '[vout]'
 
@@ -167,6 +245,11 @@ def build_export_plan(converter, input_file: str, output_file: str,
         Optional[ExportPlan]: 计划；无法构建（缺 FFmpeg / 无高级处理且命令构建失败）返回 None
     """
     if not getattr(converter, 'ffmpeg_path', None):
+        return None
+    if not input_file or not output_file:
+        return None
+    if _same_file(input_file, output_file):
+        logger.warning("输出文件不能与输入文件相同，请换一个输出文件名")
         return None
     builder: CommandBuilder = converter.command_builder
     normalized = model.normalized(source_duration)
@@ -257,16 +340,16 @@ def build_export_plan(converter, input_file: str, output_file: str,
             notes.append(f'烧录内嵌字幕轨 #{normalized.subtitle_track}')
     if subtitle_for_burn:
         video_chain.append(
-            f"subtitles=filename='{_escape_filter_path(subtitle_for_burn)}'")
+            f"subtitles=filename={_escape_filter_path(subtitle_for_burn)}")
         notes.append(f'烧录字幕：{Path(subtitle_for_burn).name}')
     if normalized.watermark_text:
         x_expr, y_expr = _DRAWTEXT_POSITION.get(
             normalized.watermark_position, _DRAWTEXT_POSITION['右下'])
         font = _find_font_file()
-        font_arg = (f"fontfile='{_escape_filter_path(font)}':" if font else '')
+        font_arg = (f"fontfile={_escape_filter_path(font)}:" if font else '')
         video_chain.append(
-            "drawtext={}text='{}':fontcolor=white:fontsize=28:box=1:"
-            "boxcolor=black@0.4:boxborderw=8:x={}:y={}".format(
+            "drawtext={}expansion=none:text={}:fontcolor=white:fontsize=28:"
+            "box=1:boxcolor=black@0.4:boxborderw=8:x={}:y={}".format(
                 font_arg, _escape_drawtext(normalized.watermark_text),
                 x_expr, y_expr))
         notes.append(f'文字水印：{normalized.watermark_text}')
@@ -290,7 +373,8 @@ def build_export_plan(converter, input_file: str, output_file: str,
                 if normalized.audio_track is not None else '[0:a]')
     if use_complex:
         filters, video_out = _watermark_overlay_filters(
-            normalized, watermark_index, video_chain)
+            normalized, watermark_index, video_chain,
+            shortest=loop_watermark)
         if audio_chain:
             filters.append(f'{audio_in}{",".join(audio_chain)}[aout]')
         cmd.extend(['-filter_complex', ';'.join(filters)])
@@ -340,12 +424,15 @@ def build_export_plan(converter, input_file: str, output_file: str,
 
     # ── 元数据（覆盖 -map_metadata 0 中的同名项）──
     if loop_watermark:
-        # 循环水印是无限输入，必须显式限制输出时长，否则 FFmpeg 永不结束
-        limit = opts.trim_duration
-        if not limit and source_duration > normalized.start:
-            limit = f'{source_duration - normalized.start:.3f}'.rstrip('0').rstrip('.')
-        if limit:
+        # 循环水印是无限输入，必须显式限制输出时长，否则 FFmpeg 永不结束：
+        # * 已知输出时长（选区 span / 变速换算）→ 输出侧 -t 封顶；
+        # * 源时长未知且选区到片尾 → 没有可用的有限 -t，改用输出侧 -shortest
+        #   （overlay 滤镜同时带 shortest=1，双保险防止无限写盘）。
+        limit = _watermark_time_limit(normalized, source_duration)
+        if limit is not None:
             cmd.extend(['-t', limit])
+        else:
+            cmd.append('-shortest')
     cmd.extend(['-map_metadata', '0'])
     if normalized.metadata_title:
         cmd.extend(['-metadata', f'title={normalized.metadata_title}'])
@@ -383,14 +470,29 @@ def build_export_plan(converter, input_file: str, output_file: str,
 
 def _output_duration(normalized: EditModel, source_duration: float) -> Optional[float]:
     """输出时长 = 选区 span / 变速倍率；源时长与出点都未知时返回 None"""
-    if source_duration <= 0 and normalized.end is None:
+    try:
+        source = float(source_duration)
+    except (TypeError, ValueError, OverflowError):
+        source = 0.0
+    if not math.isfinite(source) or source < 0:
+        source = 0.0
+    if source <= 0 and normalized.end is None:
         return None
-    end = normalized.end if normalized.end is not None else source_duration
+    end = normalized.end if normalized.end is not None else source
     span = max(0.0, float(end) - float(normalized.start))
     speed = float(normalized.speed or 1.0)
-    if speed <= 0:
+    if not math.isfinite(speed) or speed <= 0:
         return None
     return span / speed if abs(speed - 1.0) > 1e-9 else span
+
+
+def _watermark_time_limit(normalized: EditModel,
+                          source_duration: float) -> Optional[str]:
+    """循环视频水印的输出时长上限（``-t`` 值）；无法确定时返回 ``None``"""
+    duration = _output_duration(normalized, source_duration)
+    if duration is None or duration <= 0:
+        return None
+    return format_timecode(duration)
 
 
 def _base_video_chain(builder: CommandBuilder, opts) -> List[str]:
@@ -421,11 +523,125 @@ def _strip_filter_args(args: List[str]) -> List[str]:
     return result
 
 
+def _is_link_like(path: Path) -> bool:
+    """路径是否为符号链接 / Windows 目录联接（清理时一律跳过）"""
+    try:
+        if path.is_symlink():
+            return True
+        checker = getattr(path, 'is_junction', None)
+        return bool(checker()) if callable(checker) else False
+    except OSError:
+        return True
+
+
+def _inside_tmp(path) -> Optional[Path]:
+    """把清理路径解析成 ``tmp_dir()`` 内的真实路径；越界 / 符号链接返回 ``None``"""
+    if not path:
+        return None
+    target = Path(path)
+    if _is_link_like(target):
+        logger.warning("拒绝清理符号链接/联接: %s", target)
+        return None
+    try:
+        root = tmp_dir().resolve()
+        resolved = target.resolve()
+    except (OSError, ValueError) as exc:
+        logger.debug("清理路径解析失败: %s (%s)", target, exc)
+        return None
+    try:
+        resolved.relative_to(root)
+    except ValueError:
+        logger.warning("拒绝清理 tmp 之外的路径: %s", resolved)
+        return None
+    if resolved == root:
+        logger.warning("拒绝清理 tmp 根目录: %s", resolved)
+        return None
+    return resolved
+
+
+def _normalize_max_age(max_age_hours) -> float:
+    """清理阈值收敛：非法 / 非正 / 非有限值回退默认阈值"""
+    if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, (int, float)):
+        return STALE_TMP_HOURS
+    try:
+        value = float(max_age_hours)
+    except (OverflowError, TypeError, ValueError):
+        return STALE_TMP_HOURS
+    return value if math.isfinite(value) and value > 0 else STALE_TMP_HOURS
+
+
 def cleanup_plan(plan: ExportPlan) -> None:
-    """清理计划产生的临时文件（内嵌字幕抽取结果等）"""
-    for path in plan.cleanup_files:
+    """清理计划产生的临时文件（内嵌字幕抽取结果等）
+
+    安全约束：只删除位于 ``tmp_dir()`` 之内、非符号链接 / 联接的普通文件；
+    计划里出现 tmp 之外的路径（被篡改 / 调用方误填）时跳过并告警，绝不删除
+    用户文件。无论是否删除成功，``plan.cleanup_files`` 都会被清空。
+    """
+    for raw in list(getattr(plan, 'cleanup_files', None) or []):
+        target = _inside_tmp(raw)
+        if target is None:
+            continue
         try:
-            os.unlink(path)
-        except OSError:
-            pass
+            if target.is_file():
+                os.unlink(target)
+            elif target.exists():
+                logger.warning("跳过非普通文件的临时清理项: %s", target)
+        except OSError as exc:
+            logger.warning("清理临时文件失败: %s (%s)", target, exc)
     plan.cleanup_files = []
+
+
+def cleanup_stale(max_age_hours: float = STALE_TMP_HOURS,
+                  now: Optional[float] = None) -> int:
+    """清理 ``tmp/subs`` 下超龄的临时字幕文件（启动时调用）
+
+    只删除 ``tmp_dir()/subs`` 内、非符号链接 / 联接的普通文件，且 mtime 早于
+    ``now - max_age_hours``；越界路径与单文件失败只告警并继续。返回删除数量。
+
+    Args:
+        max_age_hours: 超过多少小时视为残留（默认 :data:`STALE_TMP_HOURS`）
+        now: 注入当前时间戳（测试用）；``None`` 取 ``time.time()``
+    """
+    hours = _normalize_max_age(max_age_hours)
+    current = time.time()
+    if now is not None:
+        try:
+            candidate = float(now)
+        except (TypeError, ValueError, OverflowError):
+            candidate = current
+        if math.isfinite(candidate):
+            current = candidate
+    cutoff = current - hours * 3600.0
+    root = tmp_dir() / 'subs'
+    if _is_link_like(root):
+        logger.warning("拒绝清理符号链接目录: %s", root)
+        return 0
+    try:
+        if not root.is_dir():
+            return 0
+        resolved_root = root.resolve()
+        resolved_root.relative_to(tmp_dir().resolve())
+    except (OSError, ValueError):
+        logger.warning("拒绝清理 tmp 之外的目录: %s", root)
+        return 0
+    try:
+        entries = list(resolved_root.iterdir())
+    except OSError as exc:
+        logger.debug("列举临时目录失败: %s (%s)", resolved_root, exc)
+        return 0
+    removed = 0
+    for entry in entries:
+        if _is_link_like(entry):
+            logger.debug("跳过符号链接: %s", entry)
+            continue
+        try:
+            if not entry.is_file():
+                continue
+            mtime = entry.stat(follow_symlinks=False).st_mtime
+            if mtime > cutoff:
+                continue
+            os.unlink(entry)
+            removed += 1
+        except OSError as exc:
+            logger.warning("清理过期临时文件失败: %s (%s)", entry, exc)
+    return removed

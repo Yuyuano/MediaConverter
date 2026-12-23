@@ -18,6 +18,7 @@ f 过滤、r 刷新历史、q 退出。
 把日志前缀 ``✖/⚠`` 换成 ASCII 的 ``x/!``。
 """
 
+import asyncio
 import logging
 import threading
 import time
@@ -43,6 +44,9 @@ from textual.widgets import (
     TabPane,
     TabbedContent,
 )
+# Textual 的 Select 对未知值抛 InvalidSelectValueError（不是 ValueError 子类），
+# 历史 / 预设回放必须显式捕获，避免未捕获异常把界面打崩。
+from textual.widgets._select import InvalidSelectValueError
 
 from core import paths as app_paths
 from core import platform_compat as pc
@@ -51,6 +55,7 @@ from core import updater
 from core.constants import APP_VERSION
 from core.converter import MediaConverter
 from core.options import MAX_LOOKAHEAD
+from core.validators import validate_output_dir, validate_output_path
 
 from .i18n import t
 from .log_bridge import (
@@ -85,7 +90,6 @@ from .worker import (
     install_ffmpeg,
     is_core_gpu_log,
     is_core_gpu_noise,
-    is_output_dir_valid,
     localize_core_gpu_log,
     localize_core_log,
     manual_install_hint,
@@ -107,6 +111,7 @@ from .worker import (
 from .modals_files import (  # noqa: F401
     BatchModal,
     CommandModal,
+    ConfirmModal,
     OverwriteModal,
     TextPromptModal,
 )
@@ -120,6 +125,7 @@ from .ui_helpers import (  # noqa: F401
     _build_kind_text,
     _level_prefix,
     _select_options,
+    _symbol,
     _use_ascii_symbols,
 )
 
@@ -127,6 +133,22 @@ logger = logging.getLogger('MediaConverter')
 
 # 结果表列数（时间 / 文件 / 格式 / 输出或状态）
 _RESULT_COLUMNS = 4
+
+# 结果表最多保留的行数：防止长会话 / 批量任务把 _rows 与 DataTable 撑成无界内存
+_RESULT_ROW_LIMIT = 500
+
+# 过滤输入去抖（秒）：每键重绘整张表在大结果集上会卡输入
+_FILTER_DEBOUNCE_SECONDS = 0.15
+
+# 忙碌 / 安装中按 q 的「再按一次强制退出」时间窗（秒）
+_FORCE_QUIT_WINDOW = 3.0
+
+# 模态窗打开时需要拦截的全局动作（q / r / ctrl+r / t / z / f）：
+# 这些动作不经过 _reject_when_modal，不拦会在弹窗上叠动作或改掉背后表单。
+_MODAL_BLOCKED_ACTIONS = frozenset({
+    'quit', 'refresh_history', 'replay_history', 'toggle_theme',
+    'toggle_pause', 'focus_filter',
+})
 
 
 # TUI 主题：只提供与 GUI 对应的明暗两套（Textual 内置主题）
@@ -248,13 +270,29 @@ class MediaConverterTUI(App):
         self._batch_total = 0
         self._batch_done = 0
         self._rows: List[Tuple[str, str, str, str]] = []
-        self._ui_thread_id = threading.get_ident()
+        # UI 线程判定用 Textual 的 App._thread_id（在 run_async 里按实际运行线程
+        # 设置/清零）；构造时采样 threading.get_ident() 在「A 线程构造、B 线程 run」
+        # 的宿主里会把后台线程误判成 UI 线程。
         # 界面挂载前收到的后台事件先缓存，挂载完成后再回放（初始化日志不丢）
         self._mounted = False
+        # 退出 / 强制退出后丢弃所有后台事件（列表不再增长，也不回放）。
+        # 注意不要命名为 _closing：Textual MessagePump 自己用 _closing 控制消息循环。
+        self._shutting_down = False
         self._pending_events: List[Tuple[str, tuple]] = []
         # 进度事件节流时间戳按 kind 分开计时：core 每条进度行会依次触发
         # progress → pct → eta，共用一个时间戳会把后两者整场丢掉。
+        # 节流状态被 UI 线程与批量 worker 并发读写，必须加锁；被节流掉的事件
+        # 暂存在 _pending_progress，任务结束时补发最后一条（尾部不丢）。
+        self._progress_lock = threading.Lock()
         self._last_progress_post: Dict[str, float] = {}
+        self._pending_progress: Dict[str, Tuple[str, tuple]] = {}
+        # 取消去重：一次任务只派发一个取消 worker，重复按 x 不叠加 cleanup
+        self._cancelling = False
+        # 强制退出时间戳（忙碌 / winget 安装中首次按 q 记录，窗内再按一次强制退出）
+        self._force_quit_at = 0.0
+        # winget 安装任务的取消事件（P1 #10：强制退出 / 按 x 可终止 winget 进程树）
+        self._install_cancel_event = threading.Event()
+        self._install_prompt_pending = False
         # FFmpeg/GPU 初始化是否完成（未完成时探测会缺 ffprobe，需要提示而不是静默失败）
         self._runtime_ready = False
         # 是否正在通过 winget 安装 FFmpeg（安装期间禁止起转换任务）
@@ -277,7 +315,11 @@ class MediaConverterTUI(App):
         # 批量队列（暂停 / 恢复）与预设
         self._batch_queue = None
         self._batch_paused = False
+        self._all_presets: List[Dict] = []
+        self._presets_loaded = False
         self._preset_choices: List[Dict] = []
+        # 结果过滤去抖计时器（每次按键重置）
+        self._filter_timer = None
 
     # ---------------- 布局 ----------------
 
@@ -304,7 +346,8 @@ class MediaConverterTUI(App):
                                   'Type or paste a media path, Enter to read info'),
                     id='input-file',
                 )
-                yield Static('', id='file-info', classes='info')
+                # 文件信息来自媒体元数据 / 用户路径：禁止 markup，避免 [ ] 被解析
+                yield Static('', id='file-info', classes='info', markup=False)
 
                 yield Static(t('输出格式', 'Output format'), classes='section')
                 yield Select(
@@ -440,10 +483,11 @@ class MediaConverterTUI(App):
 
             with Vertical(id='main'):
                 yield Static(t('就绪 — 选择文件后按 c 开始转换', 'Ready — pick a file, then press c'),
-                             id='phase')
+                             id='phase', markup=False)
                 yield ProgressBar(total=100, show_eta=False, id='progress')
-                yield Static('', id='eta')
-                yield Static('', id='ffmpeg-line')
+                # ETA / FFmpeg 原始进度行（含 [hevc @ 0x…] 等方括号）：禁止 markup
+                yield Static('', id='eta', markup=False)
+                yield Static('', id='ffmpeg-line', markup=False)
                 with TabbedContent(id='tabs'):
                     with TabPane(t('📋 日志', '📋 Log'), id='pane-log'):
                         yield RichLog(wrap=True, markup=False, max_lines=2000, id='log')
@@ -471,8 +515,9 @@ class MediaConverterTUI(App):
         self._set_display('#size-row', False)   # 自定义分辨率输入默认隐藏
         self.theme = self._theme_name
         self._refresh_theme_label()
-        self._refresh_presets()
-        self._load_history_rows()
+        # 预设 / 历史都是磁盘 I/O：放后台线程加载，完成后回填界面（不卡启动）
+        self._presets_job()
+        self._history_job()
         self._log_handler = attach_tui_log_handler(
             self._on_log_record, record_filter=self._keep_log_record)
         if self._muted_console is None:
@@ -486,7 +531,13 @@ class MediaConverterTUI(App):
 
     def on_unmount(self) -> None:
         """退出前：清理子进程、摘下日志 handler、恢复控制台闸门"""
+        self._shutting_down = True
         self._mounted = False
+        self._pending_events.clear()
+        # 退出时让 winget 安装任务尽快终止（取消事件由 ffmpeg_setup 轮询）
+        self._install_cancel_event.set()
+        # converter.cleanup() 现在只 terminate/kill、不 wait（Popen 由持有它的
+        # 工作线程 finally 回收），所以 UI 线程直接调用不会阻塞退出。
         try:
             self.converter.cleanup()
         except (OSError, RuntimeError):
@@ -532,15 +583,34 @@ class MediaConverterTUI(App):
             # 时间戳按 kind 分别计时：同一条 FFmpeg 输出会依次触发
             # progress / pct / eta，共用时间戳会让 pct 与 eta 永远被丢弃
             # （表现为进度条整场停 0、ETA 不显示）。
+            # 批量 2 个 worker 并发投递：时间戳读写必须在锁内完成；被节流掉的
+            # 事件记入 _pending_progress，任务结束由 _flush_pending_progress 补发。
             done = kind == 'pct' and args and int(args[0]) >= 100
             now = time.monotonic()
-            if not done and now - self._last_progress_post.get(kind, 0.0) < 0.1:
-                return
-            self._last_progress_post[kind] = now
-        if threading.get_ident() == self._ui_thread_id:
+            with self._progress_lock:
+                if not done and now - self._last_progress_post.get(kind, 0.0) < 0.1:
+                    self._pending_progress[kind] = (kind, args)
+                    return
+                self._last_progress_post[kind] = now
+                self._pending_progress.pop(kind, None)
+        if threading.get_ident() == getattr(self, '_thread_id', None):
             self._apply_event(kind, *args)
             return
         self._deliver(self._apply_event, kind, *args)
+
+    def _reset_progress_throttle(self) -> None:
+        """任务开始时清空节流时间戳与待补发事件（避免跨任务相互抑制）"""
+        with self._progress_lock:
+            self._last_progress_post.clear()
+            self._pending_progress.clear()
+
+    def _flush_pending_progress(self) -> None:
+        """任务结束（UI 线程）：补发被 100ms 窗口节流掉的最后一条进度 / ETA"""
+        with self._progress_lock:
+            pending = list(self._pending_progress.values())
+            self._pending_progress.clear()
+        for pending_kind, pending_args in pending:
+            self._apply_event(pending_kind, *pending_args)
 
     def _deliver(self, callback, *args) -> None:
         """
@@ -555,8 +625,10 @@ class MediaConverterTUI(App):
         """
         try:
             self.call_from_thread(callback, *args)
-        except (RuntimeError, AttributeError):
+        except (RuntimeError, AttributeError, asyncio.CancelledError):
             logger.debug('后台结果投递失败（应用可能已退出）')
+        except Exception:  # noqa: BLE001 - UI 回调异常不能让工作线程崩溃
+            logger.error('后台结果投递异常', exc_info=True)
 
     def _on_log_record(self, line: str) -> None:
         """
@@ -593,7 +665,12 @@ class MediaConverterTUI(App):
         # 失败诊断块（返回码 + 完整命令 + FFmpeg 输出尾部）是写给
         # history/converter.log 排障用的；面板已有简洁的「转换失败: 原因」
         # 与错误行，不必把整块重复刷进界面。
-        if text.startswith('转换失败\n') or text.startswith('FFmpeg 执行超时，强制终止'):
+        # 另外：core 对「转换成功」同时走 on_log 与 logger.info，permission
+        # 通道（TUILogHandler）会再进一次面板 → 面板重复「转换成功」。取消同理。
+        if (text.startswith('转换失败\n')
+                or text.startswith('FFmpeg 执行超时，强制终止')
+                or text.startswith('转换成功')
+                or text.startswith('转换已取消')):
             return False
         # 英文界面下丢掉无法翻译的 core 中文日志，避免面板里中英混杂；
         # 原文仍然写进 history/converter.log。
@@ -609,6 +686,9 @@ class MediaConverterTUI(App):
             kind: 事件类型
             *args: 事件参数
         """
+        if self._shutting_down:
+            # 已退出 / 正在退出：丢弃事件，不再缓存（长任务日志不会无界增长）
+            return
         if not self._mounted:
             # 挂载前的初始化事件（FFmpeg 版本 / GPU 检测）不能丢，先缓存后回放
             self._pending_events.append((kind, args))
@@ -619,13 +699,16 @@ class MediaConverterTUI(App):
         elif kind == 'log_line':
             self._write_log(str(args[0]))
         elif kind == 'progress':
-            self._set_text('#ffmpeg-line', str(args[0])[:160])
+            # 批量 2 个 worker 的原始进度行会互相穿插：批量期间只看汇总进度条
+            if self._mode == 'single':
+                self._set_text('#ffmpeg-line', str(args[0])[:160])
         elif kind == 'pct':
             if self._mode == 'single':
                 self._progress_bar().update(progress=max(0, min(100, int(args[0]))))
         elif kind == 'eta':
-            text = str(args[0])
-            self._set_text('#eta', t(f'预计剩余: {text}', f'ETA: {text}') if text else '')
+            if self._mode == 'single':
+                text = str(args[0])
+                self._set_text('#eta', t(f'预计剩余: {text}', f'ETA: {text}') if text else '')
         elif kind == 'phase':
             self._set_text('#phase', phase_label(str(args[0])))
         elif kind == 'task_done':
@@ -638,22 +721,30 @@ class MediaConverterTUI(App):
     @work(thread=True, exit_on_error=False)
     def _init_runtime(self) -> None:
         """后台：定位 FFmpeg、检测 GPU（不阻塞界面启动）"""
-        result: Dict = {'ok': False, 'ffmpeg': None, 'gpu_type': None, 'gpu_name': ''}
+        result: Dict = {'ok': False, 'ffmpeg': None, 'gpu_type': None,
+                        'gpu_name': '', 'error': ''}
         try:
             result = bootstrap(self.converter, self._events())
         except Exception:  # noqa: BLE001 - 初始化失败不能拖垮 TUI
             logger.error('TUI 初始化异常', exc_info=True)
+            # 带上 error 字段：异常不能伪装成「没找到 FFmpeg」去弹安装询问
+            result = {'ok': False, 'ffmpeg': None, 'gpu_type': None,
+                      'gpu_name': '', 'error': 'init-exception'}
         self._deliver(self._on_runtime_ready, result)
 
     @work(thread=True, exit_on_error=False)
     def _probe_job(self, path: str) -> None:
-        """后台：读取媒体文件信息"""
-        if not self.converter.ffmpeg_path:
-            try:
-                self.converter.init()
-            except (OSError, RuntimeError, ValueError):
-                logger.error('探测前初始化 FFmpeg 失败', exc_info=True)
-        info = probe_file(self.converter, path)
+        """后台：读取媒体文件信息（异常回报失败并复位 UI）"""
+        try:
+            if not self.converter.ffmpeg_path:
+                # 不要在后台线程重跑 converter.init()：它会重做 GPU 探测并与
+                # 转换线程共用同一个 MediaConverter；未就绪交给 probe_file 报 not-ready
+                info = {'valid': False, 'reason': 'not-ready'}
+            else:
+                info = probe_file(self.converter, path)
+        except Exception:  # noqa: BLE001 - 工作线程必须回报结果，避免界面卡在「正在读取」
+            logger.error('读取媒体信息工作线程异常', exc_info=True)
+            info = {'valid': False, 'reason': 'probe-failed'}
         self._deliver(self._on_probe_done, path, info)
 
     @work(thread=True, exit_on_error=False)
@@ -681,7 +772,12 @@ class MediaConverterTUI(App):
 
     @work(thread=True, exit_on_error=False)
     def _cancel_job(self) -> None:
-        """后台：终止 FFmpeg 子进程（cleanup 会 wait，不能放 UI 线程）"""
+        """后台：终止 FFmpeg 子进程。
+
+        ``MediaConverter.cleanup()`` 现在只 terminate/kill、不 wait（Popen 由持有
+        它的工作线程 finally 回收）；这里仍走后台线程，保持取消动作不占用 UI
+        线程，也避免正常取消与强制退出路径互相等待。
+        """
         try:
             self.converter.cleanup()
         except (OSError, RuntimeError):
@@ -697,9 +793,13 @@ class MediaConverterTUI(App):
 
     @work(thread=True, exit_on_error=False)
     def _detect_crop_job(self, path: str) -> None:
-        """后台：黑边检测"""
-        result = detect_crop(self.converter, path)
-        self._deliver(self._on_crop_detected, result)
+        """后台：黑边检测（异常回报 None，避免界面卡在「正在检测黑边」）"""
+        try:
+            result = detect_crop(self.converter, path)
+        except Exception:  # noqa: BLE001 - 工作线程必须回报结果
+            logger.error('黑边检测工作线程异常', exc_info=True)
+            result = None
+        self._deliver(self._on_crop_detected, path, result)
 
     # ---------------- 初始化结果 ----------------
 
@@ -731,6 +831,20 @@ class MediaConverterTUI(App):
                 src=source_text, path=result.get('ffmpeg') or '?',
             ))
             self._write_gpu_report(result)
+            self._maybe_auto_check_update()
+            return
+
+        error = str(result.get('error') or '').strip()
+        if error:
+            # 初始化异常 ≠ 未找到 FFmpeg：不能误报「未找到」并弹 winget 安装询问
+            self._set_text('#phase', t(
+                '初始化失败 — 请查看日志', 'Initialization failed — see the log'))
+            self.notify(
+                t('FFmpeg 初始化异常，请查看日志',
+                  'FFmpeg initialization failed; see the log'),
+                severity='error',
+                title=t('初始化失败', 'Initialization failed'),
+            )
             self._maybe_auto_check_update()
             return
 
@@ -915,14 +1029,46 @@ class MediaConverterTUI(App):
 
         询问窗按平台渲染：Windows 提供 winget 自动安装；Linux / macOS 只展示
         包管理器命令。已经问过时只把可复制命令写进日志面板，不再打扰用户。
+
+        ``should_prompt_install()`` 内含 ``shutil.which`` + 状态文件读取，
+        ``manual_install_hint()`` 也会探测包管理器：统一放后台线程判定。
         """
-        if not should_prompt_install():
-            hint = manual_install_hint()
+        if self._install_prompt_pending or self._shutting_down:
+            return
+        self._install_prompt_pending = True
+        self._install_prompt_job()
+
+    @work(thread=True, exit_on_error=False)
+    def _install_prompt_job(self) -> None:
+        """后台：判定是否需要弹安装询问（并先落盘「已询问」）"""
+        prompt = False
+        hint = ''
+        try:
+            prompt = bool(should_prompt_install())
+        except Exception:  # noqa: BLE001 - 探测失败按「不弹窗」处理
+            logger.error('判定 FFmpeg 安装询问失败', exc_info=True)
+        if prompt:
+            try:
+                # 打开询问前先落盘「已询问」，保证只提醒一次（即使用户直接关窗）
+                mark_install_prompted('asked')
+            except Exception:  # noqa: BLE001 - 记录状态失败不阻止询问
+                logger.warning('记录 FFmpeg 安装询问状态失败', exc_info=True)
+        else:
+            try:
+                hint = manual_install_hint()
+            except (OSError, RuntimeError, ValueError):
+                hint = ''
+        self._deliver(self._on_install_prompt_checked, prompt, hint)
+
+    def _on_install_prompt_checked(self, prompt: bool, hint: str) -> None:
+        """安装询问判定结果（UI 线程）"""
+        self._install_prompt_pending = False
+        if self._shutting_down or not self._mounted:
+            return
+        if not prompt:
             if hint:
                 self._write_log(t('可手动安装: {cmd}', 'Install manually: {cmd}', cmd=hint))
             return
-        # 打开询问前先落盘「已询问」，保证只提醒一次（即使用户直接关窗）
-        mark_install_prompted('asked')
         self.push_screen(InstallFFmpegModal(), self._on_install_decided)
 
     def _on_install_decided(self, choice: Optional[str]) -> None:
@@ -970,6 +1116,8 @@ class MediaConverterTUI(App):
             self._warn(t('FFmpeg 正在安装中，请稍候', 'FFmpeg installation is already running'))
             return
         self._installing_ffmpeg = True
+        self._force_quit_at = 0.0
+        self._install_cancel_event.clear()
         self._set_text('#phase', phase_label('install'))
         self._write_log(t('开始通过 winget 安装 FFmpeg…', 'Installing FFmpeg via winget…'))
         self.query_one('#tabs', TabbedContent).active = 'pane-log'
@@ -979,20 +1127,30 @@ class MediaConverterTUI(App):
     def _install_ffmpeg_job(self) -> None:
         """后台：winget 安装 FFmpeg 并重新初始化"""
         try:
-            result = install_ffmpeg(self.converter, self._events())
+            result = install_ffmpeg(
+                self.converter, self._events(), cancel=self._install_cancel_event)
         except Exception:  # noqa: BLE001 - 工作线程必须回报结果
             logger.error('安装 FFmpeg 工作线程异常', exc_info=True)
             result = {'ok': False, 'installed': False, 'ffmpeg': None,
-                      'source': None, 'gpu_type': None, 'gpu_name': ''}
+                      'source': None, 'gpu_type': None, 'gpu_name': '',
+                      'cancelled': self._install_cancel_event.is_set()}
         self._deliver(self._on_install_finished, result)
 
     def _on_install_finished(self, result: Dict) -> None:
         """安装结束：成功则直接进入就绪状态，失败给出可操作提示"""
         self._installing_ffmpeg = False
+        self._force_quit_at = 0.0
         if result.get('installed') and result.get('ok'):
             self.notify(t('FFmpeg 安装完成', 'FFmpeg installed'),
                         title=t('完成', 'Done'))
             self._on_runtime_ready(result)
+            return
+
+        if result.get('cancelled'):
+            if not self._runtime_ready:
+                self._set_text('#phase', self._ffmpeg_missing_text())
+            self.notify(t('已取消 FFmpeg 安装', 'FFmpeg installation cancelled'),
+                        severity='warning', title=t('已取消', 'Cancelled'))
             return
 
         if result.get('installed'):
@@ -1014,14 +1172,12 @@ class MediaConverterTUI(App):
         """读取输入文件信息（i / 回车）"""
         if self._reject_when_modal():
             return
+        if not self._ensure_idle():
+            return
         if not self._runtime_ready:
-            if self._installing_ffmpeg:
-                self._warn(t('FFmpeg 正在安装，请稍候再读取文件信息',
-                             'FFmpeg is being installed, please retry in a moment'))
-            else:
-                self._warn(t('FFmpeg 不可用，请先安装或把 {exe} 放到程序目录',
-                             'FFmpeg is unavailable; install it or put {exe} next to the app',
-                             exe=pc.FFMPEG_EXE))
+            self._warn(t('FFmpeg 不可用，请先安装或把 {exe} 放到程序目录',
+                         'FFmpeg is unavailable; install it or put {exe} next to the app',
+                         exe=pc.FFMPEG_EXE))
             return
         path = self._input_path()
         if not path:
@@ -1069,21 +1225,45 @@ class MediaConverterTUI(App):
         request.output_file = target
         self._mode = 'single'
         self._cancel_requested = False
+        self._cancelling = False
+        self._force_quit_at = 0.0
+        # 取消授权必须在 UI 线程、派发 worker 之前完成：放到后台线程里会
+        # clear 掉用户在这段窗口期按下的取消（x 键可能被吞掉）。
+        self.converter.reset_cancellation()
+        # 节流时间戳跨任务重置，避免上一任务末尾的时间戳压住新任务首个进度
+        self._reset_progress_throttle()
         self._busy = True
         self._set_running(True)
         self.query_one('#tabs', TabbedContent).active = 'pane-log'
         self._progress_bar().update(total=100, progress=0)
         self._set_text('#phase', phase_label('convert'))
         self._set_text('#eta', '')
+        self._set_text('#ffmpeg-line', '')
         # 运行期可能仍有模块被延迟导入并新建 logger，这里补齐面板桥接
         ensure_tui_log_handler(self._log_handler)
         self._convert_job(request)
 
     def action_cancel(self) -> None:
         """取消当前任务（x）"""
+        if self._installing_ffmpeg:
+            # 安装中：置位取消事件，winget 由 core.ffmpeg_setup 终止进程树
+            if self._install_cancel_event.is_set():
+                self._warn(t('正在取消 FFmpeg 安装，请稍候',
+                             'Cancelling the FFmpeg installation, please wait'))
+                return
+            self._install_cancel_event.set()
+            self._write_log(t('已请求取消 FFmpeg 安装，正在终止 winget…',
+                              'Cancellation requested, stopping winget…'))
+            return
         if not self._busy:
             self._warn(t('当前没有正在进行的任务', 'No task is running'))
             return
+        if self._cancelling:
+            # 取消可叠加会让多个 @work 线程重复 cleanup()；只派发一次
+            self._write_log(t('取消进行中，请稍候…',
+                              'Cancellation is already in progress…'))
+            return
+        self._cancelling = True
         self._cancel_requested = True
         self._write_log(t('已请求取消，正在终止 FFmpeg…',
                           'Cancellation requested, stopping FFmpeg…'))
@@ -1113,8 +1293,12 @@ class MediaConverterTUI(App):
         if not self._ensure_idle():
             return
         form = self._collect_form()
+        output_dir, invalid_dir = self._resolve_output_dir(form['output_dir'])
+        if invalid_dir:
+            self._warn(t('输出目录无效，将使用源文件目录',
+                         'Invalid output directory; the source folder will be used'))
         requests, invalid = batch_requests_from_text(
-            text, form['media_type'], form['format'], form['options'], form['output_dir']
+            text, form['media_type'], form['format'], form['options'], output_dir
         )
         for path in invalid:
             self._write_log(t(f'跳过无效路径: {path}', f'Skipped invalid path: {path}'))
@@ -1125,6 +1309,11 @@ class MediaConverterTUI(App):
         self._mode = 'batch'
         self._busy = True
         self._cancel_requested = False
+        self._cancelling = False
+        self._force_quit_at = 0.0
+        # 同 _start_convert：授权放在 UI 线程，避免后台线程 clear 掉取消
+        self.converter.reset_cancellation()
+        self._reset_progress_throttle()
         self._batch_total = len(requests)
         self._batch_done = 0
         self._batch_queue = None
@@ -1133,6 +1322,8 @@ class MediaConverterTUI(App):
         self.query_one('#tabs', TabbedContent).active = 'pane-log'
         self._progress_bar().update(total=self._batch_total, progress=0)
         self._set_text('#phase', phase_label('batch'))
+        self._set_text('#eta', '')
+        self._set_text('#ffmpeg-line', '')
         ensure_tui_log_handler(self._log_handler)
         self._batch_job(requests)
 
@@ -1155,6 +1346,8 @@ class MediaConverterTUI(App):
         """检测黑边并填充裁剪参数（d）"""
         if self._reject_when_modal():
             return
+        if not self._ensure_idle():
+            return
         path = self._input_path()
         if not path or not Path(path).is_file():
             self._warn(t('请先选择一个视频文件', 'Please choose a video file first'))
@@ -1162,7 +1355,7 @@ class MediaConverterTUI(App):
         if media_type_of(path) != 'video':
             self._warn(t('黑边检测仅支持视频文件', 'Crop detection only supports video files'))
             return
-        if not self.converter.ffmpeg_path:
+        if not self._runtime_ready or not self.converter.ffmpeg_path:
             self._warn(t('FFmpeg 尚未就绪，无法检测', 'FFmpeg is not ready yet'))
             return
         self._set_text('#phase', phase_label('crop'))
@@ -1170,17 +1363,22 @@ class MediaConverterTUI(App):
 
     def action_focus_filter(self) -> None:
         """聚焦结果过滤框（f）"""
+        if self._reject_when_modal():
+            return
         self.query_one('#tabs', TabbedContent).active = 'pane-result'
         self.query_one('#filter', Input).focus()
 
     def action_refresh_history(self) -> None:
         """刷新历史记录（r）"""
-        self._load_history_rows()
-        self.notify(t('历史记录已刷新', 'History refreshed'),
-                    title=t('结果', 'Results'))
+        if self._reject_when_modal():
+            return
+        # 读历史文件是磁盘 I/O：后台读取，完成后再回填并通知
+        self._history_job(notify_done=True)
 
     def action_replay_history(self) -> None:
         """把结果表中选中的历史记录还原到左侧表单（Ctrl+R）。"""
+        if self._reject_when_modal():
+            return
         try:
             table = self.query_one('#results', DataTable)
         except NoMatches:
@@ -1200,6 +1398,8 @@ class MediaConverterTUI(App):
 
     def action_toggle_theme(self) -> None:
         """在终端明 / 暗主题之间切换（t），并持久化偏好。"""
+        if self._reject_when_modal():
+            return
         self._theme_name = (
             THEME_LIGHT if self._theme_name == THEME_DARK else THEME_DARK)
         self.theme = self._theme_name
@@ -1225,6 +1425,8 @@ class MediaConverterTUI(App):
 
     def action_toggle_pause(self) -> None:
         """暂停 / 恢复批量队列（z）。"""
+        if self._reject_when_modal():
+            return
         if self._mode != 'batch' or self._batch_queue is None:
             self._warn(t('当前没有可暂停的批量队列',
                          'There is no batch queue to pause'))
@@ -1247,6 +1449,12 @@ class MediaConverterTUI(App):
             return
         self._batch_queue = queue
         self._batch_paused = queue.is_paused() if queue is not None else False
+        # 队列创建前用户已按 x：此时 action_cancel 因为拿不到 _batch_queue
+        # 只调了 converter.cleanup()，队列自身的取消标志还没置位。必须补上，
+        # 否则队列会继续提交任务（converter 虽已拒绝，但状态会被显示成失败）。
+        if self._cancel_requested and queue is not None:
+            queue.cancel()
+            self._batch_paused = False
         self._update_pause_button()
 
     def _update_pause_button(self) -> None:
@@ -1263,13 +1471,21 @@ class MediaConverterTUI(App):
 
     # ---------------- 参数预设 ----------------
 
-    def _refresh_presets(self) -> None:
-        """刷新当前媒体类型的预设下拉框。"""
+    def _refresh_presets(self, *, reload: bool = False) -> None:
+        """刷新当前媒体类型的预设下拉框（默认用内存缓存，不做磁盘 I/O）。
+
+        Args:
+            reload: True 时同步重读预设文件（仅用户保存 / 导入后的显式刷新用）
+        """
+        if reload:
+            self._all_presets = self._load_presets_from_disk()
+            self._presets_loaded = True
         try:
             selector = self.query_one('#preset-scheme', Select)
         except NoMatches:
             return
-        self._preset_choices = preset_store.presets_for(self._media_type)
+        self._preset_choices = preset_store.presets_for(
+            self._media_type, presets=self._all_presets)
         if not self._preset_choices:
             selector.set_options([(t('（暂无预设）', '(no presets)'), '')])
             selector.value = ''
@@ -1282,6 +1498,32 @@ class MediaConverterTUI(App):
             options.append((label, str(index)))
         selector.set_options(options)
         selector.value = '0'
+
+    def _load_presets_from_disk(self) -> List[Dict]:
+        """读取预设文件（阻塞 I/O；只在后台线程或显式 reload 时调用）"""
+        try:
+            return list(preset_store.load_presets())
+        except (OSError, ValueError, TypeError, RecursionError) as exc:
+            logger.warning('读取预设文件失败: %s', exc)
+            return []
+
+    @work(thread=True, exit_on_error=False)
+    def _presets_job(self) -> None:
+        """后台：加载预设文件并回填下拉框（不阻塞启动 / 切换媒体类型）"""
+        presets: Optional[List[Dict]] = None
+        try:
+            presets = self._load_presets_from_disk()
+        except Exception:  # noqa: BLE001 - 后台读失败不能拖垮 TUI
+            logger.error('加载预设工作线程异常', exc_info=True)
+        self._deliver(self._on_presets_loaded, presets)
+
+    def _on_presets_loaded(self, presets: Optional[List[Dict]]) -> None:
+        """预设加载完成（UI 线程）"""
+        if self._shutting_down or not self._mounted or presets is None:
+            return
+        self._all_presets = list(presets)
+        self._presets_loaded = True
+        self._refresh_presets()
 
     def _selected_preset(self) -> Optional[Dict]:
         try:
@@ -1330,7 +1572,7 @@ class MediaConverterTUI(App):
                 self.notify(t('保存预设失败: {error}', 'Failed to save preset: {error}',
                               error=exc), severity='error', title=t('预设', 'Presets'))
                 return
-            self._refresh_presets()
+            self._refresh_presets(reload=True)
             self.notify(t('已保存预设: {name}', 'Preset saved: {name}', name=name),
                         title=t('预设', 'Presets'))
 
@@ -1345,52 +1587,98 @@ class MediaConverterTUI(App):
         )
 
     def _import_presets(self) -> None:
-        def _imported(path: Optional[str]) -> None:
-            if not path:
-                return
-            try:
-                imported, skipped = preset_store.import_presets(Path(path))
-            except (OSError, ValueError) as exc:
-                self.notify(t('导入失败: {error}', 'Import failed: {error}', error=exc),
-                            severity='error', title=t('预设', 'Presets'))
-                return
-            self._refresh_presets()
-            self.notify(t('已导入 {count} 个预设（跳过 {skipped}）',
-                          'Imported {count} presets ({skipped} skipped)',
-                          count=imported, skipped=skipped),
-                        title=t('预设', 'Presets'))
-
+        default_path = str(app_paths.history_dir() / 'presets.json')
         self.push_screen(
             TextPromptModal(
                 t('导入参数预设', 'Import presets'),
                 t('JSON 文件路径', 'JSON file path'),
-                placeholder='presets.json',
+                placeholder=default_path,
+                strip=False,
             ),
-            _imported,
+            self._import_presets_from_path,
         )
 
-    def _export_presets(self) -> None:
-        def _exported(path: Optional[str]) -> None:
-            if not path:
-                return
-            try:
-                target = preset_store.export_presets(Path(path))
-            except OSError as exc:
-                self.notify(t('导出失败: {error}', 'Export failed: {error}', error=exc),
-                            severity='error', title=t('预设', 'Presets'))
-                return
-            self.notify(t('已导出到: {path}', 'Exported to: {path}', path=target),
-                        title=t('预设', 'Presets'))
+    def _import_presets_from_path(self, path: Optional[str]) -> None:
+        """导入预设（UI 线程回调）：先校验源文件存在，再交给 core 合并"""
+        if path is None:
+            return
+        raw = str(path)
+        if not raw.strip():
+            return
+        source = Path(raw)
+        if not source.is_file():
+            self.notify(t('文件不存在: {path}', 'File not found: {path}', path=raw),
+                        severity='error', title=t('预设', 'Presets'))
+            return
+        try:
+            imported, skipped = preset_store.import_presets(source)
+        except (OSError, ValueError) as exc:
+            self.notify(t('导入失败: {error}', 'Import failed: {error}', error=exc),
+                        severity='error', title=t('预设', 'Presets'))
+            return
+        self._refresh_presets(reload=True)
+        self.notify(t('已导入 {count} 个预设（跳过 {skipped}）',
+                      'Imported {count} presets ({skipped} skipped)',
+                      count=imported, skipped=skipped),
+                    title=t('预设', 'Presets'))
 
+    def _export_presets(self) -> None:
+        default_path = str(app_paths.history_dir() / 'presets.json')
         self.push_screen(
             TextPromptModal(
                 t('导出参数预设', 'Export presets'),
                 t('保存到 JSON 文件', 'Save to a JSON file'),
-                placeholder='presets.json',
-                value='presets.json',
+                placeholder=default_path,
+                value=default_path,
+                strip=False,
             ),
-            _exported,
+            self._export_presets_to_prompt,
         )
+
+    def _export_presets_to_prompt(self, path: Optional[str]) -> None:
+        """导出路径确认（UI 线程回调）：校验路径；目标已存在时先弹覆盖确认"""
+        if path is None:
+            return
+        raw = str(path)
+        if not raw.strip():
+            self._warn(t('导出路径不能为空', 'Export path cannot be empty'))
+            return
+        validated = validate_output_path(raw)
+        if validated is None:
+            self._warn(t('导出路径无效: {path}', 'Invalid export path: {path}', path=raw))
+            return
+        target = Path(validated)
+        if target.exists() and target.is_dir():
+            self._warn(t('导出路径是一个目录: {path}',
+                         'Export path is a directory: {path}', path=target))
+            return
+        if target.exists():
+            def _confirmed(confirmed: Optional[bool]) -> None:
+                if confirmed:
+                    self._export_presets_to(target)
+
+            self.push_screen(
+                ConfirmModal(
+                    t('覆盖预设文件', 'Overwrite preset file'),
+                    t('文件已存在，是否覆盖？\n{path}',
+                      'File already exists. Overwrite?\n{path}', path=target),
+                    confirm_label=t('覆盖', 'Overwrite'),
+                ),
+                _confirmed,
+            )
+            return
+        self._export_presets_to(target)
+
+    def _export_presets_to(self, target: Path) -> None:
+        """把预设导出到已确认的目标路径"""
+        try:
+            written = preset_store.export_presets(target)
+        except (OSError, ValueError) as exc:
+            self.notify(t('导出失败: {error}', 'Export failed: {error}', error=exc),
+                        severity='error', title=t('预设', 'Presets'))
+            return
+        self.notify(t('已导出到: {path}', 'Exported to: {path}', path=written),
+                    title=t('预设', 'Presets'))
 
     def _apply_record(self, record: Dict) -> None:
         """把历史 / 预设记录还原到左侧控件（不启动转换）。"""
@@ -1398,18 +1686,14 @@ class MediaConverterTUI(App):
         if media_type not in MEDIA_TYPES:
             fmt = str(record.get('format') or '').lower()
             media_type = media_type_of(f'x.{fmt}') or 'video'
-        try:
-            self.query_one('#media-type', Select).value = media_type
-        except (NoMatches, ValueError):
-            pass
+        # 历史 / 预设里的旧枚举值可能已不在当前选项里：
+        # InvalidSelectValueError 不是 ValueError 子类，必须由 helper 预校验 + 捕获
+        self._set_select_value('#media-type', media_type)
         self._apply_media_type(media_type)
 
         fmt = str(record.get('format') or '').lstrip('.').lower()
         if fmt:
-            try:
-                self.query_one('#format', Select).value = fmt
-            except (NoMatches, ValueError):
-                pass
+            self._set_select_value('#format', fmt)
 
         options = record.get('options')
         if isinstance(options, dict):
@@ -1434,11 +1718,7 @@ class MediaConverterTUI(App):
 
         def set_select(selector: str, value: object) -> None:
             text_value = '' if value is None else str(value)
-            try:
-                select = self.query_one(selector, Select)
-                select.value = text_value
-            except (NoMatches, ValueError):
-                pass
+            self._set_select_value(selector, text_value)
 
         if self._media_type == 'video':
             width = options.get('width')
@@ -1482,7 +1762,9 @@ class MediaConverterTUI(App):
             set_select('#a-audio-bitrate', options.get('audio_bitrate'))
 
     def check_action(self, action: str, parameters: tuple) -> bool:
-        """保留默认行为（真正需要互斥的动作在各自 action_* 里检查模态窗）。"""
+        """模态窗打开时禁用会绕过弹窗的全局动作；其余动作保持默认可用。"""
+        if action in _MODAL_BLOCKED_ACTIONS and self._modal_open():
+            return False
         return True
 
     def _modal_open(self) -> bool:
@@ -1498,39 +1780,67 @@ class MediaConverterTUI(App):
 
     def action_about(self) -> None:
         """打开关于窗（F1）；已有模态窗时不叠加"""
-        if len(self.screen_stack) > 1:
+        if self._modal_open():
             return
         self.push_screen(AboutModal(self._update_settings, self._build_info))
 
     def action_quit(self) -> None:
-        """退出（任务进行中先要求取消，避免遗留 ffmpeg 进程）"""
-        if self._busy:
-            self._warn(t('转换进行中，请先按 x 取消再退出',
-                         'Conversion in progress; press x to cancel before quitting'))
+        """退出（忙碌 / 安装中先要求确认；3 秒内再按一次 q 强制退出，绝不锁死用户）"""
+        if self._modal_open():
+            # 弹窗打开时 q 不退出 App（Esc / 关闭按钮由弹窗自己处理）
             return
-        if self._installing_ffmpeg:
-            # winget 卡死时不能让用户被永久困住：3 秒内再次按 q 强制退出。
+        if self._busy or self._installing_ffmpeg:
             now = time.monotonic()
-            if now - getattr(self, '_force_quit_at', 0.0) <= 3.0:
+            if self._force_quit_at and now - self._force_quit_at <= _FORCE_QUIT_WINDOW:
                 self._force_quit_at = 0.0
-                try:
-                    self.converter.cleanup()
-                except (OSError, RuntimeError):
-                    pass
-                self.exit()
+                self._force_quit()
                 return
             self._force_quit_at = now
-            self._warn(t('FFmpeg 正在安装，再按一次 q 可在 3 秒内强制退出',
-                         'FFmpeg is being installed; press q again within 3s to force quit'))
+            if self._busy:
+                self._warn(t(
+                    '转换进行中，请先按 x 取消再退出；3 秒内再按一次 q 可强制退出',
+                    'Conversion in progress; press x to cancel, or press q again '
+                    'within 3s to force quit'))
+            else:
+                self._warn(t('FFmpeg 正在安装，再按一次 q 可在 3 秒内强制退出',
+                             'FFmpeg is being installed; press q again within 3s to force quit'))
             return
+        self.exit()
+
+    def _force_quit(self) -> None:
+        """强制退出（UI 线程）：置位取消并终止子进程后立即退出界面。
+
+        ``MediaConverter.cleanup()`` 现在只 terminate/kill、不 wait（Popen 由持有
+        它的工作线程 finally 回收），因此这里可以直接在 UI 线程调用；winget
+        安装通过 ``_install_cancel_event`` 让 core.ffmpeg_setup 终止 winget 进程树。
+        强制退出用于「任务卡住 / 完成事件丢失导致 _busy 永久为 True」的兜底，
+        不能再等取消 worker 返回。
+        """
+        self._shutting_down = True
+        self._cancel_requested = True
+        self._cancelling = True
+        self._install_cancel_event.set()
+        if self._mode == 'batch' and self._batch_queue is not None:
+            try:
+                self._batch_queue.cancel()
+            except (OSError, RuntimeError):
+                logger.warning('强制退出时取消批量队列失败', exc_info=True)
+        try:
+            self.converter.cleanup()
+        except (OSError, RuntimeError):
+            logger.warning('强制退出时清理转换器失败', exc_info=True)
         self.exit()
 
     # ---------------- 完成回调（UI 线程） ----------------
 
     def _on_convert_done(self, success: bool, request: ConvertRequest) -> None:
         """单文件转换结束"""
+        # 先补发被节流掉的最后一条进度 / ETA，再落最终状态
+        self._flush_pending_progress()
         self._busy = False
         self._mode = None
+        self._cancelling = False
+        self._force_quit_at = 0.0
         self._set_running(False)
         if success:
             self._progress_bar().update(progress=100)
@@ -1548,12 +1858,12 @@ class MediaConverterTUI(App):
             self._set_text('#phase', phase_label('cancelled'))
             self._append_result(self._now(), Path(request.input_file).name,
                                 str(request.output_format).upper(),
-                                t('✖ 已取消', '✖ Cancelled'))
+                                _symbol('cancel') + t('已取消', 'Cancelled'))
         else:
             self._set_text('#phase', phase_label('failed'))
             self._append_result(self._now(), Path(request.input_file).name,
                                 str(request.output_format).upper(),
-                                t('✖ 失败', '✖ Failed'))
+                                _symbol('fail') + t('失败', 'Failed'))
             self.notify(t('转换失败，详见日志', 'Conversion failed, see the log'),
                         severity='error', title=t('失败', 'Failed'))
         self._cancel_requested = False
@@ -1568,11 +1878,11 @@ class MediaConverterTUI(App):
                 '批量转换中… {done}/{total}', 'Batch converting… {done}/{total}',
                 done=self._batch_done, total=self._batch_total))
         if success is None:
-            status = t('✖ 已取消', '✖ Cancelled')
+            status = _symbol('cancel') + t('已取消', 'Cancelled')
         elif success:
-            status = t('✔ 完成', '✔ Done')
+            status = _symbol('ok') + t('完成', 'Done')
         else:
-            status = t('✖ 失败', '✖ Failed')
+            status = _symbol('fail') + t('失败', 'Failed')
         self._append_result(
             self._now(), Path(input_file).name, '',
             status,
@@ -1580,9 +1890,12 @@ class MediaConverterTUI(App):
 
     def _on_batch_all_done(self, success_count: int, total: int) -> None:
         """批量任务全部结束"""
+        self._flush_pending_progress()
         cancelled = self._cancel_requested
         self._busy = False
         self._mode = None
+        self._cancelling = False
+        self._force_quit_at = 0.0
         self._batch_queue = None
         self._batch_paused = False
         self._set_running(False)
@@ -1611,6 +1924,7 @@ class MediaConverterTUI(App):
     def _on_probe_done(self, path: str, info: Dict) -> None:
         """文件信息读取完成"""
         if str(path) != self._input_path():
+            self._restore_idle_phase()
             return
         if not info.get('valid'):
             reason = info.get('reason')
@@ -1620,7 +1934,7 @@ class MediaConverterTUI(App):
                 'not-ready': t('FFmpeg 尚未就绪，请稍候再试', 'FFmpeg is not ready yet, please retry'),
                 'probe-failed': t('无法读取媒体信息', 'Cannot read media info'),
             }.get(str(reason), t('无法读取媒体信息', 'Cannot read media info'))
-            self._set_text('#file-info', f'✖ {message}')
+            self._set_text('#file-info', f'{_symbol("fail")}{message}')
             self._set_text('#phase', message)
             self.notify(message, severity='error', title=t('读取失败', 'Read failed'))
             return
@@ -1631,9 +1945,13 @@ class MediaConverterTUI(App):
             self._apply_media_type(detected)
         self._set_text('#phase', t('已读取: {name}', 'Loaded: {name}', name=Path(path).name))
 
-    def _on_crop_detected(self, result: Optional[Dict]) -> None:
-        """黑边检测完成：填充裁剪输入框"""
+    def _on_crop_detected(self, path: str, result: Optional[Dict]) -> None:
+        """黑边检测完成：填充裁剪输入框（陈旧结果按输入路径丢弃）"""
+        if str(path) != self._input_path():
+            self._restore_idle_phase()
+            return
         if not result:
+            self._restore_idle_phase()
             self.notify(t('未检测到黑边或检测失败', 'No crop area detected (or detection failed)'),
                         severity='warning', title=t('检测', 'Detect'))
             return
@@ -1646,14 +1964,19 @@ class MediaConverterTUI(App):
                                    w=result.get('w'), h=result.get('h'),
                                    x=result.get('x'), y=result.get('y')))
 
+    def _restore_idle_phase(self) -> None:
+        """陈旧探测 / 黑边结果被丢弃后，把「正在读取 / 检测」阶段文案复位为就绪"""
+        if self._runtime_ready and not self._busy and not self._installing_ffmpeg:
+            self._set_text('#phase', phase_label('idle'))
+
     # ---------------- 控件事件 ----------------
 
     def on_select_changed(self, event: Select.Changed) -> None:
         """下拉框变化：媒体类型切换 / 自定义分辨率显隐"""
         select_id = event.select.id
         if select_id == 'media-type':
+            # _apply_media_type 内部已经刷新预设，这里不再重复读一次预设
             self._apply_media_type(str(event.value))
-            self._refresh_presets()
         elif select_id == 'resolution':
             custom = str(event.value) == 'custom'
             self._set_display('#size-row', custom)
@@ -1663,15 +1986,21 @@ class MediaConverterTUI(App):
         if event.input.id == 'input-file':
             self.action_probe()
         elif event.input.id == 'filter':
+            self._cancel_filter_timer()
             self._render_results()
 
     def on_input_changed(self, event: Input.Changed) -> None:
-        """过滤框实时过滤结果表"""
+        """过滤框实时过滤结果表（去抖：连续按键只在停顿后重绘一次）"""
         if event.input.id == 'filter':
-            self._render_results()
+            self._cancel_filter_timer()
+            self._filter_timer = self.set_timer(
+                _FILTER_DEBOUNCE_SECONDS, self._render_results)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """按钮 → 对应动作"""
+        if self._modal_open():
+            # 弹窗按钮会冒泡到 App：不拦截会与 App 的按钮映射双触发
+            return
         mapping = {
             'btn-convert': self.action_convert,
             'btn-cancel': self.action_cancel,
@@ -1688,6 +2017,7 @@ class MediaConverterTUI(App):
         }
         action = mapping.get(event.button.id or '')
         if action is not None:
+            event.stop()
             action()
 
     # ---------------- 界面状态辅助 ----------------
@@ -1715,8 +2045,11 @@ class MediaConverterTUI(App):
         preferred = previous if previous in formats else formats[0]
         try:
             fmt_select.value = preferred
-        except (ValueError, LookupError):
-            fmt_select.value = formats[0]
+        except (InvalidSelectValueError, ValueError, LookupError):
+            try:
+                fmt_select.value = formats[0]
+            except (InvalidSelectValueError, ValueError, LookupError):
+                logger.debug('无法设置输出格式下拉框')
         self._refresh_presets()
 
     def _set_running(self, running: bool) -> None:
@@ -1773,10 +2106,11 @@ class MediaConverterTUI(App):
         if not form['format']:
             self._warn(t('请先选择输出格式', 'Please choose an output format first'))
             return None
-        if not is_output_dir_valid(ConvertRequest(
-            input_file=path, media_type=str(form['media_type']),
-            output_format=str(form['format']), output_dir=str(form['output_dir']),
-        )):
+        # 在构建请求前就用 core.validators 校验并回退：非法目录（.. / UNC /
+        # 保留设备名）不进入请求与 opts.output_dir，保证「将使用源文件目录」的
+        # 提示与实际输出位置一致（以前只提示不校验，converter 直接失败）。
+        output_dir, invalid_dir = self._resolve_output_dir(form['output_dir'])
+        if invalid_dir:
             self._warn(t('输出目录无效，将使用源文件目录',
                          'Invalid output directory; the source folder will be used'))
         return ConvertRequest(
@@ -1784,9 +2118,23 @@ class MediaConverterTUI(App):
             media_type=str(form['media_type']),
             output_format=str(form['format']),
             options=dict(form['options']),
-            output_dir=str(form['output_dir']),
+            output_dir=output_dir,
             suffix='converted',
         )
+
+    @staticmethod
+    def _resolve_output_dir(raw: object) -> Tuple[str, bool]:
+        """校验输出目录：返回 ``(规范化目录或空串, 是否填写了非法目录)``。
+
+        空值表示「与源文件同目录」，合法；非法目录回退为空串（源目录）。
+        """
+        text = '' if raw is None else str(raw)
+        if not text.strip():
+            return '', False
+        validated = validate_output_dir(text)
+        if validated is None:
+            return '', True
+        return validated, False
 
     def _collect_form(self) -> Dict:
         """
@@ -1799,7 +2147,8 @@ class MediaConverterTUI(App):
             'media_type': self._media_type,
             'format': self._select_value('#format'),
             'input_file': self._input_path(),
-            'output_dir': self._text_value('#output-dir'),
+            # 路径不 strip：合法目录名可能以空格开头 / 结尾
+            'output_dir': self._text_value('#output-dir', strip=False),
             'options': self._collect_options(),
         }
 
@@ -1851,9 +2200,16 @@ class MediaConverterTUI(App):
     # ---------------- 结果表 ----------------
 
     def _load_history_rows(self) -> None:
-        """把转换历史读入结果表（启动与 r 时调用）"""
-        rows: List[Tuple[str, str, str, str]] = []
+        """同步读取历史并回填结果表（启动回填 / 测试 / 复位用）。"""
         records = history_rows(self.converter)
+        rows, records = self._build_history_rows(records)
+        self._apply_history_rows(rows, records)
+
+    @staticmethod
+    def _build_history_rows(
+            records: List[Dict]) -> Tuple[List[Tuple[str, str, str, str]], List[Dict]]:
+        """把历史记录转成结果表行与行→记录映射（纯函数，可在后台线程调用）"""
+        rows: List[Tuple[str, str, str, str]] = []
         for record in records:
             file_path = str(record.get('file') or '')
             output = str(record.get('output') or '')
@@ -1863,9 +2219,35 @@ class MediaConverterTUI(App):
                 str(record.get('format') or '').upper(),
                 Path(output).name if output else '',
             ))
-        self._rows = rows
+        return rows, list(records)
+
+    def _apply_history_rows(self, rows: List[Tuple[str, str, str, str]],
+                            records: List[Dict]) -> None:
+        """把后台读好的历史行落到结果表（UI 线程）"""
+        self._rows = list(rows)
         self._row_records = list(records)
         self._render_results()
+
+    @work(thread=True, exit_on_error=False)
+    def _history_job(self, notify_done: bool = False) -> None:
+        """后台：读取历史记录并回填结果表（不阻塞启动 / 刷新）"""
+        try:
+            records = history_rows(self.converter)
+            rows, records = self._build_history_rows(records)
+        except Exception:  # noqa: BLE001 - 后台读失败不能拖垮 TUI
+            logger.error('读取历史记录工作线程异常', exc_info=True)
+            return
+        self._deliver(self._on_history_loaded, rows, records, notify_done)
+
+    def _on_history_loaded(self, rows: List[Tuple[str, str, str, str]],
+                           records: List[Dict], notify_done: bool) -> None:
+        """历史读取完成（UI 线程）"""
+        if self._shutting_down or not self._mounted:
+            return
+        self._apply_history_rows(rows, records)
+        if notify_done:
+            self.notify(t('历史记录已刷新', 'History refreshed'),
+                        title=t('结果', 'Results'))
 
     def _append_result(self, *cells: str) -> None:
         """插入一条实时结果（置顶）；无过滤词时增量插入，避免每行全表重绘。"""
@@ -1874,6 +2256,12 @@ class MediaConverterTUI(App):
             return
         self._rows.insert(0, row)  # type: ignore[arg-type]
         self._row_records.insert(0, None)
+        # 结果表上限：长会话 / 大批量只保留最近 _RESULT_ROW_LIMIT 行
+        if len(self._rows) > _RESULT_ROW_LIMIT:
+            del self._rows[_RESULT_ROW_LIMIT:]
+            del self._row_records[_RESULT_ROW_LIMIT:]
+            self._render_results()
+            return
         try:
             filter_text = self.query_one('#filter', Input).value.strip()
             table = self.query_one('#results', DataTable)
@@ -1882,6 +2270,8 @@ class MediaConverterTUI(App):
         if filter_text:
             self._render_results()
             return
+        # 当前 Textual 的 DataTable.add_row 不接受 index 参数：尝试置顶插入
+        # 失败就回退全表重绘；行数已被上限约束，重绘成本有界。
         try:
             table.add_row(*row, index=0)
         except (TypeError, AttributeError):
@@ -1891,6 +2281,7 @@ class MediaConverterTUI(App):
 
     def _render_results(self) -> None:
         """按过滤词重绘结果表，并记录每一行对应的历史记录。"""
+        self._cancel_filter_timer()
         try:
             table = self.query_one('#results', DataTable)
             filter_text = self.query_one('#filter', Input).value.strip().lower()
@@ -1905,26 +2296,39 @@ class MediaConverterTUI(App):
             record = self._row_records[index] if index < len(self._row_records) else None
             self._visible_records.append(record)
 
+    def _cancel_filter_timer(self) -> None:
+        """取消尚未触发的过滤去抖计时器"""
+        timer = self._filter_timer
+        self._filter_timer = None
+        if timer is None:
+            return
+        try:
+            timer.stop()
+        except (AttributeError, RuntimeError):
+            pass
+
     # ---------------- 小工具 ----------------
 
     def _input_path(self) -> str:
-        """当前输入文件路径"""
-        return self._text_value('#input-file')
+        """当前输入文件路径（不 strip：合法路径可能带首尾空格）"""
+        return self._text_value('#input-file', strip=False)
 
-    def _text_value(self, selector: str) -> str:
+    def _text_value(self, selector: str, *, strip: bool = True) -> str:
         """
         读取 Input 的值（不存在时返回空串）
 
         Args:
             selector: CSS 选择器
+            strip: 是否去掉首尾空白；路径字段传 False，保留原样路径
 
         Returns:
-            str: 去空白后的值
+            str: 控件值
         """
         try:
-            return self.query_one(selector, Input).value.strip()
+            value = self.query_one(selector, Input).value
         except NoMatches:
             return ''
+        return value.strip() if strip else value
 
     def _select_value(self, selector: str) -> str:
         """
@@ -1941,6 +2345,32 @@ class MediaConverterTUI(App):
         except NoMatches:
             return ''
         return value if isinstance(value, str) else ''
+
+    def _set_select_value(self, selector: str, value: object) -> bool:
+        """
+        安全设置 Select 值：不在选项内的旧值直接忽略（不抛未捕获异常）
+
+        Textual 对未知值抛 ``InvalidSelectValueError``（不是 ``ValueError``
+        子类）；历史 / 预设回放可能带来旧枚举，不能让它打崩界面。
+
+        Args:
+            selector: CSS 选择器
+            value: 目标取值
+
+        Returns:
+            bool: True 表示已设置成功
+        """
+        text_value = '' if value is None else str(value)
+        try:
+            select = self.query_one(selector, Select)
+        except NoMatches:
+            return False
+        try:
+            select.value = text_value
+        except (InvalidSelectValueError, ValueError, LookupError):
+            logger.debug('Select %s 不接受历史值: %s', selector, text_value)
+            return False
+        return True
 
     def _switch_value(self, selector: str) -> bool:
         """
@@ -2102,4 +2532,3 @@ class MediaConverterTUI(App):
         """当前时间字符串（结果表用）"""
         from datetime import datetime
         return datetime.now().strftime('%H:%M:%S')
-

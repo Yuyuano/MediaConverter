@@ -26,6 +26,11 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# 最小权限：CI 只需要读取仓库内容；fork PR 的 GITHUB_TOKEN 也只读。
+# 与 release.yml / docs.yml 保持一致，不要退回仓库默认权限。
+permissions:
+  contents: read
+
 env:
   # Windows runner 默认控制台编码是 cp1252，中文日志（含断言信息）会因编码报错；
   # Linux / macOS 统一设成 UTF-8，避免 LANG=C 时打印中文断言信息触发 UnicodeEncodeError。
@@ -59,12 +64,15 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements.lock
 
       - name: 安装 ruff
         # 从 requirements-dev.txt 装（锁版本），避免 ruff 规则集漂移导致本地/CI 结果不一致
+        # --require-hashes：按 requirements.lock 校验每个包的 SHA256（含传递依赖），
+        # 防止 PyPI 上游被投毒 / 依赖漂移。不升级 pip：runner 自带 pip 已满足要求，
+        # 裸升级 pip 会让构建工具自身成为浮动版本。
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
 
       - name: ruff check（语法错误 / 未定义名称）
         run: ruff check .
@@ -92,6 +100,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements.lock
 
       - name: 安装 Linux 无头 GUI 依赖
         # PyQt6 的 offscreen 平台插件仍依赖这几套系统库；缺 libGL/libEGL 时
@@ -116,8 +125,7 @@ jobs:
 
       - name: 安装依赖
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
 
       - name: 单元测试（core / GUI / TUI / 打包脚本）
         run: python -m unittest discover tests -v
@@ -125,16 +133,10 @@ jobs:
       - name: 打包参数自检（dry-run，不实际打包）
         run: python build.py --ui both --variant both --dry-run
 
-      - name: 上传失败时的运行日志
-        if: failure()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
-        with:
-          name: ci-logs-${{ matrix.os }}-${{ github.run_id }}
-          path: |
-            history/*.log
-            history/*.json
-          if-no-files-found: ignore
-          retention-days: 7
+      # 失败时的诊断信息直接看 job 日志（unittest -v 的完整输出都在里面）。
+      # 不再上传 history/ 下的日志与 JSON：history.json 含本机绝对路径与媒体文件名，
+      # converter.log 含硬件 / 路径细节，artifact 对 fork PR 可见，属于隐私泄露面
+      # （见审查报告 P1 构建 #7）。如确需日志，只能上传脱敏后的副本。
 
   # ---------------------------------------------------------------------------
   # 打包自检（仅在 main push 上跑）：验证三平台 PyInstaller 链路仍然可用
@@ -170,6 +172,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements.lock
 
       - name: 安装 Linux 无头 GUI 依赖
         if: runner.os == 'Linux'
@@ -192,8 +195,7 @@ jobs:
 
       - name: 安装依赖
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
 
       # ---------------- Windows ----------------
       - name: 打包 GUI + TUI 的 Slim 版（Windows）
@@ -246,31 +248,12 @@ jobs:
         shell: bash
         run: python packaging/gen_icon.py
 
-      - name: 下载 appimagetool（Linux）
-        # GitHub 托管 runner 默认没有 appimagetool：下载官方 continuous 版（含 x86_64 运行时），
-        # 交给 build_appimage.sh 的 APPIMAGETOOL / APPIMAGETOOL_EXTRACT 使用。
+      - name: 下载并校验 appimagetool + runtime（Linux）
+        # 固定 release 版本 + SHA256（常量在 packaging/linux/fetch_appimagetool.py）：
+        # 不再使用上游 continuous / latest 标签；工具本体与内嵌 runtime 都必须校验通过。
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p tmp/appimage-tools
-          urls=(
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-            "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
-          )
-          ok=0
-          for url in "${urls[@]}"; do
-            echo "下载 appimagetool: $url"
-            if curl -fL --retry 3 --retry-delay 2 -o tmp/appimage-tools/appimagetool.AppImage "$url"; then
-              ok=1
-              break
-            fi
-          done
-          if [ "$ok" -ne 1 ]; then
-            echo "::error::appimagetool 下载失败（两个官方源都不可用）"
-            exit 1
-          fi
-          chmod +x tmp/appimage-tools/appimagetool.AppImage
+        run: python packaging/linux/fetch_appimagetool.py --dest tmp/appimage-tools
 
       - name: 构建 AppImage（Linux）
         if: runner.os == 'Linux'
@@ -278,8 +261,11 @@ jobs:
         env:
           # build_appimage.sh：APPIMAGETOOL 指定工具本体，APPIMAGETOOL_EXTRACT=1 让
           # 它加 --appimage-extract-and-run（runner 上没有 FUSE，无法直接执行 AppImage）
+          # APPIMAGETOOL_RUNTIME 传入已校验的固定 runtime，避免 appimagetool 构建时
+          # 自行下载 type2-runtime 的 latest。
           APPIMAGETOOL: ${{ github.workspace }}/tmp/appimage-tools/appimagetool.AppImage
           APPIMAGETOOL_EXTRACT: '1'
+          APPIMAGETOOL_RUNTIME: ${{ github.workspace }}/tmp/appimage-tools/runtime
         run: bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
 
       - name: 上传打包产物（Linux）

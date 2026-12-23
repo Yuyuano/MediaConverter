@@ -23,9 +23,12 @@
 import json
 import logging
 import os
+import queue
 import shutil
 import subprocess
 import sys
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
@@ -53,17 +56,35 @@ WINGET_PACKAGE_ID = 'Gyan.FFmpeg'
 WINGET_INSTALL_TIMEOUT = 1800
 
 # winget 安装完成前本进程的 PATH 不会更新；需直接探测这些目录
-# （仅 Windows 有意义；其它平台保持空序列，避免拼出相对路径噪音）
-if pc.IS_WINDOWS:
-    WINGET_LINK_DIRS = (
-        Path(os.environ.get('LOCALAPPDATA', '')) / 'Microsoft' / 'WinGet' / 'Links',
-        Path(os.environ.get('ProgramFiles', 'C:/Program Files')) / 'WinGet' / 'Links',
-    )
-    WINGET_PACKAGE_DIR = (Path(os.environ.get('LOCALAPPDATA', ''))
-                          / 'Microsoft' / 'WinGet' / 'Packages')
-else:
-    WINGET_LINK_DIRS = ()
-    WINGET_PACKAGE_DIR = None
+# （仅 Windows 有意义；环境变量缺失时返回空，绝不把空字符串拼成相对路径）
+def _localappdata_dir() -> Optional[Path]:
+    """``%LOCALAPPDATA%`` 对应的绝对目录；缺失 / 为空时返回 None（不拼相对路径）。"""
+    raw = os.environ.get('LOCALAPPDATA', '').strip()
+    return Path(raw) if raw else None
+
+
+def winget_link_dirs() -> List[Path]:
+    """winget 的 Links 目录候选（仅 Windows 有意义；缺失环境变量时跳过）。"""
+    if not pc.IS_WINDOWS:
+        return []
+    dirs: List[Path] = []
+    local = _localappdata_dir()
+    if local is not None:
+        dirs.append(local / 'Microsoft' / 'WinGet' / 'Links')
+    program_files = os.environ.get('ProgramFiles', '').strip()
+    if program_files:
+        dirs.append(Path(program_files) / 'WinGet' / 'Links')
+    return dirs
+
+
+def winget_package_dir() -> Optional[Path]:
+    """winget 包目录（``%LOCALAPPDATA%\\Microsoft\\WinGet\\Packages``）；缺失返回 None。"""
+    if not pc.IS_WINDOWS:
+        return None
+    local = _localappdata_dir()
+    if local is None:
+        return None
+    return local / 'Microsoft' / 'WinGet' / 'Packages'
 
 
 def _is_ffmpeg_file(path: Path) -> bool:
@@ -147,13 +168,17 @@ def system_candidates() -> List[str]:
 
     # WinGet：各版本包目录（只建包目录、没有 Links 时也能立刻找到）
     try:
-        if WINGET_PACKAGE_DIR is not None and WINGET_PACKAGE_DIR.is_dir():
+        package_dir = winget_package_dir()
+        if package_dir is not None and package_dir.is_dir():
             for pattern in ('*/ffmpeg*/bin/' + FFMPEG_EXE, '*/*/bin/' + FFMPEG_EXE):
-                candidates.extend(str(p) for p in WINGET_PACKAGE_DIR.glob(pattern))
+                candidates.extend(str(p) for p in package_dir.glob(pattern))
     except OSError:
         pass
 
     # 去重并保持顺序（Windows 大小写不敏感，POSIX 保持原样比较）
+    # 先过滤相对路径：LOCALAPPDATA 等环境变量为空时，Path('') 拼接或相对 PATH
+    # 项会相对进程 CWD 解析（从下载目录启动时可能命中任意同名文件）。
+    candidates = [candidate for candidate in candidates if os.path.isabs(candidate)]
     seen = set()
     unique: List[str] = []
     for candidate in candidates:
@@ -282,7 +307,59 @@ def winget_available() -> bool:
     """
     if not pc.IS_WINDOWS:
         return False
-    return shutil.which('winget') is not None
+    return winget_executable() is not None
+
+
+def _winget_absolute_candidates() -> List[Path]:
+    """系统管理的 winget 可执行文件候选（优先于 PATH 解析）。"""
+    candidates: List[Path] = []
+    local = _localappdata_dir()
+    if local is not None:
+        candidates.append(local / 'Microsoft' / 'WindowsApps' / 'winget.exe')
+    program_files = os.environ.get('ProgramFiles', '').strip()
+    if program_files:
+        candidates.append(Path(program_files) / 'WindowsApps' / 'winget.exe')
+    return candidates
+
+
+def _is_managed_winget_path(path: str) -> bool:
+    """PATH 回退得到的 winget 是否位于系统管理的 WindowsApps / WinGet 目录。
+
+    只接受 ``...\\WindowsApps\\...`` 或 ``...\\WinGet\\Links\\...``，防止被污染的
+    PATH 把任意目录里的同名 ``winget.exe`` 当成包管理器执行（PATH 劫持）。
+    """
+    try:
+        parts = [part.lower() for part in Path(path).resolve().parts]
+    except OSError:
+        parts = [part.lower() for part in Path(path).parts]
+    if 'windowsapps' in parts:
+        return True
+    return any(
+        part == 'winget' and index + 1 < len(parts) and parts[index + 1] == 'links'
+        for index, part in enumerate(parts))
+
+
+def winget_executable() -> Optional[str]:
+    """解析 winget 可执行文件：优先 ``WindowsApps\\winget.exe`` 绝对路径，再 PATH。
+
+    PATH 回退只接受系统管理的 ``WindowsApps`` / ``WinGet\\Links`` 路径；
+    其它位置的同名可执行文件一律忽略并记警告（防 PATH 劫持）。
+
+    Returns:
+        Optional[str]: winget 路径；不可用 / 不受信任时返回 None
+    """
+    if not pc.IS_WINDOWS:
+        return None
+    for candidate in _winget_absolute_candidates():
+        if _is_ffmpeg_file(candidate):
+            return str(candidate)
+    found = shutil.which('winget') or shutil.which('winget.exe')
+    if not found:
+        return None
+    if _is_managed_winget_path(found):
+        return found
+    logger.warning("忽略不受信任的 winget 路径（不在 WindowsApps / WinGet 目录）: %s", found)
+    return None
 
 
 def install_supported() -> bool:
@@ -336,20 +413,26 @@ def install_hint(language: Optional[str] = None) -> str:
     return pc.ffmpeg_install_hint(language or pc.user_language())
 
 
-def winget_install_command() -> List[str]:
+def winget_install_command(executable: Optional[str] = None) -> List[str]:
     """
     生成 winget 安装 FFmpeg 的命令行
 
     ``--accept-package-agreements/--accept-source-agreements`` 用于非交互
-    安装；``--silent`` 减少进度输出对日志面板的干扰。
+    安装；``--silent`` 减少进度输出对日志面板的干扰；``--source winget`` 固定
+    只用官方 winget 源（避免已添加的第三方源提供同名包）。
+
+    Args:
+        executable: winget 可执行文件路径；缺省用裸名 ``winget``（展示 / 测试用；
+            实际安装走 :func:`winget_executable` 解析出的绝对路径）
 
     Returns:
         List[str]: 命令参数
     """
     return [
-        'winget', 'install',
+        str(executable or 'winget'), 'install',
         '--id', WINGET_PACKAGE_ID,
         '--exact',
+        '--source', 'winget',
         '--accept-package-agreements',
         '--accept-source-agreements',
         '--silent',
@@ -357,19 +440,73 @@ def winget_install_command() -> List[str]:
     ]
 
 
+def _taskkill_executable() -> Optional[str]:
+    """定位系统 taskkill（绝对路径优先；找不到返回 None）。"""
+    for env_name in ('SystemRoot', 'WINDIR'):
+        root = os.environ.get(env_name, '').strip()
+        if root:
+            candidate = Path(root) / 'System32' / 'taskkill.exe'
+            try:
+                if candidate.is_file():
+                    return str(candidate)
+            except OSError:
+                continue
+    try:
+        found = shutil.which('taskkill.exe') or shutil.which('taskkill')
+    except OSError:
+        return None
+    if found and Path(found).is_absolute():
+        return found
+    return None
+
+
+def _terminate_process_tree(process) -> None:
+    """终止 winget 及其拉起的子进程（如 msiexec）；失败回退到 kill 直接子进程。"""
+    if process is None:
+        return
+    pid = getattr(process, 'pid', None)
+    if pc.IS_WINDOWS and isinstance(pid, int) and pid > 0:
+        taskkill = _taskkill_executable()
+        if taskkill:
+            try:
+                subprocess.run(
+                    [taskkill, '/PID', str(pid), '/T', '/F'],
+                    capture_output=True, text=True, timeout=15,
+                    **pc.no_window_kwargs())
+                return
+            except (OSError, subprocess.SubprocessError) as exc:
+                logger.debug("taskkill 终止 winget 进程树失败: %s", exc)
+    try:
+        process.kill()
+    except (OSError, ValueError):
+        pass
+
+
+def _winget_launch_kwargs() -> Dict[str, object]:
+    """启动 winget 的 Popen 关键字：无窗口 + 新进程组（便于整棵树收尸）。"""
+    kwargs: Dict[str, object] = dict(pc.no_window_kwargs())
+    if pc.IS_WINDOWS:
+        flags = int(kwargs.get('creationflags', 0) or 0)
+        kwargs['creationflags'] = flags | int(
+            getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0))
+    return kwargs
+
+
 def install_ffmpeg_via_winget(
     on_log: Optional[Callable[[str], None]] = None,
     timeout: int = WINGET_INSTALL_TIMEOUT,
+    cancel: Optional[threading.Event] = None,
 ) -> bool:
     """
     通过 winget 安装 FFmpeg（阻塞，必须在后台线程调用）
 
     Args:
         on_log: 日志行回调（可选），用于把 winget 输出送到 UI 日志面板
-        timeout: 超时秒数
+        timeout: 超时秒数（覆盖整个安装过程，含输出读取；超时后收割进程树）
+        cancel: 取消事件；置位后终止 winget 并返回 False
 
     Returns:
-        bool: winget 返回码为 0 视为成功（安装后仍需重新探测路径）
+        bool: winget 返回码为 0 **且** 能重新探测到 FFmpeg 才视为成功
     """
     def log(message: str) -> None:
         """转发一行日志"""
@@ -384,7 +521,11 @@ def install_ffmpeg_via_winget(
         log('未找到 winget，无法自动安装 FFmpeg')
         return False
 
-    command = winget_install_command()
+    executable = winget_executable()
+    if not executable:
+        log('未找到可用的 winget 可执行文件，无法自动安装 FFmpeg')
+        return False
+    command = winget_install_command(executable)
     log('执行: ' + ' '.join(command))
     try:
         process = subprocess.Popen(
@@ -395,36 +536,114 @@ def install_ffmpeg_via_winget(
             text=True,
             encoding='utf-8',
             errors='replace',
-            **pc.no_window_kwargs(),
+            **_winget_launch_kwargs(),
         )
     except (OSError, ValueError) as exc:
         log(f'启动 winget 失败: {exc}')
         return False
 
-    try:
-        if process.stdout is not None:
-            for line in process.stdout:
-                text = line.strip()
-                if text:
-                    log(text)
-        returncode = process.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        log(f'winget 安装超时（{timeout}s），已终止')
-        process.kill()
-        try:
-            process.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            pass
-        return False
-    except OSError as exc:
-        log(f'读取 winget 输出失败: {exc}')
-        return False
+    # 输出由独立线程读入队列：主线程用带超时的 queue.get 轮询，这样「读管道阻塞」
+    # 不会再让 timeout 失效；队列里收到 None 表示输出结束。
+    lines: "queue.Queue[Optional[str]]" = queue.Queue()
 
-    if returncode == 0:
-        log('winget 安装完成')
-        return True
-    log(f'winget 返回码 {returncode}，安装失败')
-    return False
+    def _pump() -> None:
+        try:
+            stream = process.stdout
+            if stream is not None:
+                for line in stream:
+                    lines.put(line)
+        except (OSError, ValueError) as exc:
+            logger.debug("读取 winget 输出失败: %s", exc)
+        finally:
+            lines.put(None)
+
+    reader = threading.Thread(target=_pump, name='winget-output', daemon=True)
+    reader.start()
+
+    deadline = time.monotonic() + max(0.0, float(timeout))
+    returncode: Optional[int] = None
+    cancelled = False
+    timed_out = False
+    try:
+        while True:
+            if cancel is not None and cancel.is_set():
+                cancelled = True
+                log('已请求取消 winget 安装，正在终止进程树')
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+            try:
+                line = lines.get(timeout=min(0.2, remaining))
+            except queue.Empty:
+                continue
+            if line is None:
+                break
+            text = line.strip()
+            if text:
+                log(text)
+        if cancelled or timed_out:
+            _terminate_process_tree(process)
+            try:
+                returncode = process.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                returncode = None
+        else:
+            try:
+                returncode = process.wait(timeout=max(1.0, deadline - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                _terminate_process_tree(process)
+                try:
+                    returncode = process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    returncode = None
+            except OSError as exc:
+                log(f'等待 winget 结束失败: {exc}')
+                _terminate_process_tree(process)
+                returncode = None
+    finally:
+        # 失败 / 异常路径也收割进程树，绝不留孤儿 msiexec
+        try:
+            if process.poll() is None:
+                _terminate_process_tree(process)
+                try:
+                    process.wait(timeout=5)
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+        except (OSError, ValueError):
+            pass
+        # 关闭管道，唤醒可能仍在阻塞读取的输出线程
+        stream = getattr(process, 'stdout', None)
+        if stream is not None and hasattr(stream, 'close'):
+            try:
+                stream.close()
+            except (OSError, ValueError):
+                pass
+        reader.join(timeout=1.0)
+
+    if cancelled:
+        log('已取消 winget 安装')
+        return False
+    if timed_out:
+        log(f'winget 安装超时（{timeout}s），已终止并清理进程树')
+        return False
+    if returncode != 0:
+        log(f'winget 返回码 {returncode}，安装失败')
+        return False
+    log('winget 安装完成，正在复核 FFmpeg 是否可用')
+    try:
+        detected = detect_ffmpeg()
+    except OSError as exc:
+        log(f'复核 FFmpeg 探测失败: {exc}')
+        return False
+    path = detected.get('path') if isinstance(detected, dict) else None
+    if not path:
+        log('winget 返回成功但未探测到 FFmpeg，请重启程序或手动设置 FFMPEG_PATH')
+        return False
+    log(f'FFmpeg 已就绪: {path}')
+    return True
 
 
 def state_file() -> Path:

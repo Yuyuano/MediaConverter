@@ -125,13 +125,11 @@ class TestSystemLanguageDetection(unittest.TestCase):
         with patch('core.platform_compat.user_language', return_value='en'):
             self.assertEqual(i18n.configure_language(None), 'en')
 
-    def test_windows_api_helper_tolerates_missing_windll(self):
-        """ctypes 局部 import：缺 windll（非 Windows）时返回 None 而不是崩溃"""
-        with patch('ctypes.windll', create=True) as windll:
-            windll.kernel32.GetUserDefaultUILanguage.side_effect = AttributeError('nope')
-            self.assertIsNone(i18n._detect_windows_language())
+    def test_dead_windows_api_helper_removed(self):
+        """死代码清理：Windows 语言探测只保留 platform_compat.user_language 一条路径"""
+        self.assertFalse(hasattr(i18n, '_detect_windows_language'))
 
-    # 说明：「ctypes 只在函数内 import」与「语言探测走 platform_compat.user_language」两条
+    # 说明：「ctypes 不在模块顶层 import」与「语言探测走 platform_compat.user_language」两条
     # 静态契约已由 tests/test_tui_layers.py 的 test_i18n_ctypes_is_local_import /
     # test_i18n_uses_platform_language_helper 用 AST 断言覆盖（比字符串切分更可靠），
     # 此处不再重复实现，避免同一约束两处维护、两处漂移。

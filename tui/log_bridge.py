@@ -19,9 +19,15 @@ TUI 运行在 Textual 的交替屏幕缓冲区里，任何写往终端 stdout/st
 
 日志本身通过 :class:`TUILogHandler` 投递到界面日志面板，因此静音控制台
 不会丢失日志。
+
+日志级别与 GUI 入口 ``main.py`` 对齐：root 默认 ``INFO``，仅
+``MEDIACONVERTER_DEBUG=1``（精确值）时降到 ``DEBUG``；文件 handler 跟随
+root 级别（``NOTSET``），控制台 handler 级别由 :func:`install_tui_logging`
+的 ``level`` 参数控制（默认 ``INFO``）。
 """
 
 import logging
+import os
 import sys
 import threading
 from logging.handlers import RotatingFileHandler
@@ -31,6 +37,9 @@ from typing import Callable, Dict, Iterator, List, Optional, Tuple
 # 应用自身的 logger 前缀：兜底静音与面板桥接只作用于这些 logger，
 # 不干扰第三方库自己的日志配置
 APP_LOGGER_PREFIXES = ('MediaConverter', 'core', 'gui', 'tui')
+
+#: 日志级别环境变量：仅精确值 ``'1'`` 时使用 DEBUG，其余一律 INFO（与 main.py 一致）
+DEBUG_ENV = 'MEDIACONVERTER_DEBUG'
 
 # 面板日志格式：TUI 里时间比日期有用
 PANEL_FORMAT = '%(asctime)s [%(levelname)s] %(message)s'
@@ -170,6 +179,18 @@ def iter_app_loggers() -> Iterator[logging.Logger]:
             yield logging.getLogger(name)
 
 
+def root_log_level() -> int:
+    """
+    root logger 级别：默认 ``INFO``，仅 ``MEDIACONVERTER_DEBUG=1`` 时 ``DEBUG``
+
+    与 GUI 入口 ``main.py::_root_log_level`` 保持同一语义（只认精确值 ``'1'``）。
+
+    Returns:
+        int: ``logging.DEBUG`` 或 ``logging.INFO``
+    """
+    return logging.DEBUG if os.environ.get(DEBUG_ENV) == '1' else logging.INFO
+
+
 def install_tui_logging(
     log_file: Optional[Path] = None,
     level: int = logging.INFO,
@@ -181,6 +202,10 @@ def install_tui_logging(
     因此 TUI 运行期间的日志同样可在文件中排查；控制台 handler 走共享
     :class:`GatedStream`，闸门关闭时不会污染界面。
 
+    root logger 级别默认 ``INFO``，仅 ``MEDIACONVERTER_DEBUG=1`` 时 ``DEBUG``
+    （与 ``main.py`` 一致）；文件 handler 用 ``NOTSET`` 跟随 root，控制台
+    handler 只受 ``level`` 参数控制（默认 ``INFO``）。
+
     Args:
         log_file: 日志文件路径；None 时使用 ``core.paths.history_dir()/converter.log``
         level: 控制台 handler 级别
@@ -191,8 +216,8 @@ def install_tui_logging(
     from core.paths import history_dir
 
     root = logging.getLogger()
-    if root.level > logging.DEBUG:
-        root.setLevel(logging.DEBUG)
+    # 不要无条件降到 DEBUG：否则 TUI 运行期会把 DEBUG 写进 history/converter.log
+    root.setLevel(root_log_level())
 
     # 文件 handler（仅在尚未添加时创建，重复调用安全）
     target = Path(log_file) if log_file is not None else history_dir() / 'converter.log'
@@ -206,6 +231,8 @@ def install_tui_logging(
                 '%(asctime)s [%(levelname)s] %(message)s',
                 datefmt='%Y-%m-%d %H:%M:%S',
             ))
+            # NOTSET：有效级别跟随 root（默认 INFO；MEDIACONVERTER_DEBUG=1 时 DEBUG）
+            file_handler.setLevel(logging.NOTSET)
             root.addHandler(file_handler)
         except OSError:
             # 日志文件创建失败不应阻止 TUI 启动

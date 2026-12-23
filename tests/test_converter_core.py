@@ -426,6 +426,7 @@ class TestMediaConverterCleanup(unittest.TestCase):
         self.conv._active_processes.add(mock_proc)
         self.conv.cleanup()
         mock_proc.kill.assert_called_once()
+        mock_proc.wait.assert_not_called()
 
 
 class TestMediaConverterDetectCrop(unittest.TestCase):
@@ -542,7 +543,7 @@ class TestBuildCommand(unittest.TestCase):
         opts = ConvertOptions(quality=23)
         cmd = self.conv.build_command(self._src('in.mp4'), 'out.mp4', opts)
         self.assertIsNotNone(cmd)
-        self.assertIn('out.mp4', cmd)
+        self.assertEqual(cmd[-1], os.path.abspath('out.mp4'))
 
     def test_build_command_no_ffmpeg(self):
         conv = MediaConverter()
@@ -624,8 +625,8 @@ class TestRunFfmpegCompletionDetection(unittest.TestCase):
 
     @patch('subprocess.Popen')
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
-    def test_unknown_returncode_with_output_file_counts_as_success(self, mock_dur, mock_popen):
-        """返回码真的取不到（None）但输出文件确实生成 → 判定完成，不再误报失败"""
+    def test_unknown_returncode_with_output_file_is_failure(self, mock_dur, mock_popen):
+        """P2 #9：返回码真的取不到（None）一律按失败处理，不能凭输出文件判成功"""
         mock_proc = MagicMock()
         mock_proc.stdout = iter([])
         mock_proc.returncode = None
@@ -644,9 +645,10 @@ class TestRunFfmpegCompletionDetection(unittest.TestCase):
         cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
         result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
 
-        self.assertTrue(result)
-        self.assertTrue(any(lvl == 'warning' and '转换完成' in msg for lvl, msg in logs))
-        self.conv.history.add_record.assert_called_once()
+        self.assertFalse(result)
+        self.assertTrue(any('返回码: 未知' in msg for _, msg in logs))
+        self.assertTrue(any('转换失败' in msg for _, msg in logs))
+        self.conv.history.add_record.assert_not_called()
 
     @patch('subprocess.Popen')
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)

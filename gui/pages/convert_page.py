@@ -26,7 +26,7 @@ from PyQt6.QtWidgets import (
     QFileDialog, QComboBox, QSplitter, QScrollArea, QSizePolicy, QDialog,
     QFrame, QGridLayout, QSpinBox,
 )
-from PyQt6.QtCore import pyqtSignal, Qt
+from PyQt6.QtCore import pyqtSignal, Qt, QTimer
 from PyQt6.QtGui import QKeySequence, QShortcut
 
 from core.edit import parse_timecode
@@ -35,6 +35,9 @@ from core.options_builder import merge_options
 from core.target_size import MIN_VIDEO_KBPS, target_size_to_bitrate
 from core import platform_compat as pc
 from gui import design as D
+from gui.helpers import (
+    escape_rich_text, format_command_preview, resolve_output_dir, unique_path,
+)
 from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader, field_label
 from gui.widgets.responsive import ResponsiveRow
@@ -43,6 +46,7 @@ from gui.widgets.format_selector import FormatSelector
 from gui.widgets.param_panel import ParamPanel
 from gui.widgets.progress_panel import ProgressPanel
 from gui.widgets.side_drawer import SideDrawer
+from gui.worker_registry import WorkerRegistry
 from gui.workers.convert_worker import ConvertWorker
 from gui.workers.info_worker import InfoWorker
 
@@ -57,16 +61,8 @@ _PAGE_META = {
 _COMPRESS_META = ("压缩体积", "选择视频 → 设定目标大小 → 自动计算码率 → 开始压缩")
 
 
-def _unique_path(path: str) -> str:
-    p = Path(path)
-    if not p.exists():
-        return str(p)
-    stem, ext = p.stem, p.suffix
-    for i in range(1, 10000):
-        cand = p.with_name(f"{stem}_{i}{ext}")
-        if not cand.exists():
-            return str(cand)
-    return str(p)
+#: 兼容旧测试 / 旧调用：唯一输出路径生成器已收敛到 gui.helpers
+_unique_path = unique_path
 
 
 class ConvertPage(QWidget):
@@ -86,7 +82,11 @@ class ConvertPage(QWidget):
         self._worker = None
         self._crop_worker = None
         self._info_worker = None
-        self._pending_workers = []
+        self._registry = WorkerRegistry(self)
+        self._pending_workers = self._registry.pending
+        self._crop_error = ''
+        #: 智能压缩等待信息探测完成后要自动继续的动作：'' / 'convert' / 'preview'
+        self._pending_compress_action = ''
         self._last_output = ''
         self._stacked = False
         self.setObjectName("pageRoot")
@@ -165,6 +165,8 @@ class ConvertPage(QWidget):
         self.label_output_preview = QLabel("输出文件名将在选择文件与格式后显示")
         self.label_output_preview.setObjectName("cardHint")
         self.label_output_preview.setWordWrap(True)
+        # 预览含用户路径 / 文件名：强制纯文本，避免 AutoText 把 <...> 当富文本
+        self.label_output_preview.setTextFormat(Qt.TextFormat.PlainText)
         out_card.add(self.label_output_preview)
         left_layout.addWidget(out_card)
         left_layout.addStretch()
@@ -685,30 +687,26 @@ class ConvertPage(QWidget):
         where = out_text if out_text and out_text != "与源文件同目录" else "源文件所在目录"
         self.label_output_preview.setText(f"将保存为：{where} / {stem}_{suffix}.{ext}")
 
-    def _get_output_path(self, input_file: str, suffix: str, ext: str) -> str:
-        from core.validators import validate_output_dir
+    def _get_output_path(self, input_file: str, suffix: str, ext: str,
+                         *, create: bool = True) -> str:
+        """输出文件路径。
+
+        ``create=False`` 只做纯解析（预览命令 / 路径回显用），不会创建目录；
+        真正开始转换（默认 ``create=True``）才创建用户指定的输出目录。
+        """
         input_path = Path(input_file)
         out_text = self.combo_output.currentText().strip()
-        if out_text and out_text != "与源文件同目录":
-            validated = validate_output_dir(out_text)
-            if validated:
-                output_dir = Path(validated)
-                try:
-                    output_dir.mkdir(parents=True, exist_ok=True)
-                except OSError as e:
-                    self.status_message.emit(f"无法创建输出目录，使用源文件目录: {e}")
-                    output_dir = input_path.parent
-            else:
-                self.status_message.emit("无效的输出目录，使用源文件目录")
-                output_dir = input_path.parent
-        else:
-            output_dir = input_path.parent
+        output_dir, reason = resolve_output_dir(
+            out_text, str(input_path), create=create)
+        if reason:
+            self.status_message.emit(reason)
         return str(output_dir / f"{input_path.stem}_{suffix}.{ext}")
 
     def _on_file_selected(self, filepath: str):
         if not filepath:
             self._current_file = None
             self._file_info = {}
+            self._pending_compress_action = ''
             self.status_message.emit("已清除选择")
             self.file_drop.set_file_info({})
             self._update_output_preview()
@@ -720,8 +718,11 @@ class ConvertPage(QWidget):
             except (TypeError, RuntimeError):
                 pass
             self._stop_worker(self._info_worker, 3000)
+            self._info_worker = None
         self._current_file = filepath
         self._file_info = {}
+        self._pending_compress_action = ''
+        self._crop_error = ''
         self.file_drop.set_file_info({})
         self._info_worker = InfoWorker(self._converter, filepath)
         self._info_worker.info_ready.connect(self._on_info_ready)
@@ -735,19 +736,32 @@ class ConvertPage(QWidget):
         if filepath != self._current_file:
             return
         self._info_worker = None
+        action = self._pending_compress_action
         if info and info.get('valid'):
             self._file_info = info
             self.file_drop.set_file_info(info)
             self.status_message.emit(f"已选择: {Path(self._current_file).name}")
         else:
+            self._pending_compress_action = ''
             self.file_drop.set_file_info({})
             self.status_message.emit("无法读取文件信息")
         self._update_compress_estimate()
+        # 智能压缩等待信息返回：探测在后台线程完成，回到 UI 线程后自动继续，
+        # 不在「开始压缩」里同步补跑 ffprobe 冻结界面（P1 GUI #9）。
+        if action and info and info.get('valid'):
+            self._pending_compress_action = ''
+            if action == 'convert':
+                QTimer.singleShot(0, self._on_convert)
+            elif action == 'preview':
+                QTimer.singleShot(0, self._on_preview)
 
     def _on_info_requested(self, filepath: str):
         from gui.dialogs.info_dialog import InfoDialog
         dlg = InfoDialog(self._converter, filepath, self)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _on_format_changed(self, fmt: str, media_type: str):
         self.param_panel.set_output_format(fmt if media_type == self._media_type else '')
@@ -776,10 +790,16 @@ class ConvertPage(QWidget):
         if hasattr(self, '_crop_worker') and self._crop_worker and self._crop_worker.isRunning():
             return
         from gui.workers.crop_worker import CropWorker
+        self._crop_error = ''
         self._crop_worker = CropWorker(self._converter, self._current_file)
         self._crop_worker.crop_ready.connect(self._on_crop_ready)
+        self._crop_worker.failed.connect(self._on_crop_failed)
         self._crop_worker.finished.connect(self._crop_worker.deleteLater)
         self._crop_worker.start()
+
+    def _on_crop_failed(self, filepath: str, message: str):
+        self._crop_error = message or '黑边检测失败'
+        logger.warning("黑边检测失败（%s）: %s", filepath, message)
 
     def _current_position(self) -> float:
         """视频框选截帧位置：优先取「片段截取」里的起始时间（解析失败按 0）。"""
@@ -805,9 +825,12 @@ class ConvertPage(QWidget):
         from gui.dialogs.crop_dialog import CropDialog
         dialog = CropDialog(self._converter, self._current_file, media_type,
                             crop, position, self)
-        if dialog.exec() != QDialog.DialogCode.Accepted:
-            return
-        result = dialog.result_crop()
+        try:
+            if dialog.exec() != QDialog.DialogCode.Accepted:
+                return
+            result = dialog.result_crop()
+        finally:
+            dialog.deleteLater()
         if not result:
             return
         x, y, w, h = result
@@ -821,7 +844,9 @@ class ConvertPage(QWidget):
             self.status_message.emit(f"检测到裁剪: {result['w']}×{result['h']}+{result['x']}+{result['y']}")
         else:
             self.param_panel.set_crop_error()
-            self.status_message.emit("未检测到黑边或检测失败")
+            message = self._crop_error or "未检测到黑边或检测失败"
+            self._crop_error = ''
+            self.status_message.emit(message)
 
     def _get_options(self, sel=None, with_baseline: bool = True) -> ConvertOptions:
         """收集本页参数。
@@ -855,12 +880,19 @@ class ConvertPage(QWidget):
         """
         opts = self._get_options(with_baseline=False)
         target_mb = self.param_panel.get_compress_target_mb()
-        info = self._file_info or self._converter.get_info(self._current_file)
+        info = self._file_info or {}
         try:
             duration = float(info.get('duration', 0) or 0)
         except (ValueError, TypeError):
             duration = 0
         if duration == 0:
+            # 信息探测还在后台跑：不在这里同步调 converter.get_info() 补跑
+            # ffprobe（最长可冻结 GUI 30–60s）。记录待办动作，信息返回后由
+            # _on_info_ready 在 UI 线程自动继续。
+            if self._info_worker is not None and self._info_worker.isRunning():
+                self.status_message.emit("正在读取视频信息，完成后自动继续…")
+                return None
+            self._pending_compress_action = ''
             QMessageBox.warning(self, "提示", "无法获取视频时长")
             return None
         bitrate_k = target_size_to_bitrate(duration, target_mb)
@@ -880,35 +912,49 @@ class ConvertPage(QWidget):
             # 智能压缩必须走与 _run_compress 完全相同的参数 / 输出命名，
             # 否则预览的命令和真正执行的命令不一致（缺少 -b:v 等压缩参数）。
             out_ext = sel[0] if sel else 'mp4'
+            self._pending_compress_action = 'preview'
             opts = self._build_compress_options()
             if opts is None:
                 return
+            self._pending_compress_action = ''
             output = _unique_path(
-                self._get_output_path(self._current_file, "compressed", out_ext))
+                self._get_output_path(self._current_file, "compressed", out_ext,
+                                      create=False))
+            opts.output_dir = str(Path(output).parent)
         else:
             if not sel:
                 QMessageBox.warning(self, "提示", "请选择输出格式")
                 return
             fmt = sel[0]
             opts = self._get_options(sel)
-            output = self._get_output_path(self._current_file, "converted", fmt)
+            output = self._get_output_path(self._current_file, "converted", fmt,
+                                           create=False)
+            opts.output_dir = str(Path(output).parent)
         cmd = self._converter.build_command(self._current_file, output, opts)
         if cmd is None:
             QMessageBox.warning(self, "提示", "无法构建命令，请检查参数")
             return
         # Windows 沿用原来的「按空格加引号」回显；POSIX 用 shlex 规则，
         # 复制到 zsh / bash 时 $、反引号、单引号都不会被再次展开。
-        if pc.IS_WINDOWS:
-            cmd_text = ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in cmd)
-        else:
-            cmd_text = pc.shell_join(cmd)
+        cmd_text = format_command_preview(cmd)
         msg = QMessageBox(self)
         msg.setWindowTitle("FFmpeg 命令预览")
+        # 命令里含用户可控的路径 / 水印文本：必须纯文本，禁止 HTML 解析
+        msg.setTextFormat(Qt.TextFormat.PlainText)
         msg.setText(cmd_text)
         msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        msg.exec()
+        try:
+            msg.exec()
+        finally:
+            msg.deleteLater()
 
     def _on_convert(self):
+        # Ctrl+Enter 等快捷键会绕过被禁用的按钮：转换进行中（按钮已禁用）时
+        # 必须拒绝再次进入，不能静默清理旧任务 / 打断正在跑的 ffmpeg。
+        if self.is_converting() or not self.btn_convert.isEnabled():
+            QMessageBox.warning(
+                self, "提示", "当前有转换任务正在进行，请等待完成或取消后再试")
+            return
         if not self._current_file:
             QMessageBox.warning(self, "提示", "请先选择文件")
             return
@@ -920,9 +966,11 @@ class ConvertPage(QWidget):
 
         # 智能压缩自行反推码率，取界面值即可（不注入格式默认值，避免与 -b:v 冲突）
         if self.param_panel.is_compress_enabled():
+            self._pending_compress_action = 'convert'
             opts = self._build_compress_options()
             if opts is None:
                 return
+            self._pending_compress_action = ''
             self._run_compress(opts)
             return
 
@@ -934,10 +982,12 @@ class ConvertPage(QWidget):
         opts = self._get_options(sel)
         suffix = "converted"
         output = self._get_output_path(self._current_file, suffix, fmt)
+        # 对齐 core 的输出根约束：实际输出目录（含非法目录回落源目录的情形）
+        opts.output_dir = str(Path(output).parent)
         if Path(output).exists():
             reply = QMessageBox.question(
                 self, "文件已存在",
-                f"输出文件已存在:\n{output}\n\n是否覆盖？",
+                f"输出文件已存在:\n{escape_rich_text(output)}\n\n是否覆盖？",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.No
             )
@@ -950,6 +1000,7 @@ class ConvertPage(QWidget):
         sel = self.format_selector.selected_format
         out_ext = sel[0] if sel else 'mp4'
         output = _unique_path(self._get_output_path(self._current_file, "compressed", out_ext))
+        opts.output_dir = str(Path(output).parent)
         self._start_convert(self._current_file, output, opts)
 
     def _start_convert(self, input_file: str, output_file: str, opts: ConvertOptions):
@@ -972,6 +1023,9 @@ class ConvertPage(QWidget):
         self.btn_convert.setEnabled(False)
         self.btn_open_out.setVisible(False)
 
+        # 取消授权必须在 UI 线程、派发 worker 之前完成：放在 worker 线程里
+        # 会 clear 掉用户在这段窗口期按下的取消（点取消后仍在转换并覆盖输出）。
+        self._converter.reset_cancellation()
         self._worker = ConvertWorker(self._converter, input_file, output_file, opts)
         self._worker.log.connect(self.progress_panel.append_log)
         self._worker.progress.connect(self.progress_panel.append_progress)
@@ -987,23 +1041,7 @@ class ConvertPage(QWidget):
         而是保留 Python 引用至 `finished` 触发后自动清理。
         返回仍存活的 worker 或 None。
         """
-        if worker is None:
-            return None
-        try:
-            if worker.isRunning():
-                worker.requestInterruption()
-                if not worker.wait(wait_ms):
-                    logger.warning(f"worker 未在 {wait_ms}ms 内退出，转后台等待")
-                    self._pending_workers.append(worker)
-                    worker.finished.connect(
-                        lambda w=worker: self._release_pending_worker(w))
-                    worker.finished.connect(worker.deleteLater)
-                    return worker
-            else:
-                worker.deleteLater()
-        except RuntimeError:
-            pass
-        return None
+        return self._registry.stop(worker, wait_ms)
 
     def _retire_worker(self, worker):
         """业务完成后延迟释放 worker：等原生 finished 再 deleteLater。
@@ -1016,16 +1054,14 @@ class ConvertPage(QWidget):
             return
         if worker is self._worker:
             self._worker = None
-        self._pending_workers.append(worker)
-        worker.finished.connect(lambda w=worker: self._release_pending_worker(w))
-        worker.finished.connect(worker.deleteLater)
+        self._registry.retire(worker)
 
     def _release_pending_worker(self, worker):
-        try:
-            if worker in self._pending_workers:
-                self._pending_workers.remove(worker)
-        except (ValueError, RuntimeError):
-            pass
+        self._registry.release(worker)
+
+    def wait_pending_workers(self, timeout_ms: int = 2000) -> int:
+        """窗口关闭时有界等待仍挂起的 worker（P2 GUI #9）。"""
+        return self._registry.wait_pending(timeout_ms)
 
     def _on_convert_done(self, success: bool, output_path: str):
         self._retire_worker(self._worker)
@@ -1050,7 +1086,8 @@ class ConvertPage(QWidget):
             return
         folder = str(Path(self._last_output).parent)
         if not os.path.isdir(folder):
-            QMessageBox.warning(self, "提示", f"目录不存在:\n{folder}")
+            QMessageBox.warning(self, "提示",
+                                escape_rich_text(f"目录不存在:\n{folder}"))
             return
         # 统一走跨平台封装：Windows os.startfile / macOS open / Linux xdg-open
         if not pc.open_path(folder):
@@ -1098,7 +1135,10 @@ class ConvertPage(QWidget):
         from gui.dialogs.batch_dialog import BatchDialog
         dlg = BatchDialog(self._converter, self,
                           hardware_acceleration=self._hardware_acceleration)
-        dlg.exec()
+        try:
+            dlg.exec()
+        finally:
+            dlg.deleteLater()
 
     def _shared_converter_busy(self) -> bool:
         """批量处理页与视频页共用 converter：对方运行时拒绝并发启动。"""

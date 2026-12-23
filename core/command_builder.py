@@ -1,14 +1,22 @@
+import logging
+import math
 from typing import Optional, List
 
 from .options import ConvertOptions
 from .validators import validate_extra_args
 from .constants import DEFAULT_AUDIO_BITRATE, DEFAULT_IMAGE_QUALITY
 
+logger = logging.getLogger('MediaConverter')
+
 _JPEG_EXT_SET = ('.jpg', '.jpeg')
 
 # 视频质量（CRF / CQ / QP）的合法上界：x264/x265、NVENC、AMF 都是 0-51。
 # 图片质量是 1-100 的另一套语义，由 build_image_opts 单独处理。
 MAX_VIDEO_QUALITY = 51
+
+#: 滤镜尺寸合法域：编码器要求宽高为偶数，过大尺寸会直接拖垮内存 / 编码器
+MIN_FILTER_DIM = 2
+MAX_FILTER_DIM = 8192
 
 
 def _clamp_video_quality(value: Optional[int]) -> Optional[int]:
@@ -17,9 +25,64 @@ def _clamp_video_quality(value: Optional[int]) -> Optional[int]:
         return None
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return max(0, min(MAX_VIDEO_QUALITY, number))
+
+
+def _safe_dimension(value, minimum: int = MIN_FILTER_DIM,
+                    maximum: int = MAX_FILTER_DIM) -> Optional[int]:
+    """把尺寸收敛到 ``[minimum, maximum]`` 内的**偶数**；非法 / 0 / 负数返回 ``None``
+
+    构建期就保证 FFmpeg 收到的宽高是偶数且在安全上界内，避免把
+    "width not divisible by 2" 留到运行期失败，也防止巨型尺寸直通 ``scale=``。
+    向下取偶（1921 → 1920）保证裁剪 / 缩放结果不超出用户给定范围。
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(number):
+        return None
+    number = int(number)
+    if number <= 0:
+        return None
+    number = max(minimum, min(maximum, number))
+    return number - (number % 2)
+
+
+def _safe_offset(value) -> int:
+    """把裁剪起点收敛成 ``[0, MAX_FILTER_DIM]`` 内的整数；非法值按 0 处理"""
+    if value is None or isinstance(value, bool):
+        return 0
+    if not isinstance(value, (int, float)):
+        return 0
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return 0
+    if not math.isfinite(number):
+        return 0
+    return max(0, min(MAX_FILTER_DIM, int(number)))
+
+
+def _safe_fps(value) -> Optional[float]:
+    """把帧率收敛成有限正数；非法 / 0 / 负数 / NaN / inf 返回 ``None``"""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except (OverflowError, TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return value if isinstance(value, int) else number
 
 
 # 支持硬件编码的容器（其它容器保持软件编码）
@@ -67,10 +130,12 @@ def build_transform_filters(opts: ConvertOptions) -> List[str]:
         List[str]: 滤镜片段，顺序固定为 crop → transpose → hflip → vflip
     """
     filters = []
-    if opts.crop_w and opts.crop_h:
-        x = opts.crop_x or 0
-        y = opts.crop_y or 0
-        filters.append(f"crop={opts.crop_w}:{opts.crop_h}:{x}:{y}")
+    crop_w = _safe_dimension(opts.crop_w)
+    crop_h = _safe_dimension(opts.crop_h)
+    if crop_w is not None and crop_h is not None:
+        x = _safe_offset(opts.crop_x)
+        y = _safe_offset(opts.crop_y)
+        filters.append(f"crop={crop_w}:{crop_h}:{x}:{y}")
     if opts.rotate == 90 or opts.rotate == 180 or opts.rotate == 270:
         if opts.rotate == 90:
             filters.append("transpose=1")
@@ -98,17 +163,20 @@ def build_filter_chain(opts: ConvertOptions) -> List[str]:
         List[str]: 滤镜片段列表（可能为空）
     """
     filters = build_transform_filters(opts)
-    if opts.width or opts.height:
-        w = opts.width or -1
-        h = opts.height or -1
+    width = _safe_dimension(opts.width)
+    height = _safe_dimension(opts.height)
+    if width is not None or height is not None:
+        w = width if width is not None else -1
+        h = height if height is not None else -1
         if w == -1:
             filters.append(f"scale=-1:{h}")
         elif h == -1:
             filters.append(f"scale={w}:-1")
         else:
             filters.append(f"scale={w}:{h}")
-    if opts.fps:
-        filters.append(f"fps={opts.fps}")
+    fps = _safe_fps(opts.fps)
+    if fps is not None:
+        filters.append(f"fps={fps}")
     return filters
 
 
@@ -126,34 +194,43 @@ class CommandBuilder:
         """裁剪/旋转/翻转滤镜（模块级 :func:`build_transform_filters` 的委托）"""
         return build_transform_filters(opts)
 
-    def _vaapi_upload_filters(self) -> List[str]:
+    def _vaapi_upload_filters(self, codec: Optional[str] = None) -> List[str]:
         """
         VAAPI 编码所需的帧上传滤镜
 
         VAAPI 编码器只接受显存帧，滤镜链末尾必须 ``format=nv12,hwupload``
         （其它硬件编码器不需要，返回空列表）。
 
+        Args:
+            codec: 本次实际使用的编码器；给出时按编码器名判断（显式选择
+                ``*_vaapi`` 时即使 manager 的 gpu_type 不是 vaapi 也要上传）
+
         Returns:
             List[str]: 需要追加的滤镜片段
         """
+        if codec is not None:
+            return (['format=nv12,hwupload']
+                    if str(codec).lower().endswith('_vaapi') else [])
         if self._gpu_type == 'vaapi':
             return ['format=nv12,hwupload']
         return []
 
-    def _filter_args(self, opts: ConvertOptions, upload: bool = False) -> List[str]:
+    def _filter_args(self, opts: ConvertOptions, upload: bool = False,
+                     codec: Optional[str] = None) -> List[str]:
         """
         构建 ``-vf`` 参数（可选追加 VAAPI 帧上传）
 
         Args:
             opts: 转换选项
             upload: True 表示本次编码使用 VAAPI（需要 hwupload）
+            codec: 本次实际使用的编码器（用于确认 VAAPI 上传）
 
         Returns:
             List[str]: ``['-vf', ...]`` 或空列表
         """
         filters = build_filter_chain(opts)
         if upload:
-            filters.extend(self._vaapi_upload_filters())
+            filters.extend(self._vaapi_upload_filters(codec))
         if filters:
             return ['-vf', ','.join(filters)]
         return []
@@ -199,7 +276,7 @@ class CommandBuilder:
 
     def _gpu_family(self, codec: Optional[str] = None) -> Optional[str]:
         """返回硬件编码家族：优先按编码器名后缀判断，回退到 gpu_type。"""
-        name = (codec or '').lower()
+        name = str(codec or '').lower()
         for suffix, family in _GPU_CODEC_FAMILIES:
             if name.endswith(suffix):
                 return family
@@ -248,14 +325,14 @@ class CommandBuilder:
         """软件 x264/x265 的 lookahead（其它软件编码器不支持该选项）。"""
         if opts.lookahead is None:
             return []
-        if (codec or '').lower() not in ('libx264', 'libx265'):
+        if str(codec or '').lower() not in ('libx264', 'libx265'):
             return []
         return ['-rc-lookahead', str(max(0, min(250, int(opts.lookahead))))]
 
     @staticmethod
     def _is_hardware_codec(codec: Optional[str]) -> bool:
         """编码器名是否属于硬件编码家族（``*_nvenc`` / ``*_amf`` …）。"""
-        name = (codec or '').lower()
+        name = str(codec or '').lower()
         return any(name.endswith(suffix) for suffix, _family in _GPU_CODEC_FAMILIES)
 
     def get_gpu_quality_args(self, quality: int,
@@ -292,7 +369,8 @@ class CommandBuilder:
             return ['-qp', str(quality)]
         return ['-crf', str(quality)]
 
-    def map_gpu_preset(self, preset: str) -> Optional[str]:
+    def map_gpu_preset(self, preset: str,
+                       codec: Optional[str] = None) -> Optional[str]:
         """把 x264 preset 名映射到硬件编码器自己的值
 
         VideoToolbox 与 VAAPI 没有 x264 preset 语义，返回 None（调用方据此
@@ -300,20 +378,25 @@ class CommandBuilder:
 
         Args:
             preset: x264 preset 名（如 ``medium``）
+            codec: 本次实际使用的编码器（如 ``h264_amf``）；给出时按
+                :meth:`_gpu_family` 的编码器家族分派，避免显式选择硬件编码器
+                时套用 manager 的 ``gpu_type`` 对应的另一张 preset 表；
+                ``None`` 时保持旧行为（按 ``gpu_type``）
 
         Returns:
             Optional[str]: 硬件编码器对应的 preset；该编码器不支持时返回 None
         """
-        if self._gpu_type in _PRESETLESS_GPU_TYPES:
+        family = self._gpu_family(codec)
+        if family in _PRESETLESS_GPU_TYPES:
             return None
-        if self._gpu_type == 'nvidia':
+        if family == 'nvidia':
             p_map = {
                 'ultrafast': 'p1', 'superfast': 'p2', 'veryfast': 'p3',
                 'faster': 'p4', 'fast': 'p4', 'medium': 'p5',
                 'slow': 'p6', 'slower': 'p7', 'veryslow': 'p7'
             }
             return p_map.get(preset, 'p4')
-        elif self._gpu_type == 'amd':
+        elif family == 'amd':
             p_map = {
                 'ultrafast': 'speed', 'superfast': 'speed', 'veryfast': 'speed',
                 'faster': 'speed', 'fast': 'balanced',
@@ -321,7 +404,7 @@ class CommandBuilder:
                 'slow': 'quality', 'slower': 'quality', 'veryslow': 'quality'
             }
             return p_map.get(preset, 'balanced')
-        elif self._gpu_type == 'intel':
+        elif family == 'intel':
             p_map = {
                 'ultrafast': 'veryfast', 'superfast': 'veryfast', 'veryfast': 'veryfast',
                 'faster': 'faster', 'fast': 'medium',
@@ -341,8 +424,6 @@ class CommandBuilder:
         gpu_codec = None
         if opts.use_gpu and self._gpu_type:
             gpu_codec = self.get_gpu_encoder(ext)
-        # VAAPI 需要先把帧上传到显存（format=nv12,hwupload）
-        args.extend(self._filter_args(opts, upload=self._gpu_type == 'vaapi' and bool(gpu_codec)))
         codec_map = {
             '.mp4': 'libx264', '.mov': 'libx264', '.m4v': 'libx264',
             '.avi': 'libxvid', '.mkv': 'libx264', '.webm': 'libvpx-vp9',
@@ -354,9 +435,23 @@ class CommandBuilder:
                 if k not in ('.webm', '.wmv'):
                     codec_map[k] = gpu_codec
         selected_codec = opts.codec or codec_map.get(ext)
+        # 未启用 GPU 时显式选择的硬件编码器按 CPU 回退处理（与 converter 的
+        # _cpu_fallback_opts 语义一致）：硬件编码器缺少 -vaapi_device / hwupload
+        # 等配置必然失败，改用容器默认软件编码器并告警。
+        if self._is_hardware_codec(selected_codec) and not opts.use_gpu:
+            software_codec = codec_map.get(ext)
+            logger.warning(
+                "未启用 GPU 加速，忽略硬件编码器 %s，改用 %s",
+                selected_codec, software_codec or '软件编码')
+            selected_codec = software_codec
+        # VAAPI 需要先把帧上传到显存（format=nv12,hwupload）；按实际编码器判断，
+        # 显式选择 h264_vaapi 时即使 manager 的 gpu_type 不是 vaapi 也要上传。
+        upload = bool(opts.use_gpu and selected_codec
+                      and str(selected_codec).lower().endswith('_vaapi'))
+        args.extend(self._filter_args(opts, upload=upload, codec=selected_codec))
         if selected_codec:
             args.extend(['-c:v', selected_codec])
-        hardware = self._is_hardware_codec(selected_codec)
+        hardware = bool(opts.use_gpu) and self._is_hardware_codec(selected_codec)
         if hardware:
             args.extend(self.get_gpu_rate_control_args(selected_codec, opts))
         else:
@@ -379,7 +474,7 @@ class CommandBuilder:
 
         if opts.preset:
             if hardware:
-                mapped = self.map_gpu_preset(opts.preset)
+                mapped = self.map_gpu_preset(opts.preset, selected_codec)
                 if mapped:
                     args.extend(['-preset', mapped])
             else:
@@ -391,15 +486,21 @@ class CommandBuilder:
         return args
 
     def build_gif_opts(self, opts: ConvertOptions) -> List[str]:
-        quality = opts.quality if opts.quality is not None else 5
+        try:
+            quality = int(opts.quality) if opts.quality is not None else 5
+        except (TypeError, ValueError, OverflowError):
+            quality = 5
+        quality = max(0, min(100, quality))
         max_colors = min(256, max(32, 32 + quality * 24))
         filter_parts = self._build_transform_filters(opts)
-        w = opts.width or -1
-        h = opts.height or -1
+        width = _safe_dimension(opts.width)
+        height = _safe_dimension(opts.height)
+        w = width if width is not None else -1
+        h = height if height is not None else -1
         if w == -1 and h == -1:
             w = 480
         filter_parts.append(f"scale={w}:{h}:flags=lanczos")
-        fps_val = opts.fps or 30
+        fps_val = _safe_fps(opts.fps) or 30
         filter_parts.append(f"fps={fps_val}")
         filter_parts.append(f"split[s0][s1];[s0]palettegen=max_colors={max_colors}[p];[s1][p]paletteuse")
         args = ['-vf', ','.join(filter_parts), '-loop', '0']
@@ -427,11 +528,17 @@ class CommandBuilder:
         # 裁剪 / 旋转 / 翻转与视频导出同源（build_transform_filters），且必须
         # 排在 scale 之前：裁剪坐标按原始分辨率计算。
         vf = build_transform_filters(opts)
-        if opts.width or opts.height:
-            w = opts.width or -1
-            h = opts.height or -1
+        width = _safe_dimension(opts.width)
+        height = _safe_dimension(opts.height)
+        if width is not None or height is not None:
+            w = width if width is not None else -1
+            h = height if height is not None else -1
             vf.append(f"scale={w}:{h}:flags=lanczos")
-        q = opts.quality if opts.quality is not None else DEFAULT_IMAGE_QUALITY
+        try:
+            q = int(opts.quality) if opts.quality is not None else DEFAULT_IMAGE_QUALITY
+        except (TypeError, ValueError, OverflowError):
+            q = DEFAULT_IMAGE_QUALITY
+        q = max(0, min(100, q))
         ext = output_ext.lower()
         if ext in _JPEG_EXT_SET:
             jpeg_q = max(2, min(31, 32 - int((q / 100) * 30)))
@@ -458,18 +565,22 @@ class CommandBuilder:
         codec = opts.codec
         if not codec and opts.use_gpu:
             codec = self.get_gpu_encoder('.mp4')
+        if self._is_hardware_codec(codec) and not opts.use_gpu:
+            logger.warning(
+                "未启用 GPU 加速，忽略硬件编码器 %s，改用 libx264", codec)
+            codec = None
         if not codec:
             codec = 'libx264'
         # VAAPI 编码器要求输入为显存帧，不能固定系统内存的 yuv420p
-        vaapi = bool(codec) and codec.endswith('_vaapi')
-        hardware = self._is_hardware_codec(codec)
+        vaapi = bool(codec) and str(codec).endswith('_vaapi')
+        hardware = bool(opts.use_gpu) and self._is_hardware_codec(codec)
         cmd = list(prefix)
         cmd.extend(['-loop', '1', '-i', input_file, '-c:v', codec])
         if vaapi:
             cmd.extend(['-t', str(duration)])
         else:
             cmd.extend(['-t', str(duration), '-pix_fmt', 'yuv420p'])
-        cmd.extend(self._filter_args(opts, upload=vaapi))
+        cmd.extend(self._filter_args(opts, upload=vaapi, codec=codec))
         if hardware:
             cmd.extend(self.get_gpu_rate_control_args(codec, opts))
         else:
@@ -482,7 +593,7 @@ class CommandBuilder:
                 cmd.extend(self.get_gpu_quality_args(
                     quality, opts.rate_control, codec))
                 if opts.preset:
-                    mapped = self.map_gpu_preset(opts.preset)
+                    mapped = self.map_gpu_preset(opts.preset, codec)
                     if mapped:
                         cmd.extend(['-preset', mapped])
             else:

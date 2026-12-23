@@ -1,7 +1,9 @@
 import os
 import json
+import math
 import re
 import time
+import uuid
 import subprocess
 import logging
 import threading
@@ -15,9 +17,12 @@ from .options import ConvertOptions
 from .ffmpeg import FFmpegManager, GPU_REASON_LABELS, vaapi_devices
 from .history import HistoryManager
 from .paths import history_dir
-from .validators import validate_extra_args, validate_output_dir
+from .validators import (
+    validate_extra_args, validate_output_dir, validate_output_path,
+)
 from .constants import (
-    VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS, FFMPEG_SUBPROCESS_TIMEOUT,
+    VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS, ALL_MEDIA_EXTS,
+    FFMPEG_SUBPROCESS_TIMEOUT,
 )
 from .probe import MediaProbe
 from .command_builder import CommandBuilder
@@ -25,6 +30,41 @@ from .progress_parser import ProgressParser
 from . import platform_compat as pc
 
 logger = logging.getLogger('MediaConverter')
+
+#: 绝对运行时间上限（秒）：初始等待与进度续期都不能突破它，
+#: 防止「只要还有进度行就无限续期」让挂死/异常任务永久占用队列槽位。
+_MAX_TOTAL_TIMEOUT = 12 * 3600.0
+#: 未知时长时的初始等待窗口（秒）；已知时长按 ``duration*10+120`` 线性放宽，
+#: 实际运行时间统一由 ``_MAX_TOTAL_TIMEOUT`` 绝对上限兜底（见 ``_run_ffmpeg``）
+_MAX_INITIAL_TIMEOUT = 3600
+#: 单个输出行进入 UI / 日志前的最大长度（超长行截断，避免拖垮日志与正则）
+_MAX_LOG_LINE_CHARS = 2000
+#: 有界收集的错误行条数（损坏输入逐帧报错时内存不能线性增长）
+_MAX_ERROR_LINES = 80
+#: 允许的输出扩展名（白名单；未知后缀直接拒绝，不生成无意义命令）
+_ALLOWED_OUTPUT_EXTS = frozenset(ALL_MEDIA_EXTS | {'.gif'})
+
+_ANSI_ESCAPE_RE = re.compile(
+    r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
+_CONTROL_CHARS_RE = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
+
+
+def _sanitize_log_text(text: object, max_chars: int = _MAX_LOG_LINE_CHARS) -> str:
+    """清洗进入 UI 面板 / 日志文件的文本。
+
+    去掉 ANSI 转义与 C0/C1 控制字符、把 CR/LF 折成空格，防止媒体文件内容
+    或文件名向日志 / 进度面板注入控制序列或伪造换行（日志行注入）。
+    超长文本按 ``max_chars`` 截断（``<=0`` 表示不截断）。
+    """
+    if text is None:
+        return ''
+    cleaned = str(text)
+    cleaned = _ANSI_ESCAPE_RE.sub('', cleaned)
+    cleaned = cleaned.replace('\r', ' ').replace('\n', ' ').replace('\t', ' ')
+    cleaned = _CONTROL_CHARS_RE.sub('', cleaned)
+    if max_chars > 0 and len(cleaned) > max_chars:
+        cleaned = cleaned[:max_chars] + '…(已截断)'
+    return cleaned
 
 _FFMPEG_ERROR_RE = re.compile(
     r'\b(error|invalid|failed|unable|no such|not found|permission denied|'
@@ -106,10 +146,13 @@ def _initial_timeout(total_duration: float) -> int:
 
     ``total_duration`` 来自容器时长（秒）；探测不到时沿用 3600s 上限。
     这里只放宽、不收紧：慢而健康的转码由心跳续期保护，初始值偏大不会
-    让挂死进程无限存活（无进度输出 180s 后一样会被终止）。
+    让挂死进程无限存活（无进度输出 180s 后一样会被终止）。初始窗口与
+    续期在 ``_run_ffmpeg`` 里都受 ``_MAX_TOTAL_TIMEOUT`` 绝对上限约束
+    （初始值本身保持线性，避免把 2 小时以上的慢转码首窗误压到 1 小时）。
     """
-    if total_duration <= 0:
-        return 3600
+    if (not isinstance(total_duration, (int, float))
+            or not math.isfinite(total_duration) or total_duration <= 0):
+        return int(_MAX_INITIAL_TIMEOUT)
     return int(max(_MIN_INITIAL_TIMEOUT, total_duration * 10 + 120))
 
 
@@ -138,7 +181,18 @@ def _format_cmd(cmd: List[str]) -> str:
 
 
 def _same_file(left: str, right: str) -> bool:
-    """判断两个路径是否指向同一个文件（跨平台、大小写/符号链接安全）"""
+    """判断两个路径是否指向同一个文件（跨平台、大小写 / 符号链接 / 硬链接安全）
+
+    两个路径都存在时优先用 ``os.path.samefile``（按文件 ID 判定，能识别
+    硬链接别名）；任一不存在时退回 realpath + normcase 比较。
+    """
+    try:
+        if os.path.exists(left) and os.path.exists(right):
+            if os.path.samefile(left, right):
+                return True
+    except (OSError, ValueError):
+        pass
+
     def _normalized(path: str) -> str:
         try:
             return os.path.normcase(os.path.realpath(os.path.abspath(path)))
@@ -150,6 +204,10 @@ def _same_file(left: str, right: str) -> bool:
 
 class MediaConverter:
 
+    #: 供 ConversionQueue 等调用方识别「支持按 owner 取消作用域」的能力标记。
+    #: 用类属性而不是方法探测，避免 MagicMock / 测试替身被误判为具备该能力。
+    supports_scoped_cancel = True
+
     def __init__(self, on_log: Optional[Callable] = None, on_progress: Optional[Callable] = None):
         self._on_log = on_log or (lambda lvl, msg: None)
         self._on_progress = on_progress or (lambda msg: None)
@@ -158,12 +216,20 @@ class MediaConverter:
         self._ffmpeg_mgr = FFmpegManager()
         self.history = HistoryManager()
         self._active_processes: set = set()
+        # 子进程 → 取消作用域（owner）；None/缺省登记的子进程只受全局 cleanup() 管理
+        self._process_owners: Dict[object, object] = {}
         self._process_lock = threading.Lock()
         self._callback_lock = threading.Lock()
         self._callbacks_owner = None
         self._cancel_event = threading.Event()
         self._cancel_gen = 0
+        #: 已被按作用域取消的 owner（只拒绝该 owner 的任务，不影响其它任务）
+        self._cancelled_owners: set = set()
         self._gpu_warned = False
+        self._gpu_warn_lock = threading.Lock()
+        #: 在途输出路径（规范化后）：两个任务同时写同一输出时拒绝后启动的那个
+        self._inflight_outputs: set = set()
+        self._inflight_lock = threading.Lock()
         self._probe = MediaProbe(
             self._ffmpeg_mgr,
             process_start=self._register_process,
@@ -171,23 +237,67 @@ class MediaConverter:
         self._cmd_builder = CommandBuilder(self._ffmpeg_mgr)
         self._progress = ProgressParser()
 
-    def _register_process(self, process) -> None:
+    def _register_process(self, process, owner=None) -> None:
         """登记由探测/缩略图/裁剪切起的子进程（供 cleanup 统一终止）"""
         with self._process_lock:
             self._active_processes.add(process)
+            if owner is None:
+                self._process_owners.pop(process, None)
+            else:
+                self._process_owners[process] = owner
 
     def _unregister_process(self, process) -> None:
         with self._process_lock:
             self._active_processes.discard(process)
+            self._process_owners.pop(process, None)
 
     # 公开别名：剪辑页的雪碧图 / 关键帧子进程也要纳入统一生命周期管理
-    def register_process(self, process) -> None:
+    def register_process(self, process, owner=None) -> None:
         """登记一个子进程，``cleanup()`` 时统一终止（公开接口）"""
-        self._register_process(process)
+        self._register_process(process, owner=owner)
 
     def unregister_process(self, process) -> None:
         """子进程自然结束后注销登记（公开接口）"""
         self._unregister_process(process)
+
+    # ── 回调读取 / 隔离 ──
+
+    def _snapshot_callbacks(self):
+        """在锁内快照四个回调，避免读取与 set/reset_callbacks 竞态"""
+        with self._callback_lock:
+            return (self._on_log, self._on_progress,
+                    self._on_progress_pct, self._on_eta)
+
+    @staticmethod
+    def _invoke_callback(callback, label: str, *args) -> None:
+        """调用 UI 回调并隔离异常：回调抛错不能打断转换 / 队列线程"""
+        try:
+            callback(*args)
+        except Exception as exc:  # noqa: BLE001 - 回调来自 UI 层，任何异常都不能打断业务
+            logger.warning("UI 回调执行异常 (%s): %s", label, exc, exc_info=True)
+
+    def _emit_log(self, level: str, message: str) -> None:
+        """线程安全地转发日志（读取快照 + 清洗控制字符 + 异常隔离）"""
+        with self._callback_lock:
+            callback = self._on_log
+        self._invoke_callback(callback, 'on_log', level,
+                              _sanitize_log_text(message, 4000))
+
+    def _emit_progress(self, line: str) -> None:
+        with self._callback_lock:
+            callback = self._on_progress
+        self._invoke_callback(callback, 'on_progress',
+                              _sanitize_log_text(line, _MAX_LOG_LINE_CHARS))
+
+    def _emit_progress_pct(self, pct: int) -> None:
+        with self._callback_lock:
+            callback = self._on_progress_pct
+        self._invoke_callback(callback, 'on_progress_pct', pct)
+
+    def _emit_eta(self, eta: str) -> None:
+        with self._callback_lock:
+            callback = self._on_eta
+        self._invoke_callback(callback, 'on_eta', eta)
 
     def set_callbacks(self, on_log=None, on_progress=None, on_progress_pct=None,
                       on_eta=None, owner=None):
@@ -278,15 +388,22 @@ class MediaConverter:
     def init(self) -> bool:
         path = self._ffmpeg_mgr.find_ffmpeg()
         if not path:
-            self._on_log('error',
-                         f'未找到 FFmpeg，请将 {pc.FFMPEG_EXE} 放在程序目录，'
-                         f'或用包管理器安装后设置 FFMPEG_PATH')
+            self._emit_log('error',
+                           f'未找到 FFmpeg，请将 {pc.FFMPEG_EXE} 放在程序目录，'
+                           f'或用包管理器安装后设置 FFMPEG_PATH')
             return False
         ver = self._ffmpeg_mgr.get_version()
-        self._on_log('info', f'FFmpeg: {ver}')
+        self._emit_log('info', f'FFmpeg: {ver}')
+        # 指纹与首次记录不一致时不能只在文件日志里 warning：UI 日志面板必须可见
+        hash_warning = getattr(self._ffmpeg_mgr, 'ffmpeg_hash_warning', '')
+        if hash_warning:
+            for warning_line in str(hash_warning).splitlines():
+                if warning_line.strip():
+                    self._emit_log('warning', warning_line)
         self._ffmpeg_mgr.detect_gpu()
         status = self.gpu_status
-        self._gpu_warned = False
+        with self._gpu_warn_lock:
+            self._gpu_warned = False
         # 写进日志文件的一行环境摘要（排障时不用猜硬件状态）
         logger.info(
             "GPU 状态: reason=%s usable=%s hardware=%s driver=%s required=%s encoder=%s",
@@ -296,39 +413,116 @@ class MediaConverter:
             status.encoder or '-',
         )
         if status.usable:
-            self._on_log('info', f'GPU 加速: {self.gpu_name}')
+            self._emit_log('info', f'GPU 加速: {self.gpu_name}')
             if status.hardware_name:
                 driver = f'，驱动 {status.driver_version}' if status.driver_version else ''
-                self._on_log('info', f'显卡: {status.hardware_name}{driver}')
+                self._emit_log('info', f'显卡: {status.hardware_name}{driver}')
         elif status.hardware_detected:
             # 识别到显卡但不可用：必须让用户看到原因与修复方法，
             # 不能只记 DEBUG 后静默回退（旧行为会让用户以为"没识别到显卡"）。
-            self._on_log('warning', status.message or self.gpu_hint)
+            self._emit_log('warning', status.message or self.gpu_hint)
             for advice_line in (status.advice or '').splitlines():
                 if advice_line.strip():
-                    self._on_log('warning', advice_line)
-            self._on_log('info', '已自动使用 CPU 软件编码，转换仍可正常完成')
+                    self._emit_log('warning', advice_line)
+            self._emit_log('info', '已自动使用 CPU 软件编码，转换仍可正常完成')
         else:
-            self._on_log('info', '未检测到可用的显卡硬件编码，使用 CPU 软件编码')
+            self._emit_log('info', '未检测到可用的显卡硬件编码，使用 CPU 软件编码')
         return True
 
+    @staticmethod
+    def _terminate_processes(processes) -> None:
+        """非阻塞地终止一批子进程（terminate 兜底 kill；不 wait，回收交给持有线程）"""
+        for proc in processes:
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+            except (OSError, ValueError):
+                pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except (OSError, ValueError):
+                pass
+
     def cleanup(self):
+        """终止全部活跃子进程（全局取消）。
+
+        只 terminate/kill、**不 wait**：对同一个 ``Popen`` 的回收交给持有它的
+        线程（``_run_ffmpeg`` / ``_run_capture`` / split_segments 的 finally
+        会 wait 收尸），避免 GUI / TUI 线程与工作线程同时 wait 同一个 Popen。
+        """
         self._cancel_event.set()
         with self._process_lock:
             self._cancel_gen += 1
             procs = list(self._active_processes)
             self._active_processes.clear()
-        for proc in procs:
-            if proc.poll() is None:
-                try:
-                    proc.terminate()
-                    proc.wait(timeout=3)
-                except (OSError, subprocess.TimeoutExpired):
-                    try:
-                        proc.kill()
-                        proc.wait(timeout=2)
-                    except (OSError, subprocess.TimeoutExpired):
-                        pass
+            self._process_owners.clear()
+        self._terminate_processes(procs)
+
+    def cancel_owner(self, owner) -> None:
+        """按 owner（任务 / 批次作用域）取消：只终止该 owner 的子进程。
+
+        与 ``cleanup()`` 的区别：不置位全局取消标志、不递增全局取消代际，
+        因此不会影响同一 converter 上其它 owner 正在跑的转换 / 探测子进程。
+        后续携带同一 ``owner`` 的 ``convert()`` / ``run_command()`` 会立即拒绝，
+        直到调用方 ``release_owner(owner)`` 释放。
+        """
+        if owner is None:
+            self.cleanup()
+            return
+        with self._process_lock:
+            self._cancelled_owners.add(owner)
+            procs = [proc for proc, proc_owner in self._process_owners.items()
+                     if proc_owner is owner]
+        self._terminate_processes(procs)
+
+    def release_owner(self, owner) -> None:
+        """批次结束：释放 owner 的取消状态与残留进程映射（由队列在 finally 调用）"""
+        if owner is None:
+            return
+        with self._process_lock:
+            self._cancelled_owners.discard(owner)
+            stale = [proc for proc, proc_owner in self._process_owners.items()
+                     if proc_owner is owner]
+            for proc in stale:
+                self._process_owners.pop(proc, None)
+
+    def _cancellation_requested(self, gen: Optional[int] = None,
+                                owner=None) -> bool:
+        """当前任务是否应取消（全局取消 / 代际变化 / 所属 owner 被取消）"""
+        with self._process_lock:
+            if self._cancel_event.is_set():
+                return True
+            if gen is not None and gen != self._cancel_gen:
+                return True
+            return owner is not None and owner in self._cancelled_owners
+
+    def _reserve_output(self, output_file: str) -> bool:
+        """登记在途输出路径；已被其它任务占用时返回 False（防并发写同一文件）"""
+        key = os.path.normcase(os.path.abspath(output_file))
+        with self._inflight_lock:
+            if key in self._inflight_outputs:
+                return False
+            self._inflight_outputs.add(key)
+            return True
+
+    def _release_output(self, output_file: str) -> None:
+        key = os.path.normcase(os.path.abspath(output_file))
+        with self._inflight_lock:
+            self._inflight_outputs.discard(key)
+
+    def _warn_gpu_unusable_once(self) -> None:
+        """用户勾选 GPU 但硬件不可用时提示一次（多线程并发下只提示一次）"""
+        with self._gpu_warn_lock:
+            if self._gpu_warned:
+                return
+            self._gpu_warned = True
+        status = self.gpu_status
+        self._emit_log('warning',
+                       f'GPU 加速不可用，本次将使用 CPU 编码：{self.gpu_hint}')
+        for advice_line in (status.advice or '').splitlines():
+            if advice_line.strip():
+                self._emit_log('warning', advice_line)
 
     def reset_cancellation(self):
         """用户显式开始新任务前的授权调用：解除上次取消状态并递增代际。
@@ -369,10 +563,47 @@ class MediaConverter:
         """命令构建器（剪辑页的高级导出命令复用其编码器/质量参数）"""
         return self._cmd_builder
 
+    @staticmethod
+    def _output_ext_allowed(output_file: str) -> bool:
+        return Path(output_file).suffix.lower() in _ALLOWED_OUTPUT_EXTS
+
+    def _validate_output_target(self, output_file: str, opts: ConvertOptions):
+        """校验输出路径并返回 ``(规范化绝对路径, 允许根, 错误信息)``
+
+        ``opts.output_dir`` 一旦给出，``validate_output_dir()`` 的返回值（规范化
+        后的允许根）必须真正用于约束输出路径，而不能校验完就丢弃。
+        """
+        allowed_root = None
+        if opts.output_dir:
+            validated_root = validate_output_dir(opts.output_dir)
+            if validated_root is None:
+                return None, None, f'无效输出目录: {opts.output_dir}'
+            allowed_root = validated_root
+        validated_output = validate_output_path(
+            output_file, allowed_root=allowed_root)
+        if validated_output is None:
+            if allowed_root is not None:
+                return None, allowed_root, (
+                    f'输出路径不在允许的输出目录内或文件名非法: {output_file}')
+            return None, None, f'输出路径非法: {output_file}'
+        if not self._output_ext_allowed(validated_output):
+            return None, allowed_root, f'不支持的输出格式: {output_file}'
+        return validated_output, allowed_root, ''
+
+    def _resolve_io_paths(self, input_file: str, output_file: str,
+                          opts: ConvertOptions):
+        """规范化输入 / 输出路径并校验输出目标；返回 ``(输入, 输出, 错误)``"""
+        output_abs, _root, error = self._validate_output_target(output_file, opts)
+        if error:
+            return None, None, error
+        input_abs = os.path.abspath(input_file) if input_file else ''
+        return input_abs, output_abs, ''
+
     def run_command(self, cmd: List[str], input_file: str, output_file: str,
                     opts: Optional[ConvertOptions] = None,
                     add_to_history: bool = False,
-                    progress_duration: Optional[float] = None) -> bool:
+                    progress_duration: Optional[float] = None,
+                    owner=None) -> bool:
         """执行一条由调用方构建的 FFmpeg 命令（剪辑页高级导出用）
 
         复用 ``_run_ffmpeg`` 的进度 / 取消 / 超时 / 失败诊断 / 半成品清理，
@@ -387,22 +618,156 @@ class MediaConverter:
             add_to_history: 是否写历史（默认 False）
             progress_duration: 真实输出时长（秒）；高级 / 多段导出的输出是
                 选区 span 或多段总时长，用它做进度基准，避免按源全时长估算
+            owner: 可选取消作用域（批量队列按 owner 取消时使用）
 
         Returns:
             bool: 是否成功
         """
         if not self.ffmpeg_path:
-            self._on_log('error', 'FFmpeg 未初始化')
+            self._emit_log('error', 'FFmpeg 未初始化')
             return False
+        if (not isinstance(cmd, (list, tuple)) or not cmd
+                or not all(isinstance(part, str) for part in cmd)):
+            self._emit_log('error', '导出命令格式无效')
+            return False
+        cmd = list(cmd)
+        # 只允许执行已解析的 FFmpeg（调用方不能借 run_command 执行任意 argv）
+        if not _same_file(cmd[0], self.ffmpeg_path):
+            self._emit_log('error', '导出命令未使用已解析的 FFmpeg，已拒绝执行')
+            return False
+        opts = opts or ConvertOptions()
+        if opts.output_dir:
+            validated_root = validate_output_dir(opts.output_dir)
+            if validated_root is None:
+                self._emit_log('error', f'无效输出目录: {opts.output_dir}')
+                return False
+        validated_output, _root, error = self._validate_output_target(
+            output_file, opts)
+        if error:
+            self._emit_log('error', error)
+            return False
+        if _same_file(input_file, validated_output):
+            self._emit_log('error', '输出文件不能与输入文件相同，请换一个输出文件名')
+            return False
+        # 命令自身的输入参数也不能与输出相同（否则 -y 会截断源文件）
+        for index, token in enumerate(cmd[:-1]):
+            if token == '-i' and _same_file(cmd[index + 1], validated_output):
+                self._emit_log('error', '输出文件不能与输入文件相同，请换一个输出文件名')
+                return False
         with self._process_lock:
             if self._cancel_event.is_set():
-                self._on_log('error', '上次操作已取消，请重新开始')
+                self._emit_log('error', '上次操作已取消，请重新开始')
                 return False
             gen = self._cancel_gen
-        return self._run_ffmpeg(
-            cmd, input_file, output_file, Path(output_file).suffix.lower(),
-            opts or ConvertOptions(), add_to_history, gen,
-            progress_duration=progress_duration)
+        if not self._reserve_output(validated_output):
+            self._emit_log('error',
+                           f'输出文件正在被另一个任务写入，请稍后重试: {output_file}')
+            return False
+        try:
+            return self._run_ffmpeg(
+                cmd, input_file, output_file, Path(output_file).suffix.lower(),
+                opts, add_to_history, gen,
+                progress_duration=progress_duration, owner=owner)
+        finally:
+            self._release_output(validated_output)
+
+    # ── 临时输出 / 进程收尸辅助 ──
+
+    @staticmethod
+    def _unique_temp_output(output_file: str) -> str:
+        """在输出文件同目录生成唯一临时文件名（保留扩展名，供 FFmpeg 识别容器）"""
+        directory = os.path.dirname(output_file) or '.'
+        name = os.path.basename(output_file)
+        stem, ext = os.path.splitext(name)
+        if not stem:
+            stem = 'output'
+        for _ in range(20):
+            candidate = os.path.join(
+                directory, f'.{stem}.mc-tmp-{uuid.uuid4().hex[:12]}{ext}')
+            if not os.path.exists(candidate):
+                return candidate
+        return os.path.join(
+            directory, f'.{stem}.mc-tmp-{uuid.uuid4().hex}{ext}')
+
+    @staticmethod
+    def _temp_segment_info(final_pattern: str):
+        """为分段输出 pattern 生成同目录临时前缀信息"""
+        final_pattern = os.path.abspath(final_pattern)
+        directory = os.path.dirname(final_pattern) or '.'
+        name = os.path.basename(final_pattern)
+        final_prefix, suffix = name.split('%03d', 1)
+        token = uuid.uuid4().hex[:12]
+        temp_prefix = f'.mc-tmp-{token}_{final_prefix}'
+        tmp_pattern = os.path.join(directory, f'{temp_prefix}%03d{suffix}')
+        return tmp_pattern, {
+            'directory': directory,
+            'temp_prefix': temp_prefix,
+            'suffix': suffix,
+            'final_prefix': final_prefix,
+        }
+
+    @staticmethod
+    def _remove_file(path: str) -> None:
+        try:
+            if os.path.isfile(path):
+                os.unlink(path)
+        except OSError as exc:
+            logger.warning("删除临时文件失败: %s (%s)", path, exc)
+
+    @staticmethod
+    def _close_process_pipes(process) -> None:
+        """关闭子进程管道（超时 / 结束收尾用，避免句柄泄漏）"""
+        for stream_name in ('stdout', 'stderr', 'stdin'):
+            stream = getattr(process, stream_name, None)
+            close = getattr(stream, 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, ValueError):
+                    pass
+
+    def _temp_segment_files(self, info) -> List[str]:
+        directory = info['directory']
+        temp_prefix = info['temp_prefix']
+        suffix = info['suffix']
+        try:
+            return sorted(
+                str(path) for path in Path(directory).iterdir()
+                if path.name.startswith(temp_prefix) and path.name.endswith(suffix))
+        except OSError as exc:
+            logger.warning("读取临时分段目录失败: %s (%s)", directory, exc)
+            return []
+
+    def _remove_temp_segments(self, info) -> None:
+        for path in self._temp_segment_files(info):
+            self._remove_file(path)
+
+    def _promote_segments(self, info) -> bool:
+        """把临时分段文件改名为最终命名；没有任何临时文件时按旧行为返回 True"""
+        temp_files = self._temp_segment_files(info)
+        if not temp_files:
+            return True
+        directory = info['directory']
+        temp_prefix = info['temp_prefix']
+        suffix = info['suffix']
+        final_prefix = info['final_prefix']
+        renamed: List[str] = []
+        try:
+            for path in temp_files:
+                name = os.path.basename(path)
+                remainder = name[len(temp_prefix):]
+                if suffix and remainder.endswith(suffix):
+                    remainder = remainder[:-len(suffix)]
+                if not remainder.isdigit():
+                    continue
+                target = os.path.join(directory, f'{final_prefix}{remainder}{suffix}')
+                os.replace(path, target)
+                renamed.append(target)
+        except OSError as exc:
+            logger.error("写入分段输出失败: %s", exc)
+            # 已改名的保留（新成品），未改名的临时文件交给 finally 清理
+            return False
+        return True
 
     def split_segments(self, input_file: str, output_dir: str, seconds: int,
                        prefix: str = 'part') -> List[str]:
@@ -424,44 +789,71 @@ class MediaConverter:
         except OSError as exc:
             logger.warning("创建分段目录失败: %s", exc)
             return []
+        input_abs = os.path.abspath(input_file)
         suffix = Path(input_file).suffix or '.mp4'
-        pattern = str(Path(output_dir) / f'{prefix}_%03d{suffix}')
-        cmd = [self.ffmpeg_path, '-y', '-i', input_file, '-c', 'copy',
+        final_pattern = str(Path(output_dir) / f'{prefix}_%03d{suffix}')
+        tmp_pattern, segment_info = self._temp_segment_info(final_pattern)
+        cmd = [self.ffmpeg_path, '-y', '-i', input_abs, '-c', 'copy',
                '-map', '0', '-f', 'segment',
                '-segment_time', str(max(1, int(seconds))),
-               '-reset_timestamps', '1', pattern]
+               '-reset_timestamps', '1', tmp_pattern]
         process = None
+        need_reap = False
+        stderr = ''
         try:
             process = subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True, encoding='utf-8', errors='replace',
                 **pc.no_window_kwargs())
             self._register_process(process)
-            timeout = max(600.0, self.get_duration(input_file) * 2 + 120)
+            timeout = min(_MAX_TOTAL_TIMEOUT,
+                          max(600.0, self.get_duration(input_abs) * 2 + 120))
             _out, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
+            need_reap = True
             logger.warning("分段导出超时，已终止")
             if process is not None:
-                process.kill()
                 try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                    process.kill()
+                except (OSError, ValueError):
                     pass
+            self._emit_log('error', '分段导出超时，已终止（已保留完整文件）')
             return []
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            need_reap = True
             logger.warning("分段导出失败: %s", exc)
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                except (OSError, ValueError):
+                    pass
             return []
         finally:
             if process is not None:
+                self._close_process_pipes(process)
+                if need_reap:
+                    try:
+                        process.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
                 self._unregister_process(process)
         if process.returncode != 0:
-            self._on_log('error', '分段导出失败（已保留完整文件）')
+            self._remove_temp_segments(segment_info)
+            self._emit_log('error', '分段导出失败（已保留完整文件）')
             logger.warning("分段导出失败（退出码 %s）: %s",
-                           process.returncode, (stderr or '')[-500:])
+                           process.returncode,
+                           _sanitize_log_text(stderr or '')[-500:])
             return []
+        if not self._promote_segments(segment_info):
+            self._remove_temp_segments(segment_info)
+            self._emit_log('error', '分段导出失败（写入分段文件时出错）')
+            return []
+        self._remove_temp_segments(segment_info)
         files = sorted(str(path) for path in Path(output_dir).glob(
             f'{prefix}_*{suffix}'))
-        self._on_log('info', f'已切分为 {len(files)} 段: {output_dir}')
+        self._emit_log('info', f'已切分为 {len(files)} 段: {output_dir}')
         return files
 
     def extract_subtitles(self, input_file: str, track: int,
@@ -478,38 +870,72 @@ class MediaConverter:
         """
         if not self.ffmpeg_path:
             return False
-        cmd = [self.ffmpeg_path, '-y', '-i', input_file,
-               '-map', f'0:s:{int(track)}', '-c:s', 'srt', output_file]
+        output_abs = os.path.abspath(output_file)
+        temp_output = self._unique_temp_output(output_abs)
+        cmd = [self.ffmpeg_path, '-y', '-i', os.path.abspath(input_file),
+               '-map', f'0:s:{int(track)}', '-c:s', 'srt', temp_output]
         process = None
+        need_reap = False
+        stderr = ''
         try:
             process = subprocess.Popen(
-                cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                cmd, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
                 text=True, encoding='utf-8', errors='replace',
                 **pc.no_window_kwargs())
             self._register_process(process)
             _out, stderr = process.communicate(
                 timeout=FFMPEG_SUBPROCESS_TIMEOUT)
         except subprocess.TimeoutExpired:
+            need_reap = True
             logger.warning("字幕提取超时，已终止")
             if process is not None:
-                process.kill()
                 try:
-                    process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
+                    process.kill()
+                except (OSError, ValueError):
                     pass
+            self._remove_file(temp_output)
             return False
         except (OSError, subprocess.SubprocessError, ValueError) as exc:
+            need_reap = True
             logger.warning("字幕提取失败: %s", exc)
+            if process is not None:
+                try:
+                    if process.poll() is None:
+                        process.kill()
+                except (OSError, ValueError):
+                    pass
+            self._remove_file(temp_output)
             return False
         finally:
             if process is not None:
+                self._close_process_pipes(process)
+                if need_reap:
+                    try:
+                        process.wait(timeout=5)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
                 self._unregister_process(process)
-        if process.returncode != 0 or not os.path.isfile(output_file):
+        if process.returncode != 0:
+            self._remove_file(temp_output)
             logger.warning("字幕提取失败（退出码 %s）: %s",
-                           process.returncode, (stderr or '')[-500:])
-            self._on_log('error', '字幕提取失败（可能不是文本字幕轨）')
+                           process.returncode,
+                           _sanitize_log_text(stderr or '')[-500:])
+            self._emit_log('error', '字幕提取失败（可能不是文本字幕轨）')
             return False
-        self._on_log('info', f'字幕已提取: {output_file}')
+        if os.path.isfile(temp_output):
+            try:
+                os.replace(temp_output, output_abs)
+            except OSError as exc:
+                logger.warning("写入字幕文件失败: %s (%s)", output_abs, exc)
+                self._remove_file(temp_output)
+                self._emit_log('error', '字幕提取失败（无法写入目标文件）')
+                return False
+        elif not os.path.isfile(output_abs):
+            # 兼容测试桩 / 外部直接写最终路径的情况；真实 FFmpeg 一定写临时名
+            self._emit_log('error', '字幕提取失败（未生成字幕文件）')
+            return False
+        self._emit_log('info', f'字幕已提取: {output_file}')
         return True
 
     def estimate_output_size(self, input_file: str, opts: ConvertOptions) -> Optional[float]:
@@ -625,7 +1051,8 @@ class MediaConverter:
 
     def _report_failure(self, cmd: List[str], output_file: str, returncode: Optional[int],
                         output_lines, produced: bool,
-                        failure_sink: Optional[Dict] = None) -> str:
+                        failure_sink: Optional[Dict] = None,
+                        on_log: Optional[Callable] = None) -> str:
         """把失败原因同时送到日志面板与日志文件（日志必须具体、可排查）
 
         Args:
@@ -635,27 +1062,31 @@ class MediaConverter:
             output_lines: FFmpeg 输出行（含错误行）
             produced: 输出文件是否已生成
             failure_sink: 可选的诊断信息载体，供调用方决定是否回退 CPU 重试
+            on_log: 可选的日志回调快照（由 ``_run_ffmpeg`` 传入，保证线程安全与异常隔离）
 
         Returns:
             str: 中文原因摘要
         """
+        emit = on_log or self._emit_log
+        safe_lines = [_sanitize_log_text(line) for line in (output_lines or [])]
         explanation = self._explain_failure(output_lines, returncode)
         rc_text = '未知' if returncode is None else str(returncode)
         if failure_sink is not None:
             failure_sink.update({
                 'returncode': returncode,
                 'explanation': explanation,
-                'lines': list(output_lines or []),
+                'lines': list(safe_lines),
                 'produced': produced,
             })
-        self._on_log('error', f'转换失败: {explanation}')
-        self._on_log('error', f'FFmpeg 返回码: {rc_text}')
-        shown = [line for line in (output_lines or [])
+        emit('error', f'转换失败: {explanation}')
+        emit('error', f'FFmpeg 返回码: {rc_text}')
+        shown = [line for line in safe_lines
                  if not any(key in line for key in ('frame=', 'size=', 'time=', 'out_time_ms'))]
         for line in shown[-5:]:
-            self._on_log('error', line)
+            emit('error', line)
         if produced:
-            self._on_log('warning', f'注意: 输出文件已生成但 FFmpeg 报错，文件可能不完整: {output_file}')
+            emit('warning',
+                 f'注意: 输出文件已生成但 FFmpeg 报错，文件可能不完整: {output_file}')
 
         try:
             size_text = f'{os.path.getsize(output_file) / 1024 / 1024:.2f} MB'
@@ -667,11 +1098,11 @@ class MediaConverter:
             "转换失败\n"
             f"  返回码: {rc_text}\n"
             f"  原因: {explanation}\n"
-            f"  命令: {_format_cmd(cmd)}\n"
-            f"  输出文件: {output_file}（{size_text}）\n"
+            f"  命令: {_sanitize_log_text(_format_cmd(cmd), 0)}\n"
+            f"  输出文件: {_sanitize_log_text(output_file, 0)}（{size_text}）\n"
             f"  FFmpeg 输出（最后 {_FAILURE_TAIL_LINES} 行）:\n{body}"
         )
-        self._on_log('warning', f'完整命令与错误输出已写入日志: {log_path}')
+        emit('warning', f'完整命令与错误输出已写入日志: {log_path}')
         return explanation
 
     @staticmethod
@@ -680,6 +1111,9 @@ class MediaConverter:
 
         运行前已存在的文件不删：那时旧内容已被 ``-y`` 覆盖，删除只会让用户
         失去更多；新建的文件则是纯半成品，留着会被误当成成品。
+
+        注意：``_run_ffmpeg`` 正常路径已改为「临时输出 + 成功后 os.replace」，
+        旧输出不再被 ``-y`` 截断；本方法保留给未走临时名时的旧行为与测试。
         """
         if snapshot is not None:
             return
@@ -690,18 +1124,112 @@ class MediaConverter:
         except OSError as exc:
             logger.warning("删除未完成的输出文件失败: %s (%s)", output_file, exc)
 
+    @staticmethod
+    def _normalize_command_paths(cmd: List[str], output_token: str) -> List[str]:
+        """规范化执行命令里的输入/输出路径（防 ``-`` 开头被当选项 / 依赖 CWD）"""
+        result = list(cmd)
+        for index in range(len(result) - 1):
+            if result[index] != '-i':
+                continue
+            value = result[index + 1]
+            if not isinstance(value, str) or not value or value == '-':
+                continue
+            if '=' in value or value.startswith(
+                    ('lavfi', 'movie=', 'amovie=', 'concat:')):
+                continue
+            result[index + 1] = os.path.abspath(value)
+        if result:
+            result[-1] = output_token
+        return result
+
+    def _prepare_exec_command(self, cmd: List[str], output_file: str):
+        """把命令的输出目标改写到同目录唯一临时名。
+
+        返回 ``(执行命令, 临时文件路径, 分段临时信息)``；无法安全识别输出参数
+        （例如命令尾部不是输出文件也不匹配分段 pattern）时返回 ``None``，
+        调用方退回旧行为（直接写最终路径）。
+        """
+        if not cmd or not isinstance(cmd[-1], str) or not cmd[-1]:
+            return None
+        last = cmd[-1]
+        output_abs = os.path.abspath(output_file)
+        if '%03d' in last:
+            check_path = os.path.abspath(last.replace('%03d', '000', 1))
+            if os.path.normcase(check_path) != os.path.normcase(output_abs):
+                return None
+            tmp_pattern, info = self._temp_segment_info(last)
+            exec_cmd = self._normalize_command_paths(cmd, tmp_pattern)
+            return exec_cmd, None, info
+        if os.path.normcase(os.path.abspath(last)) != os.path.normcase(output_abs):
+            return None
+        temp_path = self._unique_temp_output(output_abs)
+        exec_cmd = self._normalize_command_paths(cmd, temp_path)
+        return exec_cmd, temp_path, None
+
+    def _promote_temp_output(self, temp_path: str, output_file: str,
+                             failure_sink: Optional[Dict] = None) -> bool:
+        """把临时输出原子替换到调用方路径；失败时保留旧文件并返回 False"""
+        try:
+            os.replace(temp_path, output_file)
+        except OSError as exc:
+            logger.error("写入输出文件失败: %s -> %s (%s)",
+                         temp_path, _sanitize_log_text(output_file, 0), exc)
+            self._emit_log(
+                'error',
+                f'无法写入输出文件（可能被占用或权限不足）: {output_file}')
+            if failure_sink is not None:
+                failure_sink.update({
+                    'returncode': None,
+                    'explanation': '输出文件无法写入（请检查路径、权限与磁盘空间）',
+                    'lines': ['error opening output file: permission denied'],
+                    'produced': False,
+                })
+            self._remove_file(temp_path)
+            return False
+        return True
+
     def _run_ffmpeg(self, cmd: List[str], input_file: str, output_file: str,
                     output_ext: str, opts: ConvertOptions, add_to_history: bool = True,
                     gen: Optional[int] = None,
                     failure_sink: Optional[Dict] = None,
-                    progress_duration: Optional[float] = None) -> bool:
+                    progress_duration: Optional[float] = None,
+                    owner=None) -> bool:
+        """执行 FFmpeg 并回收结果。
+
+        输出保护（P1 #4）：命令的输出目标会被改写到同目录唯一临时名，成功后再
+        ``os.replace`` 到调用方路径；失败 / 取消 / 超时只清理临时文件，运行前
+        已存在的旧输出原样保留。分段 pattern 同样先写临时前缀、成功后改名。
+        回调在入口处加锁快照，逐次调用隔离异常；输出行进入 UI / 日志前统一清洗
+        控制字符，错误行有界收集。
+        """
         process = None
         reader_thread = None
         snapshot = None
         keep_output = False
         started = False
+        temp_path: Optional[str] = None
+        segment_info: Optional[dict] = None
+        on_log, on_progress, on_progress_pct, on_eta = self._snapshot_callbacks()
+
+        def emit_log(level: str, message: str) -> None:
+            self._invoke_callback(on_log, 'on_log', level,
+                                  _sanitize_log_text(message, 4000))
+
+        def emit_progress(line: str) -> None:
+            self._invoke_callback(on_progress, 'on_progress',
+                                  _sanitize_log_text(line, _MAX_LOG_LINE_CHARS))
+
+        def emit_pct(pct: int) -> None:
+            self._invoke_callback(on_progress_pct, 'on_progress_pct', pct)
+
+        def emit_eta(eta: str) -> None:
+            self._invoke_callback(on_eta, 'on_eta', eta)
+
         try:
-            total_duration = self.get_duration(input_file)
+            if self._cancellation_requested(gen, owner):
+                return False
+            exec_input = os.path.abspath(input_file) if input_file else input_file
+            total_duration = self.get_duration(exec_input)
             if progress_duration is not None and progress_duration > 0:
                 total_duration = float(progress_duration)
             if opts.trim_duration:
@@ -711,24 +1239,35 @@ class MediaConverter:
             if total_duration <= 0 and Path(input_file).suffix.lower() in IMAGE_EXTS:
                 total_duration = 5.0
 
-            logger.debug(f"FFmpeg 命令: {_format_cmd(cmd)}")
-            # 运行前输出文件快照：用于判断"是否真的写出来了"（旧文件可能残留）
-            snapshot = self._output_snapshot(output_file)
+            logger.debug("FFmpeg 命令: %s", _sanitize_log_text(_format_cmd(cmd), 0))
+            prepared = self._prepare_exec_command(cmd, output_file)
+            if prepared is not None:
+                exec_cmd, temp_path, segment_info = prepared
+            else:
+                exec_cmd = list(cmd)
+            temp_mode = temp_path is not None or segment_info is not None
+            # 旧行为（未改写到临时名）时记录运行前输出文件快照，用于失败清理判断
+            snapshot = None if temp_mode else self._output_snapshot(output_file)
 
             with self._process_lock:
-                if self._cancel_event.is_set():
-                    return False
-                if gen is not None and gen != self._cancel_gen:
+                if (self._cancel_event.is_set()
+                        or (gen is not None and gen != self._cancel_gen)
+                        or (owner is not None and owner in self._cancelled_owners)):
                     return False
                 process = subprocess.Popen(
-                    cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                    exec_cmd, stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                     text=True, encoding='utf-8', errors='replace',
                     **pc.no_window_kwargs()
                 )
                 self._active_processes.add(process)
+                if owner is not None:
+                    self._process_owners[process] = owner
+                else:
+                    self._process_owners.pop(process, None)
                 started = True
 
-            error_lines = []
+            error_lines = deque(maxlen=_MAX_ERROR_LINES)
             tail_lines = deque(maxlen=80)
 
             # 用独立读取线程消费 stdout 管道，主线程以非阻塞方式取行，
@@ -752,9 +1291,13 @@ class MediaConverter:
             # 首次等待给足（短任务至少 600s，长任务 ×10）；一旦收到进度行就按
             # 「无进度 180s」续期。这样慢但健康的转码（4K/HEVC slow、滤镜初始化慢）
             # 不会被初始阈值误杀，真正挂死的进程也会在最后一次进度输出 3 分钟后终止。
+            # 同时受绝对运行时间上限约束，防止无限续期永久占用队列槽位。
             stall_timeout = 180.0
-            deadline = time.monotonic() + max_wait
+            started_at = time.monotonic()
+            deadline = started_at + max_wait
+            absolute_deadline = started_at + _MAX_TOTAL_TIMEOUT
             timed_out = False
+            hit_absolute = False
 
             while True:
                 try:
@@ -768,43 +1311,58 @@ class MediaConverter:
                         reader_thread.join(timeout=2.0)
                         draining = True
                         continue
-                    if time.monotonic() >= deadline:
+                    now = time.monotonic()
+                    if now >= absolute_deadline:
+                        timed_out = True
+                        hit_absolute = True
+                        break
+                    if now >= deadline:
                         timed_out = True
                         break
                     continue
                 if line is None:
                     break
-                line = line.strip()
+                line = _sanitize_log_text(line, _MAX_LOG_LINE_CHARS).strip()
                 if not line:
                     continue
                 tail_lines.append(line)
                 if any(x in line for x in ['frame=', 'size=', 'time=', 'out_time_ms']):
-                    deadline = max(deadline, time.monotonic() + stall_timeout)
-                    self._on_progress(line)
+                    deadline = min(max(deadline, time.monotonic() + stall_timeout),
+                                   absolute_deadline)
+                    emit_progress(line)
                     pct = self._progress.parse_progress(line, total_duration)
                     if pct is not None:
-                        self._on_progress_pct(pct)
+                        emit_pct(pct)
                     eta = self._progress.compute_eta(line, total_duration)
                     if eta:
-                        self._on_eta(eta)
+                        emit_eta(eta)
                 elif _FFMPEG_ERROR_RE.search(line):
                     error_lines.append(line)
-                    self._on_log('error', line)
+                    emit_log('error', line)
 
             if timed_out:
+                if hit_absolute:
+                    timeout_message = (
+                        f'转换超时（已超过最长运行时间上限 '
+                        f'{int(_MAX_TOTAL_TIMEOUT)}s），已终止')
+                else:
+                    timeout_message = f'转换超时 ({max_wait}s 未完成且无进度输出)，已终止'
                 if failure_sink is not None:
                     failure_sink.update({'returncode': None, 'timed_out': True,
                                          'explanation': '转换超时', 'lines': list(tail_lines),
                                          'produced': False})
-                self._on_log('error', f'转换超时 ({max_wait}s 未完成且无进度输出)，已终止')
+                emit_log('error', timeout_message)
                 logger.error(
                     "FFmpeg 执行超时，强制终止\n"
-                    f"  超时阈值: {max_wait}s\n"
-                    f"  命令: {_format_cmd(cmd)}\n"
+                    f"  原因: {timeout_message}\n"
+                    f"  命令: {_sanitize_log_text(_format_cmd(cmd), 0)}\n"
                     f"  最后输出:\n" + '\n'.join(list(tail_lines)[-10:])
                 )
                 try:
                     process.kill()
+                except (OSError, subprocess.TimeoutExpired):
+                    pass
+                try:
                     process.wait(timeout=5)
                 except (OSError, subprocess.TimeoutExpired):
                     pass
@@ -814,63 +1372,84 @@ class MediaConverter:
             # 真实返回码；否则成功转换也会被判成"返回码: None"。
             returncode = self._wait_returncode(process)
 
-            if self._cancel_event.is_set() or (gen is not None and gen != self._cancel_gen):
-                self._on_log('warning', '转换已取消')
+            if self._cancellation_requested(gen, owner):
+                emit_log('warning', '转换已取消')
                 logger.info("转换已取消，未写入历史记录")
                 return False
 
-            produced = self._output_produced(output_file, snapshot)
-
             if returncode == 0:
+                if temp_path is not None:
+                    if self._output_produced(temp_path, None):
+                        if not self._promote_temp_output(
+                                temp_path, output_file, failure_sink):
+                            return False
+                    else:
+                        # 兼容旧调用 / 测试桩：命令可能直接把最终路径写出来。
+                        # 清理空临时文件后沿用旧语义（rc==0 即成功），不动旧文件。
+                        self._remove_file(temp_path)
+                elif segment_info is not None:
+                    if not self._promote_segments(segment_info):
+                        if failure_sink is not None:
+                            failure_sink.update({
+                                'returncode': None,
+                                'explanation': '输出文件无法写入（请检查路径、权限与磁盘空间）',
+                                'lines': ['error opening output file: permission denied'],
+                                'produced': False,
+                            })
+                        self._remove_temp_segments(segment_info)
+                        emit_log('error', '写入分段输出失败（请检查路径、权限与磁盘空间）')
+                        return False
+                    self._remove_temp_segments(segment_info)
                 try:
                     size = os.path.getsize(output_file) / 1024 / 1024
                 except OSError as e:
                     logger.warning(f"输出文件大小获取失败: {e}")
                     size = 0.0
-                self._on_log('info', f'转换成功: {size:.2f} MB')
-                logger.info(f"转换成功: {input_file} -> {output_file} ({size:.2f} MB)")
-                if add_to_history:
-                    target_format = output_ext.replace('.', '')
-                    self.history.add_record(input_file, target_format, opts, output_file)
+                emit_log('info', f'转换成功: {size:.2f} MB')
+                logger.info("转换成功: %s -> %s (%.2f MB)",
+                            _sanitize_log_text(exec_input, 0),
+                            _sanitize_log_text(output_file, 0), size)
+                # 成品已经生成：先保底保留输出，再写历史 —— 历史写入失败
+                # 不能把成功结果吞成「转换失败」并让 finally 删掉成品。
                 keep_output = True
+                if add_to_history:
+                    self._record_history(exec_input, output_ext, opts, output_file)
                 return True
 
-            if returncode is None and produced:
-                # 进程退出状态无法确定（例如被外部工具回收），但输出确实生成了：
-                # 判定为完成并明确告知，避免"转换完成却提示失败"。
-                try:
-                    size = os.path.getsize(output_file) / 1024 / 1024
-                except OSError:
-                    size = 0.0
-                message = (f'转换完成: {size:.2f} MB'
-                           f'（FFmpeg 未返回退出状态，已按输出文件判定成功）')
-                self._on_log('warning', message)
-                logger.warning(f"{message} 输出: {output_file}")
-                if add_to_history:
-                    target_format = output_ext.replace('.', '')
-                    self.history.add_record(input_file, target_format, opts, output_file)
-                keep_output = True
-                return True
+            # P2 #9：returncode 为 None（无法确认退出状态）一律按失败处理，
+            # 不能凭「输出文件存在」把截断 / 半成品文件记成成功。
+            produced = (False if temp_mode
+                        else self._output_produced(output_file, snapshot))
 
             self._report_failure(cmd, output_file, returncode,
-                                 list(tail_lines) + error_lines, produced,
-                                 failure_sink=failure_sink)
+                                 list(tail_lines) + list(error_lines), produced,
+                                 failure_sink=failure_sink, on_log=emit_log)
             return False
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, TypeError, AttributeError) as e:
-            self._on_log('error', f'错误: {e}')
-            logger.error(f"FFmpeg 执行错误: {e}", exc_info=True)
+            emit_log('error', f'错误: {e}')
+            logger.error("FFmpeg 执行错误: %s", _sanitize_log_text(e, 0), exc_info=True)
             return False
         finally:
             if process is not None:
-                if process.poll() is None:
-                    try:
-                        process.terminate()
-                        process.wait(timeout=3)
-                    except (OSError, subprocess.TimeoutExpired):
+                try:
+                    if process.poll() is None:
                         try:
-                            process.kill()
+                            process.terminate()
                         except OSError:
                             pass
+                        try:
+                            process.wait(timeout=3)
+                        except (OSError, subprocess.TimeoutExpired):
+                            try:
+                                process.kill()
+                            except OSError:
+                                pass
+                            try:
+                                process.wait(timeout=5)
+                            except (OSError, subprocess.TimeoutExpired):
+                                pass
+                except (OSError, ValueError):
+                    pass
                 stdout = getattr(process, 'stdout', None)
                 if stdout is not None and hasattr(stdout, 'close'):
                     try:
@@ -881,23 +1460,71 @@ class MediaConverter:
                     reader_thread.join(timeout=2)
                 with self._process_lock:
                     self._active_processes.discard(process)
+                    self._process_owners.pop(process, None)
             if started and not keep_output:
-                self._cleanup_partial_output(output_file, snapshot)
+                if temp_path is not None:
+                    self._remove_file(temp_path)
+                elif segment_info is not None:
+                    self._remove_temp_segments(segment_info)
+                else:
+                    self._cleanup_partial_output(output_file, snapshot)
+
+    def _record_history(self, input_file: str, output_ext: str,
+                        opts: ConvertOptions, output_file: str) -> None:
+        """写一条转换历史；失败只记日志，绝不影响已成功产出的成品。"""
+        try:
+            self.history.add_record(
+                input_file, output_ext.replace('.', ''), opts, output_file)
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            logger.warning("写入转换历史失败（不影响转换结果）: %s",
+                           _sanitize_log_text(exc, 0))
+
+    @staticmethod
+    def _strip_extra_args(args: List[str], extra_args: List[str]) -> List[str]:
+        """移除 builder 已追加的 extra_args（由 converter 统一放到 -map_metadata 之后）"""
+        if not extra_args:
+            return list(args)
+        result: List[str] = []
+        index = 0
+        size = len(extra_args)
+        while index < len(args):
+            if args[index:index + size] == extra_args:
+                index += size
+                continue
+            result.append(args[index])
+            index += 1
+        return result
 
     def build_command(self, input_file: str, output_file: str,
                       opts: Optional[ConvertOptions] = None) -> Optional[List[str]]:
-        """构建 FFmpeg 命令（不执行），返回命令列表或 None"""
+        """构建 FFmpeg 命令（不执行），返回命令列表或 None
+
+        校验：输入必须是普通文件（目录不算）、输出扩展名必须在白名单内、输出
+        不能与输入是同一文件（含硬链接）、``opts.output_dir`` 给出的允许根必须
+        真正约束输出路径。路径统一规范化为绝对路径（避免 ``-`` 开头被当选项 /
+        依赖进程 CWD）。
+        """
         if not self.ffmpeg_path:
             return None
-        if not os.path.exists(input_file):
-            return None
         opts = opts or ConvertOptions()
+        input_abs, output_abs, error = self._resolve_io_paths(
+            input_file, output_file, opts)
+        if error:
+            logger.warning("无法构建命令: %s", _sanitize_log_text(error, 0))
+            return None
+        if not os.path.isfile(input_abs):
+            return None
+        if _same_file(input_abs, output_abs):
+            logger.warning("输出文件不能与输入文件相同，请换一个输出文件名")
+            return None
+        input_file = input_abs
+        output_file = output_abs
+        replace_audio = (os.path.abspath(opts.replace_audio_file)
+                         if opts.replace_audio_file else '')
+        extra_args = validate_extra_args(opts.extra_args)
+
         input_path = Path(input_file)
         output_path = Path(output_file)
-        if opts.output_dir:
-            validated = validate_output_dir(opts.output_dir)
-            if validated is None:
-                return None
         input_ext = input_path.suffix.lower()
         output_ext = output_path.suffix.lower()
 
@@ -918,14 +1545,16 @@ class MediaConverter:
             cmd.extend(['-i', input_file])
             if opts.start_time:
                 cmd.extend(['-ss', opts.start_time])
-            cmd.extend(['-i', opts.replace_audio_file,
+            cmd.extend(['-i', replace_audio,
                         '-c:v', 'copy', '-c:a', 'copy',
                         '-map', '0:v:0', '-map', '1:a:0', '-map_metadata', '0'])
-            if opts.extra_args:
-                cmd.extend(validate_extra_args(opts.extra_args))
             if opts.trim_duration:
                 cmd.extend(['-t', opts.trim_duration])
-            cmd.extend(['-shortest', output_file])
+            cmd.extend(['-shortest'])
+            # extra_args 紧邻输出路径：用户显式 -map_metadata / -map_chapters
+            # 必须能覆盖前面的 -map_metadata 0（旧实现被尾部默认值静默覆盖）。
+            cmd.extend(extra_args)
+            cmd.append(output_file)
             return cmd
 
         cmd = [self.ffmpeg_path, '-y']
@@ -941,9 +1570,9 @@ class MediaConverter:
         cmd.extend(['-i', input_file])
 
         if opts.stream_copy and is_video_output and not is_image_input:
-            cmd.extend(self._build_stream_copy_cmd(opts))
-            if opts.extra_args:
-                cmd.extend(validate_extra_args(opts.extra_args))
+            cmd.extend(self._strip_extra_args(
+                self._build_stream_copy_cmd(opts), extra_args))
+            cmd.extend(extra_args)
             cmd.append(output_file)
             return cmd
 
@@ -958,60 +1587,78 @@ class MediaConverter:
                 if opts.start_time:
                     prefix.extend(['-ss', opts.start_time])
                 cmd = self._build_img_to_video_cmd(input_file, opts, prefix)
+                cmd = self._strip_extra_args(cmd, extra_args)
                 cmd.extend(['-map_metadata', '0'])
-                if opts.extra_args:
-                    cmd.extend(validate_extra_args(opts.extra_args))
+                cmd.extend(extra_args)
                 cmd.append(output_file)
                 return cmd
             else:
-                cmd.extend(self._build_video_opts(output_ext, opts))
+                cmd.extend(self._strip_extra_args(
+                    self._build_video_opts(output_ext, opts), extra_args))
         elif is_image_output:
             if is_video_input:
                 if not opts.start_time:
                     cmd.extend(['-ss', '00:00:00'])
                 cmd.extend(['-vframes', '1'])
-            cmd.extend(self._build_image_opts(output_ext, opts))
+            cmd.extend(self._strip_extra_args(
+                self._build_image_opts(output_ext, opts), extra_args))
         elif is_audio_output:
             if is_video_input:
                 cmd.extend(['-vn'])
-            cmd.extend(self._build_audio_opts(output_ext, opts))
+            cmd.extend(self._strip_extra_args(
+                self._build_audio_opts(output_ext, opts), extra_args))
 
-        if opts.extra_args and not is_video_output:
-            cmd.extend(validate_extra_args(opts.extra_args))
         cmd.extend(['-map_metadata', '0'])
+        cmd.extend(extra_args)
         cmd.append(output_file)
         return cmd
 
     def convert(self, input_file: str, output_file: str,
-                opts: Optional[ConvertOptions] = None, add_to_history: bool = True) -> bool:
+                opts: Optional[ConvertOptions] = None, add_to_history: bool = True,
+                owner=None) -> bool:
         with self._process_lock:
             if self._cancel_event.is_set():
-                self._on_log('error', '上次操作已取消，请重新开始')
+                self._emit_log('error', '上次操作已取消，请重新开始')
                 return False
             gen = self._cancel_gen
         if not self.ffmpeg_path:
-            self._on_log('error', 'FFmpeg 未初始化，请先调用 init()')
-            return False
-        if not os.path.exists(input_file):
-            self._on_log('error', f'文件不存在: {input_file}')
+            self._emit_log('error', 'FFmpeg 未初始化，请先调用 init()')
             return False
         opts = opts or ConvertOptions()
-        if opts.output_dir:
-            validated = validate_output_dir(opts.output_dir)
-            if validated is None:
-                self._on_log('error', f'无效输出目录: {opts.output_dir}')
-                return False
-        if _same_file(input_file, output_file):
+        input_abs, output_abs, error = self._resolve_io_paths(
+            input_file, output_file, opts)
+        if error:
+            self._emit_log('error', error)
+            return False
+        if not os.path.isfile(input_abs):
+            self._emit_log('error', f'文件不存在: {input_file}')
+            return False
+        if _same_file(input_abs, output_abs):
             # -y 会覆盖源文件，属于不可恢复的数据丢失（GUI 正常命名不会撞，
             # 但 API / 自定义路径可能）
-            self._on_log('error', '输出文件不能与输入文件相同，请换一个输出文件名')
+            self._emit_log('error', '输出文件不能与输入文件相同，请换一个输出文件名')
             return False
-        if opts.replace_audio_file and not os.path.isfile(opts.replace_audio_file):
-            self._on_log('error', f'替换音轨文件不存在: {opts.replace_audio_file}')
+        if opts.replace_audio_file and not os.path.isfile(
+                os.path.abspath(opts.replace_audio_file)):
+            self._emit_log('error', f'替换音轨文件不存在: {opts.replace_audio_file}')
             return False
+        if not self._reserve_output(output_abs):
+            self._emit_log('error',
+                           f'输出文件正在被另一个任务写入，请稍后重试: {output_file}')
+            return False
+        try:
+            return self._convert_reserved(
+                input_abs, output_abs, opts, add_to_history, gen, owner)
+        finally:
+            self._release_output(output_abs)
 
-        input_ext = Path(input_file).suffix.lower()
-        output_ext = Path(output_file).suffix.lower()
+    def _convert_reserved(self, input_abs: str, output_abs: str,
+                          opts: ConvertOptions, add_to_history: bool,
+                          gen: int, owner=None) -> bool:
+        """在已登记在途输出之后执行转换（含 GPU 失败后的 CPU 重试）"""
+
+        input_ext = Path(input_abs).suffix.lower()
+        output_ext = Path(output_abs).suffix.lower()
         is_video_input = input_ext in VIDEO_EXTS or input_ext == '.gif'
         is_image_input = input_ext in IMAGE_EXTS and input_ext != '.gif'
         is_video_output = output_ext in VIDEO_EXTS or output_ext == '.gif'
@@ -1019,40 +1666,41 @@ class MediaConverter:
         is_audio_output = output_ext in AUDIO_EXTS
 
         if opts.replace_audio_file and is_video_output:
-            self._on_log('info', '替换音频模式')
+            self._emit_log('info', '替换音频模式')
         elif opts.stream_copy and is_video_output and not is_image_input:
-            self._on_log('info', '流复制模式（不重编码）')
+            self._emit_log('info', '流复制模式（不重编码）')
         elif is_video_output and is_image_input:
-            self._on_log('info', '图片转视频模式')
+            self._emit_log('info', '图片转视频模式')
         elif is_image_output and is_video_input:
-            self._on_log('info', '视频转图片模式（提取第一帧）')
+            self._emit_log('info', '视频转图片模式（提取第一帧）')
         elif is_audio_output and is_video_input:
-            self._on_log('info', '视频提取音频模式')
+            self._emit_log('info', '视频提取音频模式')
 
-        if opts.use_gpu and not self.gpu_status.usable and not self._gpu_warned:
+        if opts.use_gpu and not self.gpu_status.usable:
             # 用户勾了 GPU 加速但硬件编码不可用：必须说清楚为什么回退 CPU（只提示一次）
-            self._gpu_warned = True
-            self._on_log('warning', f'GPU 加速不可用，本次将使用 CPU 编码：{self.gpu_hint}')
-            for advice_line in (self.gpu_status.advice or '').splitlines():
-                if advice_line.strip():
-                    self._on_log('warning', advice_line)
+            self._warn_gpu_unusable_once()
 
-        cmd = self.build_command(input_file, output_file, opts)
+        cmd = self.build_command(input_abs, output_abs, opts)
         if cmd is None:
-            self._on_log('error', '无法构建命令')
+            self._emit_log('error', '无法构建命令')
             return False
         failure: Dict = {}
-        ok = self._run_ffmpeg(cmd, input_file, output_file,
+        run_kwargs = {'failure_sink': failure}
+        if owner is not None:
+            run_kwargs['owner'] = owner
+        ok = self._run_ffmpeg(cmd, input_abs, output_abs,
                               output_ext, opts, add_to_history, gen,
-                              failure_sink=failure)
+                              **run_kwargs)
         if ok or not opts.use_gpu:
             return ok
-        return self._retry_with_cpu(cmd, failure, input_file, output_file,
-                                    output_ext, opts, add_to_history, gen)
+        return self._retry_with_cpu(cmd, failure, input_abs, output_abs,
+                                    output_ext, opts, add_to_history, gen,
+                                    owner=owner)
 
     def _retry_with_cpu(self, gpu_cmd: List[str], failure: Dict, input_file: str,
                         output_file: str, output_ext: str, opts: ConvertOptions,
-                        add_to_history: bool, gen: Optional[int]) -> bool:
+                        add_to_history: bool, gen: Optional[int],
+                        owner=None) -> bool:
         """GPU 路径失败后自动用 CPU 重试一次。
 
         现实里"编码器检测通过、实际转换却失败"很常见（硬件解码不兼容当前视频、
@@ -1064,7 +1712,7 @@ class MediaConverter:
         """
         if failure.get('timed_out'):
             return False
-        if self._cancel_event.is_set() or (gen is not None and gen != self._cancel_gen):
+        if self._cancellation_requested(gen, owner):
             return False
         if not _command_uses_gpu(gpu_cmd):
             # 命令里根本没有硬件解码/编码参数（例如选了 GPU 但输出容器不支持
@@ -1079,22 +1727,26 @@ class MediaConverter:
         fallback_cmd = self.build_command(input_file, output_file, fallback_opts)
         if fallback_cmd is None:
             return False
-        if self._cancel_event.is_set():
+        if self._cancellation_requested(gen, owner):
             return False
 
         logger.warning(
             "GPU 硬件加速转换失败，自动改用 CPU 重试\n"
-            f"  GPU 命令: {_format_cmd(gpu_cmd)}\n"
-            f"  CPU 命令: {_format_cmd(fallback_cmd)}\n"
+            f"  GPU 命令: {_sanitize_log_text(_format_cmd(gpu_cmd), 0)}\n"
+            f"  CPU 命令: {_sanitize_log_text(_format_cmd(fallback_cmd), 0)}\n"
             f"  失败原因: {failure.get('explanation', '')}"
         )
-        self._on_log('warning', 'GPU 硬件加速转换失败，已自动改用 CPU 重新转换…')
+        self._emit_log('warning', 'GPU 硬件加速转换失败，已自动改用 CPU 重新转换…')
+        retry_kwargs = {}
+        if owner is not None:
+            retry_kwargs['owner'] = owner
         ok = self._run_ffmpeg(fallback_cmd, input_file, output_file,
-                              output_ext, fallback_opts, add_to_history, gen)
+                              output_ext, fallback_opts, add_to_history, gen,
+                              **retry_kwargs)
         if ok:
-            self._on_log('info', '已使用 CPU 编码完成转换')
+            self._emit_log('info', '已使用 CPU 编码完成转换')
         else:
-            self._on_log('error', 'CPU 编码重试同样失败，请检查上面的 FFmpeg 错误输出')
+            self._emit_log('error', 'CPU 编码重试同样失败，请检查上面的 FFmpeg 错误输出')
         return ok
 
     @staticmethod

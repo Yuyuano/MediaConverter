@@ -101,12 +101,15 @@ class AboutDialog(QDialog):
         self.status_label = QLabel()
         self.status_label.setObjectName("dialogValue")
         self.status_label.setWordWrap(True)
+        # 更新错误信息可能含 URL / 网络返回文本：按纯文本显示
+        self.status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.status_label.setTextInteractionFlags(
             Qt.TextInteractionFlag.TextSelectableByMouse)
         update_card.add(self.status_label)
 
         self.last_check_label = QLabel()
         self.last_check_label.setObjectName("dialogHint")
+        self.last_check_label.setTextFormat(Qt.TextFormat.PlainText)
         update_card.add(self.last_check_label)
 
         action_row = QHBoxLayout()
@@ -143,6 +146,7 @@ class AboutDialog(QDialog):
         self.platform_hint = QLabel()
         self.platform_hint.setObjectName("dialogHint")
         self.platform_hint.setWordWrap(True)
+        self.platform_hint.setTextFormat(Qt.TextFormat.PlainText)
         update_card.add(self.platform_hint)
         self.platform_hint.setVisible(False)
 
@@ -152,6 +156,7 @@ class AboutDialog(QDialog):
         ignored_layout.setSpacing(D.SPACE_SM)
         self.ignored_label = QLabel()
         self.ignored_label.setObjectName("dialogHint")
+        self.ignored_label.setTextFormat(Qt.TextFormat.PlainText)
         ignored_layout.addWidget(self.ignored_label, 1)
         self.btn_restore = QPushButton("恢复提醒")
         self.btn_restore.setObjectName("ghostBtn")
@@ -217,6 +222,7 @@ class AboutDialog(QDialog):
         val = QLabel(value)
         val.setObjectName("dialogValue")
         val.setWordWrap(True)
+        val.setTextFormat(Qt.TextFormat.PlainText)
         if selectable:
             val.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
             val.setCursor(Qt.CursorShape.IBeamCursor)

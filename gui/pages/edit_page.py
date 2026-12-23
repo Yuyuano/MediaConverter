@@ -37,7 +37,7 @@ from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import Qt, QTimer, pyqtSignal
-from PyQt6.QtGui import QKeySequence, QPixmap, QShortcut
+from PyQt6.QtGui import QKeySequence, QShortcut
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QFileDialog, QFrame, QGridLayout,
     QHBoxLayout, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton,
@@ -47,36 +47,46 @@ from PyQt6.QtWidgets import (
 
 from core import platform_compat as pc
 from core import preview_quality
-from core import proxy as proxy_core
 from core import proxy_cache
 from core.constants import VIDEO_EXTS
 from core.edit import EditModel, format_timecode, parse_timecode
-from core.export_plan import build_export_plan
-from core.options import MAX_LOOKAHEAD, RATE_CONTROLS, ConvertOptions
-from core.options_builder import merge_options
+# 既有测试 / 旧调用仍 patch ``gui.pages.edit_page.<符号>``：导出实现已移到
+# gui/pages/edit_controllers_export.py，它在调用时经 edit_page 模块属性取这些
+# 符号，因此导入必须保留（即使本模块不直接使用）。
+from core.export_plan import build_export_plan  # noqa: F401
+from core.options import MAX_LOOKAHEAD, ConvertOptions
 from core.paths import tmp_dir
 from core.preview_pipeline import (
     MISSING_LIBRARY_HINT, PreviewPipeline, PreviewUnavailable,
 )
-from core.sequence import MIN_CLIP_SPAN, Sequence, SequenceClip
-from core.sequence_export import build_sequence_plan
+from core.sequence import Sequence, SequenceClip
+from core.sequence_export import build_sequence_plan  # noqa: F401
 from core.sprites import cleanup_sprites
 from gui import design as D
-from gui.theme import get_theme
+from gui.helpers import unique_path
+from gui.pages.edit_controllers import (
+    CropModeController, PreviewProxyController,
+)
+from gui.pages.edit_controllers_playback import (
+    PLAYHEAD_POLL_MS, PlaybackController,
+)
+from gui.pages.edit_controllers_export import ExportController
+from gui.pages.edit_controllers_sequence import SequenceController
+from gui.worker_registry import WorkerRegistry
 from gui.widgets.card import Card, PageHeader, field_label
 from gui.widgets.crop_overlay import CropOverlay
 from gui.widgets.edit_advanced import AdvancedPanel
 from gui.widgets.media_pool import MediaPool
 from gui.widgets.preview_stage import PreviewStage
 from gui.widgets.progress_panel import ProgressPanel
+from gui.widgets.rate_control import configure_rate_control
 from gui.widgets.responsive import ElidedLabel, FieldRow, ResponsiveRow
-from gui.widgets.timeline import TimelineClip, TimelineView
+from gui.widgets.timeline import TimelineView
 from gui.workers.analysis_worker import AnalysisWorker, StreamsWorker
-from gui.workers.convert_worker import ConvertWorker
-from gui.workers.edit_export_worker import EditExportWorker
-from gui.workers.edit_workers import FrameGrabWorker, KeyframeWorker, SpriteWorker
+from gui.workers.convert_worker import ConvertWorker  # noqa: F401
+from gui.workers.edit_export_worker import EditExportWorker  # noqa: F401
+from gui.workers.edit_workers import KeyframeWorker, SpriteWorker
 from gui.workers.info_worker import InfoWorker
-from gui.workers.proxy_worker import ProxyWorker
 
 logger = logging.getLogger('MediaConverter')
 
@@ -89,39 +99,8 @@ _EXPORT_FORMATS = (
     ('AVI', 'avi', 'video'),
 )
 
-#: 码率控制模式 → 中文标签（仅硬件编码生效）
-_RATE_CONTROL_LABELS = {
-    'vbr': 'VBR（可变码率）',
-    'cbr': 'CBR（固定码率）',
-    'cq': 'CQ（恒定质量）',
-    'cqp': 'CQP（恒定 QP）',
-}
-
-#: 关键帧对齐容差（秒）：流复制切点与关键帧的最大偏差
-_KEYFRAME_TOLERANCE = 0.05
-
-#: 播放头轮询间隔（ms）——mpv 属性读取线程安全，60ms ≈ 16fps 的游标刷新
-_PLAYHEAD_POLL_MS = D.EDIT_PLAYHEAD_POLL_MS
-
-#: 跨段续接：距段尾多少秒内就切下一段。必须大于轮询间隔（60ms），
-#: 否则 ab-loop 在段尾回绕时轮询可能一次都采不到段尾位置（旧实现用 0.02s，
-#: 实测第一段播完会直接循环回开头、而不是续接第二段）。
-_PLAY_END_GUARD = 0.12
-
-#: ab-loop 回绕检测的倒退阈值（秒）：轮询错过段尾时用 time_pos 倒退兜底
-_PLAY_WRAP_GUARD = 0.35
-
-
-def _unique_path(path: str) -> str:
-    """输出文件已存在时生成不冲突的 ``_1`` / ``_2`` 后缀（与转换页同语义）"""
-    target = Path(path)
-    if not target.exists():
-        return str(target)
-    for index in range(1, 10000):
-        candidate = target.with_name(f"{target.stem}_{index}{target.suffix}")
-        if not candidate.exists():
-            return str(candidate)
-    return str(target)
+#: 兼容旧引用：唯一输出路径生成器已收敛到 gui.helpers
+_unique_path = unique_path
 
 
 def _zoom_from_slider(value: int) -> float:
@@ -147,62 +126,65 @@ class EditPage(QWidget):
     status_message = pyqtSignal(str)
     conversion_done = pyqtSignal()
 
+    #: 同时在跑的信息探测线程上限（首次导入 200 个文件时不能起 200 个 QThread）
+    _INFO_WORKER_LIMIT = 4
+    #: 雪碧图缓存条目上限（未被序列引用的旧条目按插入顺序淘汰并清理临时目录）
+    _SPRITE_CACHE_LIMIT = 8
+
     def __init__(self, converter, parent=None):
         super().__init__(parent)
         self._converter = converter
-        self._media_path = ''
-        self._duration = 0.0
+        # 序列状态（_sequence / _selected / _media_path / _duration /
+        # _multi_clip / _pending_append / _pending_clip_adds）由
+        # SequenceController 持有（P2 GUI #18）；EditPage 保留同名 property。
+        # ``_sequence`` 是唯一序列事实来源，``_model`` 只保存当前选段的入/出点
+        # 与全局画面/高级参数。
+        self._seq_ctrl = SequenceController(self)
         self._file_info = {}
         self._model = EditModel()
-        # 多段序列：视频池 → 时间轴。``_sequence`` 是唯一序列事实来源，
-        # ``_model`` 只保存当前选段的入/出点与全局画面/高级参数。
-        self._sequence = Sequence()
-        self._selected = -1
         self._pool_info = {}
         self._sprites_by_source = {}
+        self._sprite_stamps = {}
         self._sprite_roots = []
         self._sprite_workers = {}
+        self._pool_stamps = {}
         self._info_workers = []
-        self._pending_append = ''
-        self._pending_clip_adds = {}
+        self._info_queue = []
+        self._active_info_paths = {}
         self._keyframes_by_source = {}
+        self._keyframe_workers = {}
         self._streams_by_source = {}
+        self._streams_workers = {}
         self._pipeline_source = ''
-        self._multi_clip = False
         self._pipeline = None
-        self._worker = None
-        self._sprite_worker = None
-        self._keyframe_worker = None
         self._info_worker = None
         self._analysis_worker = None
-        self._streams_worker = None
-        self._pending_workers = []
+        self._registry = WorkerRegistry(self)
+        self._pending_workers = self._registry.pending
         self._sprites_root = ''
         self._keyframes = []
         self._streams = []
         self._analysis_results = {}
-        self._last_segments = []
-        self._last_output = ''
+        #: 发起分析时的源 / 选中段：结果返回时用于陈旧守卫（切段后丢弃）
+        self._analysis_source = ''
+        self._analysis_selected = -1
+        #: 序列是否有未导出改动（关闭窗口前提示，避免静默丢弃剪辑结果）
+        self._sequence_dirty = False
         # 设置页默认值（启动时由 MainWindow 注入；页面仍允许单次修改）
         self._default_output_dir = ''
         self._preview_quality = preview_quality.DEFAULT_QUALITY
         self._proxy_cache_mode = 'lru'
-        # 720p 预览代理（智能档）：source → 代理路径 / worker / 进度 / 失败原因
-        self._proxy_paths = {}
-        self._proxy_workers = {}
-        self._proxy_progress = {}
-        self._proxy_failures = {}
-        self._proxy_sizes = {}
+        # 720p 预览代理（智能档）/ 框选裁剪：状态与行为拆到 edit_controllers
+        # （P2 GUI #18）；EditPage 用同名 property / 转发方法保持兼容。
+        self._proxy_ctrl = PreviewProxyController(self)
+        self._crop_ctrl = CropModeController(self)
+        self._play_ctrl = PlaybackController(self)
+        self._export_ctrl = ExportController(self)
         self._gpu_available = False
         self._gpu_status = None
         self._hardware_acceleration = True
         self._stacked = False
         self._syncing = False
-        # 交互式框选裁剪：模式 / 进入时数值快照 / 应用标志 / 截帧 worker
-        self._crop_mode = False
-        self._crop_entry = None
-        self._crop_apply = False
-        self._crop_worker = None
         self.setObjectName("pageRoot")
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self._preview_timer = QTimer(self)
@@ -210,12 +192,8 @@ class EditPage(QWidget):
         self._preview_timer.setInterval(D.EDIT_PREVIEW_DEBOUNCE_MS)
         self._preview_timer.timeout.connect(self._apply_preview)
         self._play_timer = QTimer(self)
-        self._play_timer.setInterval(_PLAYHEAD_POLL_MS)
+        self._play_timer.setInterval(PLAYHEAD_POLL_MS)
         self._play_timer.timeout.connect(self._on_play_tick)
-        #: 上一次轮询到的 time_pos（ab-loop 回绕检测用；None = 下一次重新定基准）
-        self._last_play_pos: Optional[float] = None
-        #: 切源后等新素材就绪：False 时不做段尾判定，避免拿旧源的残留时间误跳段
-        self._play_armed = True
         self._init_ui()
         self._connect_signals()
         self._install_shortcuts()
@@ -508,23 +486,17 @@ class EditPage(QWidget):
         export_card.add(self.label_stream_copy)
 
         self.combo_rate_control = self._compact_combo(QComboBox())
-        self.combo_rate_control.addItem("自动（跟随质量 / 码率）", "")
-        for _value in RATE_CONTROLS:
-            self.combo_rate_control.addItem(
-                _RATE_CONTROL_LABELS.get(_value, _value.upper()), _value)
-        self.combo_rate_control.setToolTip(
-            "仅硬件编码生效；CBR / VBR 优先使用码率，其余使用质量值"
-            "（总开关在「设置 → 性能」）")
+        self.check_lookahead = QCheckBox("lookahead")
+        self.spin_lookahead = self._spin(0, MAX_LOOKAHEAD, 16)
+        configure_rate_control(
+            self.combo_rate_control, self.check_lookahead,
+            self.spin_lookahead,
+            tooltip="仅硬件编码生效；CBR / VBR 优先使用码率，其余使用质量值"
+                    "（总开关在「设置 → 性能」）",
+            lookahead_tooltip="硬件编码的前瞻帧数；软件 libx264 / libx265 同样支持")
         export_card.add(FieldRow(field_label("码率控制"),
                                  self.combo_rate_control))
 
-        self.check_lookahead = QCheckBox("lookahead")
-        self.check_lookahead.setToolTip(
-            "硬件编码的前瞻帧数；软件 libx264 / libx265 同样支持")
-        self.spin_lookahead = self._spin(0, MAX_LOOKAHEAD, 16)
-        self.spin_lookahead.setSuffix(" 帧")
-        self.spin_lookahead.setEnabled(False)
-        self.check_lookahead.toggled.connect(self.spin_lookahead.setEnabled)
         export_card.add(FieldRow(field_label("前瞻帧"),
                                  self.check_lookahead, self.spin_lookahead,
                                  stretches=[0, 0]))
@@ -890,20 +862,33 @@ class EditPage(QWidget):
             normalized = os.path.abspath(path)
             self.media_pool.add_paths([normalized])
             if normalized in self._pool_info:
-                continue
+                recorded = self._pool_stamps.get(normalized)
+                if recorded is None or recorded == self._source_stamp(normalized):
+                    continue
+                # 源文件已被替换（mtime / size 变化）：旧信息 / 轨道 / 雪碧图全部作废
+                self._invalidate_source(normalized)
             added.append(normalized)
             self._pool_info.pop(normalized, None)
             self._start_info_worker(normalized)
         if added:
+            self._prune_source_caches()
             self.status_message.emit(
                 f"已导入 {len(added)} 个视频到视频池，拖到时间轴开始剪辑")
         return added
 
     def _start_info_worker(self, path: str):
+        """启动信息探测；超过并发上限时排队，等前面的 worker 结束再补上。"""
+        if path in self._active_info_paths.values():
+            return
+        if len(self._info_workers) >= self._INFO_WORKER_LIMIT:
+            if path not in self._info_queue:
+                self._info_queue.append(path)
+            return
         worker = InfoWorker(self._converter, path)
         worker.info_ready.connect(self._on_info_ready)
         worker.finished.connect(worker.deleteLater)
         self._info_workers.append(worker)
+        self._active_info_paths[worker] = path
         worker.finished.connect(
             lambda w=worker: self._forget_info_worker(w))
         self._info_worker = worker
@@ -914,8 +899,40 @@ class EditPage(QWidget):
             self._info_workers.remove(worker)
         except ValueError:
             return
+        self._active_info_paths.pop(worker, None)
         if self._info_worker is worker:
             self._info_worker = None
+        self._start_next_info_worker()
+
+    def _start_next_info_worker(self):
+        while (self._info_queue
+               and len(self._info_workers) < self._INFO_WORKER_LIMIT):
+            path = self._info_queue.pop(0)
+            if path in self._active_info_paths.values():
+                continue
+            self._start_info_worker(path)
+
+    @staticmethod
+    def _source_stamp(path: str):
+        """源文件指纹（mtime_ns + size）：缓存键 / 雪碧图复用必须带上它。"""
+        try:
+            stat = os.stat(path)
+        except OSError:
+            return None
+        return (stat.st_mtime_ns, stat.st_size)
+
+    def _invalidate_source(self, path: str):
+        """源文件被替换 / 移除：作废该路径的信息、轨道、关键帧与雪碧图缓存。"""
+        self._pool_info.pop(path, None)
+        self._pool_stamps.pop(path, None)
+        self._keyframes_by_source.pop(path, None)
+        self._streams_by_source.pop(path, None)
+        self._drop_sprite(path)
+        if path == self._media_path and not self._sequence.clips:
+            self._keyframes = []
+            self._streams = []
+            self.advanced.set_keyframes([])
+            self.advanced.set_streams([])
 
     def open_file(self, path: str):
         """外部入口（历史回放 / 主窗口）：导入并作为一段直接加入时间轴"""
@@ -928,6 +945,9 @@ class EditPage(QWidget):
         self._stop_analysis()
         self._close_player()
         normalized = os.path.abspath(path)
+        recorded = self._pool_stamps.get(normalized)
+        if recorded is not None and recorded != self._source_stamp(normalized):
+            self._invalidate_source(normalized)
         self._media_path = normalized
         self._pending_append = normalized
         self._reset_sequence_state()
@@ -946,6 +966,8 @@ class EditPage(QWidget):
             self.btn_crop_box.setChecked(False)
         self._sequence = Sequence()
         self._selected = -1
+        self._pending_clip_adds.clear()
+        self._sequence_dirty = False
         self._last_play_pos = None
         self._play_armed = True
         self._duration = 0.0
@@ -958,6 +980,7 @@ class EditPage(QWidget):
         self.advanced.set_keyframes([])
         self.advanced.set_streams([])
         self.timeline.clear_sequence()
+        self._cleanup_sprites()
         self.timeline.set_keyframes([])
         self.timeline.set_playhead(0.0)
         self.label_time.setText(format_timecode(0.0))
@@ -1002,7 +1025,6 @@ class EditPage(QWidget):
                                 or (audio_stream or {}).get('codec') or ''))
 
     def _on_info_ready(self, filepath: str, info: dict):
-        self._info_worker = None
         if not info or not info.get('valid'):
             self.media_pool.set_clip_info(filepath, 0.0, valid=False)
             if filepath == self._media_path:
@@ -1016,8 +1038,18 @@ class EditPage(QWidget):
                         "可以重新导入其它文件。")
                 self.status_message.emit("无法读取视频信息")
             self._pending_append = ''
+            self._pending_clip_adds.pop(filepath, None)
             return
         self._pool_info[filepath] = info
+        self._pool_stamps[filepath] = self._source_stamp(filepath)
+        # InfoWorker 已把 get_streams() 合并进摘要：直接登记，避免 StreamsWorker
+        # 对同一文件再跑一次 ffprobe（P2 GUI #10）。没有 'streams' 键（附加探测
+        # 失败）时才回退到 StreamsWorker。
+        if 'streams' in info:
+            streams = [dict(item) for item in (info.get('streams') or [])
+                       if isinstance(item, dict)]
+            self._streams_by_source[filepath] = streams
+            self._backfill_streams(filepath, streams)
         try:
             duration = float(info.get('duration') or 0.0)
         except (TypeError, ValueError):
@@ -1033,15 +1065,21 @@ class EditPage(QWidget):
         self.media_pool.set_clip_info(
             filepath, duration, valid=True, width=width, height=height,
             fps=fps, has_audio=bool(clip_info.has_audio) if clip_info else False)
-        pending_index = self._pending_clip_adds.pop(filepath, None)
+        pending = self._pending_clip_adds.pop(filepath, None)
         should_append = (filepath == self._pending_append
-                         or pending_index is not None)
+                         or bool(pending))
         if filepath == self._media_path:
             self._file_info = info
             self._duration = duration
         if should_append:
             self._pending_append = ''
-            self._append_clip(filepath, pending_index)
+            if pending:
+                # 同一文件在信息返回前被拖入多次：按原插入位置从后往前插，
+                # 保证每个位置都保留（旧实现以路径为键只留最后一次）。
+                for index in sorted(pending, reverse=True):
+                    self._append_clip(filepath, index)
+            else:
+                self._append_clip(filepath, None)
             return
         if filepath == self._media_path and not self._sequence.clips:
             self._pending_append = ''
@@ -1050,280 +1088,118 @@ class EditPage(QWidget):
         self.status_message.emit(f"已读取: {Path(filepath).name}")
 
     # ── 序列操作 ────────────────────────────────────────
+    # ── 序列控制器兼容代理（P2 GUI #18）──────────────────
+    # 状态（_sequence / _selected / _media_path / _duration / _multi_clip /
+    # _pending_append / _pending_clip_adds）与实现见
+    # gui/pages/edit_controllers_sequence.py；保留同名 property / 转发方法，
+    # 兼容旧调用与 tests/test_gui_edit_page.py 的直接访问。
+    @property
+    def _sequence(self):
+        return self._seq_ctrl.sequence
+
+    @_sequence.setter
+    def _sequence(self, value):
+        self._seq_ctrl.sequence = value
+
+    @property
+    def _selected(self) -> int:
+        return self._seq_ctrl.selected
+
+    @_selected.setter
+    def _selected(self, value: int):
+        self._seq_ctrl.selected = int(value)
+
+    @property
+    def _media_path(self) -> str:
+        return self._seq_ctrl.media_path
+
+    @_media_path.setter
+    def _media_path(self, value: str):
+        self._seq_ctrl.media_path = str(value or '')
+
+    @property
+    def _duration(self) -> float:
+        return self._seq_ctrl.duration
+
+    @_duration.setter
+    def _duration(self, value: float):
+        self._seq_ctrl.duration = float(value or 0.0)
+
+    @property
+    def _multi_clip(self) -> bool:
+        return self._seq_ctrl.multi_clip
+
+    @_multi_clip.setter
+    def _multi_clip(self, value: bool):
+        self._seq_ctrl.multi_clip = bool(value)
+
+    @property
+    def _pending_append(self) -> str:
+        return self._seq_ctrl.pending_append
+
+    @_pending_append.setter
+    def _pending_append(self, value: str):
+        self._seq_ctrl.pending_append = str(value or '')
+
+    @property
+    def _pending_clip_adds(self):
+        return self._seq_ctrl.pending_clip_adds
+
+    @_pending_clip_adds.setter
+    def _pending_clip_adds(self, value):
+        self._seq_ctrl.pending_clip_adds = value
+
     def _append_clip(self, path: str, index: Optional[int] = None) -> bool:
-        """把视频池里的一个视频追加/插入到时间轴"""
-        info = self._pool_info.get(path)
-        if info is None:
-            self._pending_clip_adds[path] = index
-            self._start_info_worker(path)
-            return False
-        clip = self._clip_from_info(path, info)
-        if clip is None:
-            self.status_message.emit(f"无法加入时间轴：{Path(path).name}")
-            return False
-        if index is None or index < 0 or index > len(self._sequence.clips):
-            index = len(self._sequence.clips)
-        self._sequence.add(clip, index)
-        self._select_sequence_clip(index)
-        self._refresh_timeline()
-        self._start_timeline_workers()
-        self._ensure_preview()
-        self._update_export_preview()
-        self.status_message.emit(f"已加入时间轴: {Path(path).name}")
-        return True
+        return self._seq_ctrl.append_clip(path, index)
 
     def _on_pool_activated(self, path: str):
-        self._append_clip(path)
+        return self._seq_ctrl.on_pool_activated(path)
 
     def _on_clip_dropped(self, source: str, index: int):
-        self._append_clip(os.path.abspath(source), index)
+        return self._seq_ctrl.on_clip_dropped(source, index)
 
     def _on_clip_selected(self, index: int):
-        """时间轴选中某段（右键菜单 / 程序化选择）→ 走「切段 + 定位」
-
-        与鼠标点击共用 `_on_seek_requested`：切源用 `loadfile(start=...)`
-        定位，且播放中切换不会把播放悄悄暂停。
-        """
-        if not (0 <= index < len(self._sequence.clips)):
-            return
-        self._on_seek_requested(self._clip_offset(index))
+        return self._seq_ctrl.on_clip_selected(index)
 
     def _clip_offset(self, index: int) -> float:
-        return sum(clip.span for clip in self._sequence.clips[:index])
+        return self._seq_ctrl.clip_offset(index)
 
     def _select_sequence_clip(self, index: int,
                               position: Optional[float] = None):
-        """选中第 ``index`` 段并同步预览 / 参数。
-
-        Args:
-            index: 段序号
-            position: 切到该段后预览要定位到的源内秒数（``None`` = 段入点）；
-                跨段点击时间轴时把「切源 + 定位」合并成一次 loadfile(start)
-        """
-        clips = self._sequence.clips
-        if not clips:
-            self._selected = -1
-            self._media_path = ''
-            return
-        if self._crop_mode:
-            # 切段后定格帧失效：按取消语义退出框选
-            self._crop_apply = False
-            self.btn_crop_box.setChecked(False)
-        index = max(0, min(int(index), len(clips) - 1))
-        previous_source = self._media_path
-        clip = clips[index]
-        self._selected = index
-        # 切换选段后重新建立播放基准（避免上一段的 time_pos 被当成段尾）
-        self._last_play_pos = None
-        self._play_armed = True
-        self._media_path = clip.source
-        self._duration = clip.duration or self._duration
-        self._file_info = self._pool_info.get(clip.source, {})
-        self._model = dataclass_replace(self._model,
-                                        start=clip.start, end=clip.end)
-        self._sync_controls_from_model()
-        self.timeline.set_selected_clip(index)
-        self.timeline.set_playhead(self._clip_offset(index) + clip.start)
-        self.label_media.setText(Path(clip.source).name)
-        self.label_time.setText(format_timecode(
-            self._clip_offset(index) + clip.start))
-        self.label_duration.setText(
-            f"/ {format_timecode(self._sequence.total_duration())}")
-        self.btn_remove_clip.setEnabled(True)
-        self._refresh_keyframes_for_selected()
-        if self._pipeline is not None and not self._pipeline.closed:
-            self._open_pipeline_source(self._preview_source_for(clip),
-                                       position=position)
-        # 「不缓存」模式：离开上一段后删除它的临时代理，避免长期占磁盘
-        if (previous_source and previous_source != clip.source
-                and self._proxy_cache_mode == 'off'):
-            proxy_cache.remove(previous_source)
-            self._proxy_paths.pop(previous_source, None)
-            self._proxy_sizes.pop(previous_source, None)
-        self._ensure_proxy_for_clip(clip)
-        self._update_proxy_indicator()
+        return self._seq_ctrl.select_sequence_clip(index, position)
 
     def _refresh_keyframes_for_selected(self):
-        offset = self._clip_offset(max(0, self._selected))
-        frames = self._keyframes_by_source.get(self._media_path, [])
-        self._keyframes = list(frames)
-        self.timeline.set_keyframes([offset + frame for frame in frames])
+        return self._seq_ctrl.refresh_keyframes_for_selected()
 
     def _refresh_timeline(self):
-        """把 core 序列映射成时间轴视图并同步多段相关的 UI 状态"""
-        view_clips = [
-            TimelineClip(source=clip.source,
-                         name=Path(clip.source).name,
-                         start=clip.start, end=clip.end,
-                         duration=clip.duration,
-                         sprites=self._sprites_by_source.get(clip.source))
-            for clip in self._sequence.clips
-        ]
-        self.timeline.set_sequence(view_clips, selected=self._selected)
-        self._refresh_keyframes_for_selected()
-        multi = len(view_clips) > 1
-        self.advanced_card.setEnabled(not multi)
-        self.advanced_card.set_hint(
-            "多段序列暂不支持高级处理" if multi else "按需展开")
-        if multi and self.check_stream_copy.isChecked():
-            self.check_stream_copy.setChecked(False)
-        self.check_stream_copy.setEnabled(not multi)
-        self._multi_clip = multi
-        self.btn_split.setEnabled(bool(view_clips) and self._selected >= 0)
-        self.btn_remove_clip.setEnabled(bool(view_clips) and self._selected >= 0)
-        self.label_duration.setText(
-            f"/ {format_timecode(self._sequence.total_duration())}")
-        self._update_export_preview()
+        return self._seq_ctrl.refresh_timeline()
 
     def _remove_selected_clip(self):
-        if self._selected < 0:
-            return
-        self._remove_clip_at(self._selected)
+        return self._seq_ctrl.remove_selected_clip()
 
     def _remove_clip_at(self, index: int):
-        """移除第 ``index`` 段（时间轴右键菜单 / Delete 快捷键共用）"""
-        try:
-            position = int(index)
-        except (TypeError, ValueError):
-            return
-        clips = self._sequence.clips
-        if not clips or not (0 <= position < len(clips)):
-            return
-        self._stop_playback_for_edit()
-        removed = self._sequence.remove(position)
-        if removed is None:
-            return
-        if self._sequence.clips:
-            previous = self._selected
-            self._selected = (previous - 1 if position < previous
-                              else min(previous, len(self._sequence.clips) - 1))
-            self._selected = max(0, min(self._selected,
-                                        len(self._sequence.clips) - 1))
-            self._select_sequence_clip(self._selected)
-        else:
-            self._selected = -1
-            self._reset_sequence_state()
-        self._refresh_timeline()
-        self._update_export_preview()
-        self.status_message.emit(f"已移除片段: {Path(removed.source).name}")
+        return self._seq_ctrl.remove_clip_at(index)
 
     def _stop_playback_for_edit(self):
-        """编辑序列（加段 / 删段 / 换位）前停掉播放，并清空段尾判定基准"""
-        if self._pipeline is not None and not self._pipeline.closed:
-            self._pipeline.set_paused(True)
-        self._play_timer.stop()
-        self._last_play_pos = None
-        self._play_armed = True
-        self.btn_play.setText("播放")
+        return self._seq_ctrl.stop_playback_for_edit()
 
-    # ── 裁剪：在某个位置把片段裁成前后两段 ────────────────
     def _split_at_playhead(self):
-        """「裁剪」按钮 / Ctrl+K：从游标位置把所在片段裁剪为两段"""
-        if not self._sequence.clips:
-            self.status_message.emit("请先把视频拖到时间轴")
-            return False
-        return self._split_sequence_at(self.timeline.playhead)
+        return self._seq_ctrl.split_at_playhead()
 
     def _on_clip_split_requested(self, seconds: float):
-        """时间轴中键点击：在鼠标位置裁断所在片段"""
-        self._split_sequence_at(seconds)
+        return self._seq_ctrl.on_clip_split_requested(seconds)
 
     def _split_sequence_at(self, seconds: float) -> bool:
-        """在序列时间 ``seconds`` 处把所在片段裁成前后两段。
-
-        鼠标中键（鼠标位置）与「裁剪」按钮（游标位置）共用。裁断后选中后一段
-        并把预览定位到裁断点，两段紧邻、播放可无缝续接；总时长与导出内容不变。
-        空轨道 / 片段边界 / 距片段两端不足 ``MIN_CLIP_SPAN`` 时提示并返回
-        ``False``（序列保持原样）。
-        """
-        if not self._sequence.clips:
-            self.status_message.emit("请先把视频拖到时间轴")
-            return False
-        index, local = self._sequence.locate(seconds)
-        if index < 0:
-            return False
-        clip = self._sequence.clips[index]
-        source_time = clip.start + local
-        new_index = self._sequence.split(index, source_time)
-        if new_index is None:
-            self.status_message.emit(
-                "无法裁剪：请把鼠标/游标移到片段内部，"
-                f"距两端至少 {MIN_CLIP_SPAN:g} 秒")
-            return False
-        self._stop_playback_for_edit()
-        self._selected = new_index
-        self._refresh_timeline()
-        self._select_sequence_clip(new_index, position=source_time)
-        self._position_playhead_at_clip_start(new_index)
-        boundary = self._clip_offset(new_index)
-        self.status_message.emit(
-            f"已裁剪为两段：{format_timecode(boundary)}")
-        return True
+        return self._seq_ctrl.split_sequence_at(seconds)
 
     def _position_playhead_at_clip_start(self, index: int):
-        """裁断后把游标 / 预览停在新段起点（同一素材不重开，直接精确 seek）。
-
-        不经过 ``Sequence.locate`` 重定位：浮点求和在段边界上可能差 1 ulp，
-        直接按新段起点定位才不会偶发落到前一段。
-        """
-        clip = self._sequence.clips[index]
-        offset = self._clip_offset(index)
-        self._play_timer.stop()
-        self._last_play_pos = None
-        self._play_armed = True
-        self.btn_play.setText("播放")
-        self.timeline.set_playhead(offset)
-        self.label_time.setText(format_timecode(offset))
-        if self._pipeline is None or self._pipeline.closed:
-            return
-        desired = self._preview_source_for(clip)
-        if self._pipeline_source == desired:
-            self._pipeline.seek(clip.start, exact=True)
-        self._pipeline.set_ab_loop(
-            clip.start,
-            clip.end if clip.end is not None else clip.out_point)
-        self._pipeline.set_paused(True)
+        return self._seq_ctrl.position_playhead_at_clip_start(index)
 
     def _on_clip_moved(self, from_index: int, to_index: int):
-        """时间轴拖拽换位：插入序号 → ``Sequence.move`` 的最终下标
-
-        时间轴 ``clip_moved(from, insert)`` 的 insert 是「插到第几段之前」
-        （当前列表语义）；``Sequence.move`` 的 to 是移动后的最终下标，
-        向右移时 insert 需减 1。换位后选中被移动的段并保持缩放。
-        """
-        clips = self._sequence.clips
-        try:
-            source = int(from_index)
-            target = int(to_index)
-        except (TypeError, ValueError):
-            return
-        if not (0 <= source < len(clips)):
-            return
-        target = max(0, min(target, len(clips)))
-        final = target - 1 if target > source else target
-        if final == source:
-            return
-        self._stop_playback_for_edit()
-        if not self._sequence.move(source, final):
-            return
-        self._selected = final
-        self._refresh_timeline()
-        self._select_sequence_clip(final)
-        self._start_timeline_workers()
-        self._update_export_preview()
-        self.status_message.emit(
-            f"已调整片段顺序：{Path(clips[final].source).name} → "
-            f"第 {final + 1} 段")
+        return self._seq_ctrl.on_clip_moved(from_index, to_index)
 
     def _global_playhead(self) -> float:
-        """当前播放游标的序列时间（选段内偏移 + 段起点）"""
-        if not self._sequence.clips or self._selected < 0:
-            return 0.0
-        clip = self._sequence.clips[self._selected]
-        local = (self._pipeline.time_pos if self._pipeline is not None
-                 else max(0.0, self._model.start))
-        return self._clip_offset(self._selected) + min(max(0.0, local),
-                                                      clip.span)
+        return self._seq_ctrl.global_playhead()
 
     # ── 预览 ────────────────────────────────────────────
     def _ensure_preview(self) -> bool:
@@ -1399,340 +1275,20 @@ class EditPage(QWidget):
         self._apply_preview(force=True, position=position)
         return True
 
-    # ── 720p 预览代理（智能画质档）────────────────────────
-    def _proxy_bitrate(self, source: str) -> int:
-        """源视频码率（bps）；探测信息里没有时返回 0（智能判定按分辨率）。"""
-        info = self._pool_info.get(source) or {}
-        for key in ('bitrate', 'bit_rate'):
-            try:
-                value = int(float(info.get(key) or 0))
-            except (TypeError, ValueError):
-                value = 0
-            if value > 0:
-                return value
-        return 0
-
-    def _clip_needs_proxy(self, clip) -> bool:
-        """当前画质档 + 素材尺寸/码率是否应该生成 720p 代理。"""
-        if (clip is None
-                or self._preview_quality != preview_quality.QUALITY_SMART
-                or self._proxy_failures.get(clip.source)):
-            return False
-        try:
-            width = int(getattr(clip, 'width', 0) or 0)
-            height = int(getattr(clip, 'height', 0) or 0)
-        except (TypeError, ValueError):
-            width = height = 0
-        if width <= 0 or height <= 0:
-            info = self._pool_info.get(clip.source) or {}
-            try:
-                width = int(info.get('width') or 0)
-                height = int(info.get('height') or 0)
-            except (TypeError, ValueError):
-                width = height = 0
-        if width <= 0 or height <= 0:
-            return False
-        return proxy_core.smart_needs_proxy(
-            width, height, self._proxy_bitrate(clip.source))
-
-    def _proxy_display_size(self, clip) -> tuple:
-        try:
-            return proxy_core.target_size(int(clip.width or 0),
-                                          int(clip.height or 0))
-        except (TypeError, ValueError):
-            return (0, 0)
-
-    def _preview_source_for(self, clip) -> str:
-        """当前选段在预览层实际应加载的源（代理就绪时用代理，否则原片）。"""
-        if clip is None:
-            return ''
-        if self._preview_quality == preview_quality.QUALITY_SMART:
-            proxy = self._proxy_paths.get(clip.source)
-            if proxy and Path(proxy).is_file():
-                return proxy
-        return clip.source
-
-    def _effective_preview_quality(self) -> str:
-        """传给 mpv 的渲染档位；智能档统一按流畅渲染（代理/实时降采样）。"""
-        if self._preview_quality == preview_quality.QUALITY_SMART:
-            return preview_quality.QUALITY_SMOOTH
-        return self._preview_quality
-
-    def _preview_model_for_source(self, clip, source: str):
-        """把源像素裁剪框映射到 720p 代理坐标系。
-
-        代理只用于预览，但裁剪参数仍按源分辨率保存（导出以源为准）；直接拿
-        源 crop 值套到 720p 代理上会裁错位置，因此这里按比例换算。
-        """
-        model = self._model
-        if clip is None or not source:
-            return model
-        proxy = self._proxy_paths.get(clip.source)
-        if not proxy or os.path.normcase(os.path.abspath(source)) != \
-                os.path.normcase(os.path.abspath(proxy)):
-            return model
-        crop = model.crop()
-        if crop is None:
-            return model
-        src_w = int(getattr(clip, 'width', 0) or 0)
-        src_h = int(getattr(clip, 'height', 0) or 0)
-        proxy_w, proxy_h = self._proxy_sizes.get(clip.source) or \
-            self._proxy_display_size(clip)
-        if src_w <= 0 or src_h <= 0 or proxy_w <= 0 or proxy_h <= 0:
-            return model
-        scale_x = proxy_w / float(src_w)
-        scale_y = proxy_h / float(src_h)
-        crop_w, crop_h, crop_x, crop_y = crop
-        return dataclass_replace(
-            model,
-            crop_w=max(2, int(round(crop_w * scale_x))),
-            crop_h=max(2, int(round(crop_h * scale_y))),
-            crop_x=max(0, int(round(crop_x * scale_x))),
-            crop_y=max(0, int(round(crop_y * scale_y))),
-        )
-
-    def _ensure_proxy_for_clip(self, clip):
-        """按需为当前段启动后台 720p 代理生成（去重 / 缓存命中直接登记）。"""
-        if not self._clip_needs_proxy(clip):
-            return
-        source = clip.source
-        if source in self._proxy_paths or source in self._proxy_workers:
-            return
-        if self._proxy_cache_mode == 'lru' and proxy_cache.is_cached(source):
-            path = proxy_cache.proxy_path(source)
-            self._proxy_paths[source] = str(path)
-            self._proxy_sizes[source] = self._proxy_display_size(clip)
-            proxy_cache.touch(path)
-            self._update_proxy_indicator()
-            if self._current_clip() is not None and \
-                    self._current_clip().source == source:
-                self._schedule_proxy_switch(source)
-            return
-        output = str(proxy_cache.proxy_path(source))
-        try:
-            worker = ProxyWorker(
-                self._converter, source, output,
-                duration=float(getattr(clip, 'duration', 0.0) or 0.0),
-                source_width=int(getattr(clip, 'width', 0) or 0),
-                source_height=int(getattr(clip, 'height', 0) or 0),
-                has_audio=bool(getattr(clip, 'has_audio', True)))
-        except (OSError, ValueError) as exc:
-            logger.warning("创建预览代理 worker 失败: %s", exc)
-            return
-        self._proxy_workers[source] = worker
-        self._proxy_progress[source] = -1
-        worker.progress.connect(
-            lambda pct, origin=source: self._on_proxy_progress(origin, pct))
-        worker.ready.connect(self._on_proxy_ready)
-        worker.failed.connect(self._on_proxy_failed)
-        worker.finished.connect(
-            lambda origin=source: self._on_proxy_worker_finished(origin))
-        worker.start()
-        self.status_message.emit(
-            f"正在后台生成 720p 预览代理（当前已实时降到 720p 播放）："
-            f"{Path(source).name}")
-        self._update_proxy_indicator()
-
-    def _on_proxy_progress(self, source: str, pct: int):
-        try:
-            self._proxy_progress[source] = int(pct)
-        except (TypeError, ValueError):
-            self._proxy_progress[source] = -1
-        clip = self._current_clip()
-        if clip is not None and clip.source == source:
-            self._update_proxy_indicator()
-
-    def _on_proxy_worker_finished(self, source: str):
-        worker = self._proxy_workers.pop(source, None)
-        if worker is not None:
-            worker.deleteLater()
-
-    def _on_proxy_ready(self, source: str, proxy: str):
-        self._proxy_workers.pop(source, None)
-        self._proxy_progress.pop(source, None)
-        if not proxy or not Path(proxy).is_file() or Path(proxy).stat().st_size <= 0:
-            self._on_proxy_failed(source, "代理文件为空")
-            return
-        clip = None
-        for item in self._sequence.clips:
-            if item.source == source:
-                clip = item
-                break
-        if clip is None:
-            return
-        self._proxy_paths[source] = proxy
-        self._proxy_sizes[source] = self._proxy_display_size(clip)
-        proxy_cache.touch(proxy)
-        if self._proxy_cache_mode == 'lru':
-            proxy_cache.prune_lru()
-        self.status_message.emit(
-            f"720p 预览代理已就绪：{Path(source).name}")
-        current = self._current_clip()
-        if current is not None and current.source == source:
-            self._schedule_proxy_switch(source)
-        self._update_proxy_indicator()
-
-    def _on_proxy_failed(self, source: str, reason: str):
-        self._proxy_workers.pop(source, None)
-        self._proxy_progress.pop(source, None)
-        self._proxy_failures[source] = reason or '未知原因'
-        self.status_message.emit(
-            f"预览代理生成失败（已回退流畅档）：{Path(source).name} — "
-            f"{self._proxy_failures[source]}")
-        self._update_proxy_indicator()
-
-    def _schedule_proxy_switch(self, source: str) -> bool:
-        """代理生成完成 → 立即异步切到代理源（播放中也不等暂停）。
-
-        预览的完整顺序与需求一致：打开素材先用 mpv 硬解 + vf 实时降到 720p
-        直接播 → 后台静默生成 720p 代理 → 代理就绪后切到代理；导出仍用原片。
-        """
-        clip = self._current_clip()
-        if clip is None or clip.source != source:
-            return False
-        proxy = self._proxy_paths.get(source)
-        if not proxy or not Path(proxy).is_file():
-            return False
-        if self._pipeline is None or self._pipeline.closed:
-            return False
-        if self._pipeline_source == proxy:
-            return True
-        return self._switch_preview_to_proxy(source, proxy)
-
-    def _switch_preview_to_proxy(self, source: str, proxy: str) -> bool:
-        clip = self._current_clip()
-        if (clip is None or clip.source != source
-                or self._pipeline is None or self._pipeline.closed):
-            return False
-        was_playing = not self._pipeline.paused
-        try:
-            position = min(max(0.0, float(self._pipeline.time_pos or 0.0)),
-                           clip.span)
-        except (TypeError, ValueError):
-            position = 0.0
-        if not self._pipeline.open(proxy):
-            self._proxy_failures[source] = "代理文件无法加载"
-            self.status_message.emit("预览代理加载失败，继续使用原片")
-            self._open_pipeline_source(clip.source)
-            if was_playing:
-                self._pipeline.set_paused(False)
-                self._play_timer.start()
-            return False
-        self._pipeline_source = proxy
-        self._pipeline.set_paused(True)
-        quality = self._effective_preview_quality()
-        self._pipeline.apply_quality(quality)
-        preview_model = self._preview_model_for_source(clip, proxy)
-        self._pipeline.apply_model(
-            preview_model,
-            max(320, self.preview_surface.width()),
-            max(180, self.preview_surface.height()),
-            quality=quality)
-        self._pipeline.set_ab_loop(self._model.start,
-                                   self._model.end if self._model.end is not None
-                                   else clip.duration)
-        self._pipeline.seek(position, exact=True)
-        if was_playing:
-            # 切换源不打断播放：保留原播放状态与进度，继续用代理播
-            self._pipeline.set_paused(False)
-            self._play_timer.start()
-            self.btn_play.setText("暂停")
-        else:
-            self._pipeline.set_paused(True)
-            self._play_timer.stop()
-            self.btn_play.setText("播放")
-        offset = self._clip_offset(max(0, self._selected))
-        self.timeline.set_playhead(offset + position)
-        self.label_time.setText(format_timecode(offset + position))
-        # 切到代理 = 换了一个 mpv 源：重新建立段尾判定基准
-        self._last_play_pos = None
-        self._play_armed = not was_playing
-        self.status_message.emit("已切换到 720p 预览代理（导出仍用原片）")
-        self._update_proxy_indicator()
-        return True
-
-    def _cancel_proxy_workers(self):
-        """取消所有后台代理生成（切档 / 清空序列 / 页面关闭时）。"""
-        workers = list(self._proxy_workers.values())
-        self._proxy_workers.clear()
-        for worker in workers:
-            try:
-                worker.cancel()
-                if worker.isRunning() and not worker.wait(2000):
-                    # 超时未退出：挂 pending 由原生 finished 驱动清理；
-                    # 对仍在运行的 QThread 直接 deleteLater 会 abort
-                    self._pending_workers.append(worker)
-                    worker.finished.connect(
-                        lambda w=worker: self._release_pending_worker(w))
-                    worker.finished.connect(worker.deleteLater)
-                    continue
-            except RuntimeError:
-                pass
-            try:
-                worker.deleteLater()
-            except RuntimeError:
-                pass
-        self._proxy_progress.clear()
-        self._update_proxy_indicator()
-
-    def _apply_preview_quality(self):
-        """设置页切换画质档后：应用 mpv 渲染档位并调整代理生成。"""
-        if self._preview_quality == preview_quality.QUALITY_SMART:
-            for clip in self._sequence.clips:
-                self._ensure_proxy_for_clip(clip)
-        else:
-            self._cancel_proxy_workers()
-        if self._pipeline is not None:
-            self._pipeline.apply_quality(self._effective_preview_quality())
-        self._schedule_preview()
-        self._update_proxy_indicator()
-
-    def _apply_proxy_cache_mode(self):
-        """应用代理缓存策略：off 清空并回退原片；lru 只做容量裁剪。"""
-        clip = self._current_clip()
-        if self._proxy_cache_mode == 'off':
-            self._cancel_proxy_workers()
-            self._proxy_paths.clear()
-            self._proxy_sizes.clear()
-            self._proxy_progress.clear()
-            if (clip is not None and self._pipeline_source
-                    and os.path.normcase(os.path.abspath(self._pipeline_source))
-                    != os.path.normcase(os.path.abspath(clip.source))):
-                self._open_pipeline_source(clip.source)
-            proxy_cache.clear()
-        else:
-            proxy_cache.prune_lru()
-        self._update_proxy_indicator()
-
-    def _update_proxy_indicator(self):
-        """预览卡底部代理进度条 / 状态文案（只显示当前选段）。"""
-        row = getattr(self, 'proxy_row', None)
-        if row is None:
-            return
-        clip = self._current_clip()
-        source = clip.source if clip is not None else ''
-        pct = self._proxy_progress.get(source) if source else None
-        if pct is not None and source in self._proxy_workers:
-            self.proxy_row.setVisible(True)
-            if pct < 0:
-                self.proxy_bar.setRange(0, 0)
-                self.proxy_label.setText(
-                    f"正在后台生成 720p 预览代理：{Path(source).name}")
-            else:
-                self.proxy_bar.setRange(0, 100)
-                self.proxy_bar.setValue(min(100, max(0, int(pct))))
-                self.proxy_label.setText(f"正在生成 720p 预览代理：{pct}%")
-        else:
-            self.proxy_row.setVisible(False)
-
+    # ── 时间轴 / 视频池后台探测 ──────────────────────────
     def _start_timeline_workers(self):
         if self._media_path:
             self._start_clip_workers(self._media_path)
 
     def _start_clip_workers(self, path: str):
         """为一段素材启动缩略图 / 关键帧 / 轨道探测（已缓存则跳过）"""
-        if (path not in self._sprites_by_source
-                and path not in self._sprite_workers):
+        stamp = self._source_stamp(path)
+        cached = self._sprites_by_source.get(path)
+        if cached is not None and self._sprite_stamps.get(path) != stamp:
+            # 源文件被替换：旧雪碧图（缓存键不含 mtime）必须作废并清理临时目录
+            self._drop_sprite(path)
+            cached = None
+        if cached is None and path not in self._sprite_workers:
             duration = 0.0
             info = self._pool_info.get(path) or {}
             try:
@@ -1742,8 +1298,9 @@ class EditPage(QWidget):
             worker = SpriteWorker(self._converter, path, duration)
             self._sprite_workers[path] = worker
             worker.sprites_ready.connect(
-                lambda index, source=path:
-                self._on_clip_sprites_ready(source, index))
+                lambda index, source=path, marker=stamp:
+                self._on_clip_sprites_ready(source, index, marker))
+            worker.failed.connect(self._on_probe_failed)
             worker.finished.connect(worker.deleteLater)
             worker.finished.connect(
                 lambda source=path: self._sprite_workers.pop(source, None))
@@ -1752,26 +1309,47 @@ class EditPage(QWidget):
             self._start_selected_workers(path)
 
     def _start_selected_workers(self, path: str):
-        if path not in self._keyframes_by_source:
-            self._keyframe_worker = KeyframeWorker(self._converter, path)
-            self._keyframe_worker.keyframes_ready.connect(
-                self._on_keyframes_ready)
-            self._keyframe_worker.finished.connect(
-                self._keyframe_worker.deleteLater)
-            self._keyframe_worker.start()
-        if path not in self._streams_by_source:
-            self._streams_worker = StreamsWorker(self._converter, path)
-            self._streams_worker.streams_ready.connect(self._on_streams_ready)
-            self._streams_worker.finished.connect(
-                self._streams_worker.deleteLater)
-            self._streams_worker.start()
+        """为选中段启动关键帧 / 轨道探测（按源路径登记，切段不会覆盖旧引用）。"""
+        if (path not in self._keyframes_by_source
+                and path not in self._keyframe_workers):
+            worker = KeyframeWorker(self._converter, path)
+            self._keyframe_workers[path] = worker
+            worker.keyframes_ready.connect(self._on_keyframes_ready)
+            worker.failed.connect(self._on_probe_failed)
+            worker.finished.connect(worker.deleteLater)
+            worker.finished.connect(
+                lambda source=path: self._keyframe_workers.pop(source, None))
+            worker.start()
+        if (path not in self._streams_by_source
+                and path not in self._streams_workers):
+            worker = StreamsWorker(self._converter, path)
+            self._streams_workers[path] = worker
+            worker.streams_ready.connect(self._on_streams_ready)
+            worker.failed.connect(self._on_probe_failed)
+            worker.finished.connect(worker.deleteLater)
+            worker.finished.connect(
+                lambda source=path: self._streams_workers.pop(source, None))
+            worker.start()
 
-    def _on_clip_sprites_ready(self, path: str, index):
+    def _on_probe_failed(self, source: str, message: str):
+        """关键帧 / 轨道 / 雪碧图探测失败：写日志并给状态栏提示，不静默。"""
+        logger.warning("后台探测失败（%s）: %s", source, message)
+        name = Path(source).name if source else '未知文件'
+        self.status_message.emit(f"后台探测失败：{name}")
+
+    def _on_clip_sprites_ready(self, path: str, index, stamp=None):
         if index is None:
             return
+        if stamp is None:
+            stamp = self._source_stamp(path)
+        old = self._sprites_by_source.get(path)
+        if old is not None and old is not index:
+            self._drop_sprite(path)
         self._sprites_by_source[path] = index
+        self._sprite_stamps[path] = stamp
         if index.root:
             self._sprite_roots.append(index.root)
+        self._enforce_sprite_cache_limit()
         if path == self._media_path:
             self._sprites_root = index.root
             self.timeline.set_sprites(index)
@@ -1780,12 +1358,34 @@ class EditPage(QWidget):
                 self.timeline.set_clip_sprites(position, index)
         self.status_message.emit("时间轴缩略图已就绪")
 
-    def _on_sprites_ready(self, index):
-        """兼容旧调用：默认回填当前选段"""
-        self._on_clip_sprites_ready(self._media_path, index)
+    def _drop_sprite(self, path: str, *, cleanup: bool = True):
+        """删除某个源路径的雪碧图缓存，并清理它的临时目录（若未被共享）。"""
+        index = self._sprites_by_source.pop(path, None)
+        self._sprite_stamps.pop(path, None)
+        root = getattr(index, 'root', '') if index is not None else ''
+        if root:
+            try:
+                self._sprite_roots.remove(root)
+            except ValueError:
+                pass
+            if self._sprites_root == root:
+                self._sprites_root = ''
+            if cleanup:
+                cleanup_sprites(root)
+
+    def _enforce_sprite_cache_limit(self):
+        """限制 ``_sprites_by_source`` 增长：优先淘汰未被当前序列引用的旧条目。"""
+        if len(self._sprites_by_source) <= self._SPRITE_CACHE_LIMIT:
+            return
+        in_use = {clip.source for clip in self._sequence.clips}
+        for source in list(self._sprites_by_source):
+            if len(self._sprites_by_source) <= self._SPRITE_CACHE_LIMIT:
+                break
+            if source not in in_use:
+                self._drop_sprite(source)
 
     def _on_keyframes_ready(self, filepath: str, frames):
-        self._keyframe_worker = None
+        self._keyframe_workers.pop(filepath, None)
         values = [float(frame) for frame in (frames or [])]
         self._keyframes_by_source[filepath] = values
         if filepath != self._media_path:
@@ -1797,10 +1397,18 @@ class EditPage(QWidget):
         self._update_stream_copy_hint()
 
     def _on_streams_ready(self, filepath: str, streams):
-        self._streams_worker = None
+        self._streams_workers.pop(filepath, None)
         values = [dict(stream) for stream in (streams or [])
                   if isinstance(stream, dict)]
         self._streams_by_source[filepath] = values
+        self._backfill_streams(filepath, values)
+        if filepath != self._media_path:
+            return
+        self._streams = values
+        self.advanced.set_streams(self._streams)
+
+    def _backfill_streams(self, filepath: str, values):
+        """把轨道探测结果回填到池信息与已上轨（含已拆分）的片段。"""
         # InfoWorker 现在会一并带回轨道信息；StreamsWorker 异步返回时仍需
         # 回填已经上轨（包括已拆分）的片段，避免它们停留在 has_audio=False
         # 而让多段导出给真实音轨补上 anullsrc。
@@ -1811,16 +1419,106 @@ class EditPage(QWidget):
         if values:
             info = self._pool_info.get(filepath)
             if isinstance(info, dict):
-                info['streams'] = values
+                info['streams'] = [dict(stream) for stream in values]
                 info['audio_codec'] = audio_codec
             for clip in self._sequence.clips:
                 if clip.source == filepath:
                     clip.has_audio = has_audio
                     clip.audio_codec = audio_codec
-        if filepath != self._media_path:
-            return
-        self._streams = values
-        self.advanced.set_streams(self._streams)
+
+    # ── 预览代理控制器兼容代理（P2 GUI #18）──────────────
+    # 状态与方法实现见 gui/pages/edit_controllers.py；这里保留同名 property /
+    # 转发方法，兼容旧调用与 tests/test_gui_edit_page.py 的直接访问。
+    @property
+    def _proxy_paths(self):
+        return self._proxy_ctrl.paths
+
+    @_proxy_paths.setter
+    def _proxy_paths(self, value):
+        self._proxy_ctrl.paths = value
+
+    @property
+    def _proxy_workers(self):
+        return self._proxy_ctrl.workers
+
+    @_proxy_workers.setter
+    def _proxy_workers(self, value):
+        self._proxy_ctrl.workers = value
+
+    @property
+    def _proxy_progress(self):
+        return self._proxy_ctrl.progress
+
+    @_proxy_progress.setter
+    def _proxy_progress(self, value):
+        self._proxy_ctrl.progress = value
+
+    @property
+    def _proxy_failures(self):
+        return self._proxy_ctrl.failures
+
+    @_proxy_failures.setter
+    def _proxy_failures(self, value):
+        self._proxy_ctrl.failures = value
+
+    @property
+    def _proxy_sizes(self):
+        return self._proxy_ctrl.sizes
+
+    @_proxy_sizes.setter
+    def _proxy_sizes(self, value):
+        self._proxy_ctrl.sizes = value
+
+    def _proxy_bitrate(self, source: str) -> int:
+        return self._proxy_ctrl.bitrate(source)
+
+    def _clip_needs_proxy(self, clip) -> bool:
+        return self._proxy_ctrl.clip_needs_proxy(clip)
+
+    def _proxy_display_size(self, clip) -> tuple:
+        return self._proxy_ctrl.display_size(clip)
+
+    def _preview_source_for(self, clip) -> str:
+        return self._proxy_ctrl.preview_source_for(clip)
+
+    def _effective_preview_quality(self) -> str:
+        return self._proxy_ctrl.effective_quality()
+
+    def _preview_model_for_source(self, clip, source: str):
+        return self._proxy_ctrl.preview_model_for_source(clip, source)
+
+    def _ensure_proxy_for_clip(self, clip):
+        return self._proxy_ctrl.ensure_for_clip(clip)
+
+    def _on_proxy_progress(self, source: str, pct: int):
+        return self._proxy_ctrl.on_progress(source, pct)
+
+    def _on_proxy_worker_finished(self, source: str):
+        return self._proxy_ctrl.on_worker_finished(source)
+
+    def _on_proxy_ready(self, source: str, proxy: str):
+        return self._proxy_ctrl.on_ready(source, proxy)
+
+    def _on_proxy_failed(self, source: str, reason: str):
+        return self._proxy_ctrl.on_failed(source, reason)
+
+    def _schedule_proxy_switch(self, source: str) -> bool:
+        return self._proxy_ctrl.schedule_switch(source)
+
+    def _switch_preview_to_proxy(self, source: str, proxy: str) -> bool:
+        return self._proxy_ctrl.switch_to_proxy(source, proxy)
+
+    def _cancel_proxy_workers(self):
+        return self._proxy_ctrl.cancel_workers()
+
+    def _apply_preview_quality(self):
+        return self._proxy_ctrl.apply_quality()
+
+    def _apply_proxy_cache_mode(self):
+        return self._proxy_ctrl.apply_cache_mode()
+
+    def _update_proxy_indicator(self):
+        return self._proxy_ctrl.update_indicator()
 
     # ══════════════════════════════════════════════════════
     #  高级处理（速度 / 降噪 / 分析 / 字幕 / 水印 / 元数据）
@@ -1832,6 +1530,7 @@ class EditPage(QWidget):
 
     def _on_advanced_changed(self):
         self._apply_advanced_to_model()
+        self._sequence_dirty = True
         self._update_export_preview()
         self._schedule_preview()
 
@@ -1846,6 +1545,9 @@ class EditPage(QWidget):
         self.advanced.set_busy(True)
         self.progress_panel.append_log('info', f'开始分析：{kind}')
         self.status_message.emit("正在分析媒体…")
+        # 记录分析发起时的源与选中段：结果返回时做陈旧守卫（切段 / 换源后丢弃）
+        self._analysis_source = self._media_path
+        self._analysis_selected = self._selected
         worker = AnalysisWorker(self._converter, self._media_path,
                                 [kind], self._duration)
         self._analysis_worker = worker
@@ -1856,6 +1558,9 @@ class EditPage(QWidget):
         worker.start()
 
     def _on_analysis_done(self, kind: str, result, report):
+        if not self._analysis_is_current():
+            logger.info("忽略过期分析结果（%s）：分析源已切换", kind)
+            return
         self._analysis_results[kind] = result
         if report:
             for line in str(report).splitlines():
@@ -1882,11 +1587,22 @@ class EditPage(QWidget):
 
     def _on_analysis_finished(self):
         self._analysis_worker = None
+        self._analysis_source = ''
+        self._analysis_selected = -1
         self.advanced.set_busy(False)
+
+    def _analysis_is_current(self) -> bool:
+        """分析结果是否仍属于当前选中段（无发起记录时按当前段处理，兼容直接调用）。"""
+        if not self._analysis_source:
+            return True
+        return (self._analysis_source == self._media_path
+                and self._analysis_selected == self._selected)
 
     def _stop_analysis(self):
         worker = self._analysis_worker
         self._analysis_worker = None
+        self._analysis_source = ''
+        self._analysis_selected = -1
         if worker is None:
             return
         try:
@@ -1959,6 +1675,7 @@ class EditPage(QWidget):
     def _on_picture_changed(self, *_args):
         if self._syncing:
             return
+        self._sequence_dirty = True
         self._model = dataclass_replace(
             self._model,
             crop_x=self.spin_crop_x.value(), crop_y=self.spin_crop_y.value(),
@@ -1975,118 +1692,64 @@ class EditPage(QWidget):
         self._update_preview_aspect()
         self._schedule_preview()
 
-    # ── 交互式框选裁剪 ────────────────────────────────────
+    # ── 框选裁剪控制器兼容代理（P2 GUI #18）──────────────
+    # 状态与方法实现见 gui/pages/edit_controllers.py；保留同名 property /
+    # 转发方法，兼容旧调用与测试直接访问。
+    @property
+    def _crop_mode(self) -> bool:
+        return self._crop_ctrl.mode
+
+    @_crop_mode.setter
+    def _crop_mode(self, value: bool):
+        self._crop_ctrl.mode = bool(value)
+
+    @property
+    def _crop_entry(self):
+        return self._crop_ctrl.entry
+
+    @_crop_entry.setter
+    def _crop_entry(self, value):
+        self._crop_ctrl.entry = value
+
+    @property
+    def _crop_apply(self) -> bool:
+        return self._crop_ctrl.apply
+
+    @_crop_apply.setter
+    def _crop_apply(self, value: bool):
+        self._crop_ctrl.apply = bool(value)
+
+    @property
+    def _crop_worker(self):
+        return self._crop_ctrl.worker
+
+    @_crop_worker.setter
+    def _crop_worker(self, value):
+        self._crop_ctrl.worker = value
+
     def _on_crop_mode_toggled(self, checked: bool):
-        """进入：暂停播放 + 截源帧替换预览；退出：应用保留 / 取消恢复快照"""
-        if checked:
-            if not self._media_path or self._duration <= 0:
-                QMessageBox.warning(self, "提示", "请先打开视频再使用框选裁剪")
-                self.btn_crop_box.blockSignals(True)
-                self.btn_crop_box.setChecked(False)
-                self.btn_crop_box.blockSignals(False)
-                return
-            self._crop_entry = (self.spin_crop_x.value(),
-                                self.spin_crop_y.value(),
-                                self.spin_crop_w.value(),
-                                self.spin_crop_h.value())
-            self._crop_apply = False
-            self._crop_mode = True
-            if self._pipeline is not None and not self._pipeline.closed:
-                self._pipeline.set_paused(True)
-                self._play_timer.stop()
-                self.btn_play.setText("播放")
-            position = (self._pipeline.time_pos
-                        if self._pipeline is not None
-                        and not self._pipeline.closed
-                        else self._model.start)
-            self.crop_overlay.set_busy("正在截取当前画面…")
-            self.preview_stack.setCurrentWidget(self.crop_overlay)
-            worker = FrameGrabWorker(self._converter, self._media_path,
-                                     position)
-            worker.frame_ready.connect(self._on_crop_frame_ready)
-            worker.finished.connect(worker.deleteLater)
-            worker.finished.connect(
-                lambda w=worker: self._forget_crop_worker(w))
-            self._crop_worker = worker
-            worker.start()
-            return
-        self._crop_mode = False
-        worker = self._crop_worker
-        self._crop_worker = None
-        if worker is not None:
-            try:
-                worker.cancel()
-            except RuntimeError:
-                pass  # worker 已 finished 并被 deleteLater，C++ 对象已销毁
-        if not self._crop_apply and self._crop_entry is not None:
-            x, y, w, h = self._crop_entry
-            for spin, value in ((self.spin_crop_x, x), (self.spin_crop_y, y),
-                                (self.spin_crop_w, w), (self.spin_crop_h, h)):
-                spin.blockSignals(True)
-                spin.setValue(value)
-                spin.blockSignals(False)
-            self._on_picture_changed()
-        self._crop_entry = None
-        if self._pipeline is not None and not self._pipeline.closed:
-            self.preview_stack.setCurrentWidget(self.preview_stage)
-            self._apply_preview(force=True)
-        else:
-            self.preview_stack.setCurrentWidget(self.preview_placeholder)
-        self._update_preview_aspect()
+        return self._crop_ctrl.on_mode_toggled(checked)
 
     def _on_crop_frame_ready(self, source: str, path: str):
-        if not self._crop_mode or source != self._media_path:
-            return
-        pixmap = QPixmap(path) if path else QPixmap()
-        if pixmap.isNull():
-            self.status_message.emit("截取当前画面失败，框选裁剪不可用")
-            self._exit_crop_mode(apply=False)
-            return
-        crop = self._model.crop()
-        box = (crop[2], crop[3], crop[0], crop[1]) if crop else None
-        self.crop_overlay.set_frame(pixmap, box)
-        self.preview_stack.setCurrentWidget(self.crop_overlay)
+        return self._crop_ctrl.on_frame_ready(source, path)
 
     def _on_crop_box_changed(self, x: int, y: int, w: int, h: int):
-        """覆盖层 → 数值框 / 模型（blockSignals 防回环，再走统一更新路径）"""
-        if not self._crop_mode:
-            return
-        for spin, value in ((self.spin_crop_x, x), (self.spin_crop_y, y),
-                            (self.spin_crop_w, w), (self.spin_crop_h, h)):
-            spin.blockSignals(True)
-            spin.setValue(int(value))
-            spin.blockSignals(False)
-        self._on_picture_changed()
+        return self._crop_ctrl.on_box_changed(x, y, w, h)
 
     def _on_crop_applied(self):
-        self._crop_apply = True
-        self._exit_crop_mode(apply=True)
-        self.status_message.emit("已应用框选裁剪")
+        return self._crop_ctrl.on_applied()
 
     def _on_crop_cancelled(self):
-        self._crop_apply = False
-        self._exit_crop_mode(apply=False)
+        return self._crop_ctrl.on_cancelled()
 
     def _forget_crop_worker(self, worker):
-        """worker 自然结束后清引用，避免退出时对已销毁对象调 cancel()"""
-        if self._crop_worker is worker:
-            self._crop_worker = None
+        return self._crop_ctrl.forget_worker(worker)
 
     def _exit_crop_mode(self, apply: bool):
-        """按钮未按下（程序化路径）时直接走退出逻辑，避免 toggled 不触发"""
-        self._crop_apply = apply
-        if self.btn_crop_box.isChecked():
-            self.btn_crop_box.setChecked(False)
-        else:
-            self._on_crop_mode_toggled(False)
+        return self._crop_ctrl.exit(apply)
 
     def _push_crop_to_overlay(self):
-        """数值框 / 模型 → 覆盖层（程序化回填，不发消息）"""
-        if not self._crop_mode:
-            return
-        crop = self._model.crop()
-        self.crop_overlay.set_crop(
-            (crop[2], crop[3], crop[0], crop[1]) if crop else None)
+        return self._crop_ctrl.push_to_overlay()
 
     def _on_start_edited(self):
         self._apply_cut_from_text('start')
@@ -2114,6 +1777,7 @@ class EditPage(QWidget):
 
     def _set_cut_value(self, which: str, value: float):
         duration = self._duration
+        self._sequence_dirty = True
         if which == 'start':
             end = self._model.end if self._model.end is not None else duration
             start = max(0.0, min(value, max(0.0, end - 0.01)))
@@ -2139,6 +1803,7 @@ class EditPage(QWidget):
         """时间轴拖动入/出点手柄（序列时间）→ 换算成当前选段的源内时间"""
         if not self._sequence.clips or self._selected < 0:
             return
+        self._sequence_dirty = True
         clip = self._sequence.clips[self._selected]
         offset = self._clip_offset(self._selected)
         local_start = max(0.0, min(float(start) - offset,
@@ -2162,6 +1827,7 @@ class EditPage(QWidget):
         """时间轴手柄拖动某一段后的回调（已在时间轴内部更新）"""
         if not (0 <= index < len(self._sequence.clips)):
             return
+        self._sequence_dirty = True
         clip = self._sequence.clips[index]
         clip.start, clip.end = float(start), float(end)
         if index == self._selected:
@@ -2295,178 +1961,46 @@ class EditPage(QWidget):
             self._ensure_proxy_for_clip(clip)
         self._update_proxy_indicator()
 
+    # ── 播放控制器兼容代理（P2 GUI #18）──────────────────
+    # 状态（_last_play_pos / _play_armed）与实现见
+    # gui/pages/edit_controllers_playback.py；保留同名 property / 转发方法，
+    # 兼容旧调用与 tests/test_gui_edit_page.py 的直接访问。
+    @property
+    def _last_play_pos(self) -> Optional[float]:
+        return self._play_ctrl.last_play_pos
+
+    @_last_play_pos.setter
+    def _last_play_pos(self, value: Optional[float]):
+        self._play_ctrl.last_play_pos = value
+
+    @property
+    def _play_armed(self) -> bool:
+        return self._play_ctrl.armed
+
+    @_play_armed.setter
+    def _play_armed(self, value: bool):
+        self._play_ctrl.armed = bool(value)
+
     def _toggle_play(self):
-        if self._pipeline is None:
-            return
-        clip = self._current_clip()
-        if clip is not None:
-            self._open_pipeline_source(self._preview_source_for(clip))
-        self._pipeline.toggle_pause()
-        offset = self._clip_offset(max(0, self._selected))
-        if self._pipeline.paused:
-            self.btn_play.setText("播放")
-            self._play_timer.stop()
-            self._last_play_pos = None
-            self._play_armed = True
-            global_time = offset + min(max(0.0, self._pipeline.time_pos),
-                                       clip.span if clip is not None else 0.0)
-            self.timeline.set_playhead(global_time)
-            self.label_time.setText(format_timecode(global_time))
-        else:
-            self.btn_play.setText("暂停")
-            # 从当前位置重新建立段尾判定基准，避免暂停期间拖动游标后误判
-            self._last_play_pos = None
-            self._play_armed = True
-            self._play_timer.start()
+        return self._play_ctrl.toggle_play()
 
     def _on_play_tick(self):
-        clip = self._current_clip()
-        if self._pipeline is None or clip is None:
-            self._play_timer.stop()
-            self._last_play_pos = None
-            return
-        offset = self._clip_offset(self._selected)
-        local = self._pipeline.time_pos
-        playing = not self._pipeline.paused
-        last = self._last_play_pos
-        self._last_play_pos = local
-        if playing:
-            if not self._play_armed:
-                # 刚切到新素材：mpv 的 loadfile 是异步的，time_pos 可能还残留旧
-                # 素材的段尾值。等位置回到新段内再做段尾判定，避免连续跳段。
-                arm_limit = max(clip.start,
-                                clip.out_point - _PLAY_END_GUARD * 2.0)
-                if local <= arm_limit:
-                    self._play_armed = True
-                    # 刚武装的这一拍：last 还是切源前的旧 time_pos，不参与回绕判定
-                    last = None
-                else:
-                    self.timeline.set_playhead(offset)
-                    self.label_time.setText(format_timecode(offset))
-                    return
-            if self._reached_clip_end(clip, local, last):
-                if self._advance_to_next_clip():
-                    return
-        else:
-            # 暂停时不做段尾判定；恢复播放时由 _toggle_play 重新定基准
-            self._last_play_pos = None
-            self._play_armed = True
-        global_time = offset + min(max(0.0, local), clip.span)
-        self.timeline.set_playhead(global_time)
-        self.label_time.setText(format_timecode(global_time))
-        if self._pipeline.idle_active and self._pipeline.paused:
-            self._play_timer.stop()
-            self.btn_play.setText("播放")
+        return self._play_ctrl.on_play_tick()
 
-    def _reached_clip_end(self, clip, local: float,
-                          last: Optional[float]) -> bool:
-        """播放位置是否已到当前段结尾。
-
-        两个判据：
-
-        * 提前量 ``_PLAY_END_GUARD``：ab-loop 到出点会立刻回绕，60ms 轮询
-          不能保证采到出点前的最后一帧，提前一点切段才不会直接循环回开头；
-        * ``time_pos`` 明显倒退：轮询错过提前量时，回绕本身作为兜底。
-
-        用源内出点 ``clip.out_point`` 而不是 ``clip.span``：入点不为 0 的片段
-        mpv 的 ``time_pos`` 从入点开始，直接和 span 比会提前跳段。
-        """
-        if local >= clip.out_point - _PLAY_END_GUARD:
-            return True
-        return last is not None and local < last - _PLAY_WRAP_GUARD
+    def _reached_clip_end(self, clip, local: float, last) -> bool:
+        return self._play_ctrl.reached_clip_end(clip, local, last)
 
     def _advance_to_next_clip(self) -> bool:
-        """当前段播完 → 切到下一段继续播放；已是最后一段返回 ``False``"""
-        next_index = self._selected + 1
-        if next_index >= len(self._sequence.clips):
-            return False
-        if self._pipeline is None or self._pipeline.closed:
-            return False
-        next_clip = self._sequence.clips[next_index]
-        # 与点击切换一致：切源 + 定位合并成 loadfile(start=...)
-        self._select_sequence_clip(next_index, position=next_clip.start)
-        self._start_timeline_workers()
-        if not self._open_pipeline_source(self._preview_source_for(next_clip)):
-            return False
-        self._pipeline.set_paused(False)
-        self._pipeline.seek(next_clip.start, exact=True)
-        # 同一素材的不同段切源是空操作，ab-loop 必须显式改到新段范围，
-        # 否则播到旧段出点会回绕（表现为又跳回上一段开头）。
-        self._pipeline.set_ab_loop(next_clip.start, next_clip.end)
-        # 新素材是异步加载的：先关掉段尾判定，等位置落回新段内再恢复
-        self._last_play_pos = None
-        self._play_armed = False
-        self._play_timer.start()
-        self.btn_play.setText("暂停")
-        return True
+        return self._play_ctrl.advance_to_next_clip()
 
     def _on_seek_requested(self, seconds: float):
-        """时间轴上的序列时间 → 选段 + 段内 seek（跨段自动切源）"""
-        if not self._sequence.clips:
-            return
-        was_playing = (self._pipeline is not None
-                       and not self._pipeline.closed
-                       and not self._pipeline.paused)
-        index, local = self._sequence.locate(float(seconds))
-        if index < 0:
-            return
-        target = self._sequence.clips[index]
-        local = min(max(0.0, local), target.span)
-        seek_position = target.start + local
-        if index != self._selected:
-            # 切段与定位一起做：loadfile(start=...) 保证异步加载后落在目标位置
-            self._select_sequence_clip(index, position=seek_position)
-            self._start_timeline_workers()
-        clip = self._current_clip()
-        if clip is None:
-            return
-        global_time = self._clip_offset(index) + local
-        self.timeline.set_playhead(global_time)
-        self.label_time.setText(format_timecode(global_time))
-        if self._pipeline is not None:
-            desired = self._preview_source_for(clip)
-            if self._pipeline_source != desired:
-                # 切源与定位合并成一次 loadfile(start=...)：异步加载期间单独
-                # 发的 seek 可能被丢掉（点击其它段会停在片段开头）
-                self._open_pipeline_source(desired,
-                                           position=seek_position)
-            else:
-                self._pipeline.seek(seek_position, exact=True)
-            self._pipeline.set_ab_loop(clip.start, clip.end)
-            if was_playing:
-                # 切段 / 切源会临时暂停播放，seek 后恢复
-                self._pipeline.set_paused(False)
-                self._play_timer.start()
-                self.btn_play.setText("暂停")
-            else:
-                self._pipeline.set_paused(True)
-                self._play_timer.stop()
-                self.btn_play.setText("播放")
-            self._last_play_pos = None
-            self._play_armed = not was_playing
+        return self._play_ctrl.on_seek_requested(seconds)
 
     def _frame_step(self, direction: int):
-        if self._pipeline is None:
-            return
-        self._pipeline.frame_step(direction)
-        self._last_play_pos = None
-        local = self._pipeline.time_pos
-        offset = self._clip_offset(max(0, self._selected))
-        clip = self._current_clip()
-        span = clip.span if clip is not None else local
-        global_time = offset + min(max(0.0, local), span)
-        self.timeline.set_playhead(global_time)
-        self.label_time.setText(format_timecode(global_time))
+        return self._play_ctrl.frame_step(direction)
 
     def _jump_keyframe(self, direction: int):
-        if not self._keyframes:
-            self.status_message.emit("尚未探测到关键帧")
-            return
-        current = self.timeline.playhead
-        target = self.timeline.next_keyframe(current, direction)
-        if target is None:
-            return
-        self._on_seek_requested(target)
+        return self._play_ctrl.jump_keyframe(direction)
 
     def _set_preview_message(self, text: str):
         self.preview_placeholder.setText(text)
@@ -2481,403 +2015,145 @@ class EditPage(QWidget):
         self._play_timer.stop()
 
     # ══════════════════════════════════════════════════════
-    #  导出
+    #  导出控制器兼容代理（P2 GUI #18）
     # ══════════════════════════════════════════════════════
+    # 状态（_worker / _last_segments / _last_output）与实现见
+    # gui/pages/edit_controllers_export.py；保留同名 property / 转发方法，
+    # 兼容旧调用、tests/test_gui_edit_page.py 的直接访问与实例级 patch
+    # （如 page._start_export = MagicMock()）。
+    @property
+    def _worker(self):
+        return self._export_ctrl.worker
+
+    @_worker.setter
+    def _worker(self, value):
+        self._export_ctrl.worker = value
+
+    @property
+    def _last_segments(self):
+        return self._export_ctrl.last_segments
+
+    @_last_segments.setter
+    def _last_segments(self, value):
+        self._export_ctrl.last_segments = value
+
+    @property
+    def _last_output(self):
+        return self._export_ctrl.last_output
+
+    @_last_output.setter
+    def _last_output(self, value):
+        self._export_ctrl.last_output = value
+
     def _format(self) -> str:
-        return str(self.combo_format.currentData() or 'mp4')
+        return self._export_ctrl.format()
 
     def _on_format_changed(self, _index: int):
-        if self._syncing:
-            return
-        self._apply_format_baseline()
-        self._update_export_preview()
+        return self._export_ctrl.on_format_changed(_index)
 
     def _apply_format_baseline(self):
-        """换格式时把质量恢复成该格式的默认基线（与转换页一致）"""
-        try:
-            baseline = self._converter.get_default_opts(self._format(), 'video')
-        except (AttributeError, TypeError, ValueError):
-            baseline = None
-        if baseline is not None and baseline.quality is not None:
-            self.spin_quality.setValue(int(baseline.quality))
+        return self._export_ctrl.apply_format_baseline()
 
     def _on_stream_copy_toggled(self, checked: bool):
-        self._update_stream_copy_hint()
-        self.spin_quality.setEnabled(not checked)
-        self.check_gpu.setEnabled(not checked and self._gpu_available)
-        self.combo_rate_control.setEnabled(not checked)
-        self.check_lookahead.setEnabled(not checked)
-        self.spin_lookahead.setEnabled(
-            not checked and self.check_lookahead.isChecked())
+        return self._export_ctrl.on_stream_copy_toggled(checked)
 
     def _update_stream_copy_hint(self):
-        if not self.check_stream_copy.isChecked():
-            self.label_stream_copy.setText("")
-            return
-        if not self._keyframes:
-            self.label_stream_copy.setText(
-                "无法校验关键帧：未探测到关键帧列表，导出仍按关键帧切割。")
-            return
-        if self._stream_copy_cut_ok():
-            self.label_stream_copy.setText("入点/出点均已对齐关键帧，可无损导出。")
-        else:
-            self.label_stream_copy.setText(
-                "入点/出点不在关键帧上：流复制只能从最近的关键帧开始，"
-                "请按 Shift 拖动手柄吸附，或取消流复制改为重编码。")
+        return self._export_ctrl.update_stream_copy_hint()
 
     def _stream_copy_cut_ok(self) -> bool:
-        if not self._keyframes:
-            return True
-        end = self._model.end if self._model.end is not None else self._duration
-        for cut in (self._model.start, end):
-            if not any(abs(frame - cut) <= _KEYFRAME_TOLERANCE
-                       for frame in self._keyframes):
-                return False
-        return True
+        return self._export_ctrl.stream_copy_cut_ok()
 
     def _output_dir(self) -> Path:
-        """输出目录：用户填写的目录先过 ``validate_output_dir``，非法则回落源目录"""
-        from core.validators import validate_output_dir
+        return self._export_ctrl.output_dir()
 
-        text = self.combo_output.currentText().strip()
-        if text and text != "与源文件同目录":
-            validated = validate_output_dir(text)
-            if validated:
-                try:
-                    Path(validated).mkdir(parents=True, exist_ok=True)
-                except OSError as exc:
-                    logger.warning("创建输出目录失败，使用源文件目录: %s", exc)
-                else:
-                    return Path(validated)
-        source = Path(self._media_path) if self._media_path else Path.cwd()
-        return source.parent
+    def _ensure_output_dir(self) -> Path:
+        return self._export_ctrl.ensure_output_dir()
+
+    def has_unsaved_sequence(self) -> bool:
+        return self._export_ctrl.has_unsaved_sequence()
 
     def _update_export_preview(self):
-        if not self._sequence.clips:
-            self.label_output_preview.setText("把视频拖到时间轴后显示输出文件名")
-            return
-        first = self._sequence.clips[0]
-        target = self._output_dir() / (
-            f"{Path(first.source).stem}_edited.{self._format()}")
-        segment = self._model.segment_seconds
-        count = len(self._sequence.clips)
-        prefix = f"{count} 段合并 · " if count > 1 else ""
-        if segment:
-            parts = target.with_name(f'{target.stem}_part_%03d{target.suffix}')
-            self.label_output_preview.setText(
-                f"{prefix}将分段保存（每 {segment}s）：{parts}")
-        else:
-            self.label_output_preview.setText(f"{prefix}将保存为：{target}")
+        return self._export_ctrl.update_export_preview()
 
     def _needs_advanced_export(self) -> bool:
-        return bool(self._model.has_advanced_effects()
-                    or self._model.audio_track is not None)
+        return self._export_ctrl.needs_advanced_export()
 
     def _build_export_options(self) -> ConvertOptions:
-        opts = self._model.to_options(
-            self._format(), self._duration,
-            stream_copy=self.check_stream_copy.isChecked(),
-            quality=self.spin_quality.value())
-        try:
-            baseline = self._converter.get_default_opts(self._format(), 'video')
-        except (AttributeError, TypeError, ValueError):
-            baseline = None
-        if baseline is not None:
-            opts = merge_options(baseline, opts)
-        opts.use_gpu = (self.check_gpu.isChecked() and self._gpu_available
-                        and not opts.stream_copy)
-        opts.rate_control = self._rate_control_value()
-        opts.lookahead = self._lookahead_value()
-        return opts
+        return self._export_ctrl.build_export_options()
 
     def _rate_control_value(self) -> Optional[str]:
-        value = self.combo_rate_control.currentData() if hasattr(
-            self, 'combo_rate_control') else None
-        return str(value) if value else None
+        return self._export_ctrl.rate_control_value()
 
     def _lookahead_value(self) -> Optional[int]:
-        if not hasattr(self, 'check_lookahead'):
-            return None
-        return (self.spin_lookahead.value()
-                if self.check_lookahead.isChecked() else None)
+        return self._export_ctrl.lookahead_value()
 
     def _on_export(self):
-        if not self._sequence.clips or self._selected < 0:
-            QMessageBox.warning(self, "提示",
-                                "请先从视频池把视频拖到时间轴")
-            return
-        clip = self._current_clip()
-        if clip is None or clip.duration <= 0:
-            QMessageBox.warning(self, "提示", "当前片段信息不完整")
-            return
-        problems = self._model.validate(clip.duration)
-        if problems:
-            QMessageBox.warning(self, "参数不合法", '\n'.join(problems))
-            return
-        multi = len(self._sequence.clips) > 1
-        if multi and self._needs_advanced_export():
-            QMessageBox.warning(
-                self, "多段序列暂不支持高级处理",
-                "多段序列导出目前只支持画面参数（裁剪/旋转/缩放/帧率）与元数据。\n"
-                "请先关闭「高级处理」里的变速 / 降噪 / 水印 / 字幕 / 分段等选项，"
-                "或只保留一段素材后导出。")
-            return
-        if multi and self.check_stream_copy.isChecked():
-            QMessageBox.warning(
-                self, "多段序列不支持流复制",
-                "多段合并需要重新编码，请取消「流复制」后再导出。")
-            return
-        if (not multi and self.check_stream_copy.isChecked()
-                and self._keyframes and not self._stream_copy_cut_ok()):
-            QMessageBox.warning(
-                self, "剪切点不在关键帧",
-                "流复制模式只能从关键帧开始切割，当前入点/出点没有对齐关键帧。\n\n"
-                "请拖动时间轴手柄（按住 Shift 吸附关键帧），"
-                "或者取消“流复制”改为重新编码导出。")
-            return
-        first_source = self._sequence.clips[0].source
-        output = _unique_path(str(
-            self._output_dir() /
-            f"{Path(first_source).stem}_edited.{self._format()}"))
-        use_gpu = (self.check_gpu.isChecked() and self._gpu_available)
-        if multi:
-            sequence_model = dataclass_replace(self._model, start=0.0, end=None)
-            plan = build_sequence_plan(
-                self._converter, self._sequence.clips, output, sequence_model,
-                quality=self.spin_quality.value(), use_gpu=use_gpu,
-                rate_control=self._rate_control_value(),
-                lookahead=self._lookahead_value())
-            if plan is None:
-                QMessageBox.warning(
-                    self, "提示",
-                    "无法构建多段导出命令：请确认已探测到每段视频的分辨率 / 帧率。")
-                return
-            self._start_export_plan(plan)
-            return
-        stream_copy = self.check_stream_copy.isChecked()
-        use_gpu = use_gpu and not stream_copy
-        if self._needs_advanced_export():
-            plan = build_export_plan(
-                self._converter, clip.source, output, self._model,
-                source_duration=clip.duration,
-                quality=self.spin_quality.value(),
-                use_gpu=use_gpu,
-                rate_control=self._rate_control_value(),
-                lookahead=self._lookahead_value(),
-                stream_copy=stream_copy)
-            if plan is None:
-                QMessageBox.warning(self, "提示", "无法构建高级导出命令，请检查参数")
-                return
-            self._start_export_plan(plan)
-            return
-        self._start_export(output, self._build_export_options())
+        return self._export_ctrl.on_export()
 
     def _start_export(self, output_file: str, opts: ConvertOptions):
-        if self.is_converting():
-            self.converter_cleanup_for_new_task()
-        self._prepare_export_start()
-        # 普通单段导出不清空旧分段记录会让 _on_export_done 误报上一次分段目录
-        self._last_segments = []
-        self._worker = ConvertWorker(
-            self._converter, self._media_path, output_file, opts)
-        self._wire_export_worker(self._worker)
-        self._worker.start()
-        self.status_message.emit("正在导出…")
+        return self._export_ctrl.start_export(output_file, opts)
 
     def _start_export_plan(self, plan):
-        if self.is_converting():
-            self.converter_cleanup_for_new_task()
-        self._prepare_export_start()
-        self._last_segments = []
-        self._worker = EditExportWorker(
-            self._converter, plan, self._media_path)
-        self._wire_export_worker(self._worker)
-        self._worker.segments_ready.connect(self._on_segments_ready)
-        self._worker.start()
-        self.status_message.emit("正在导出（高级处理）…")
+        return self._export_ctrl.start_export_plan(plan)
 
     def _prepare_export_start(self):
-        if self._pipeline is not None:
-            self._pipeline.set_paused(True)
-            self._play_timer.stop()
-            self.btn_play.setText("播放")
-        self.progress_panel.clear()
-        self.progress_panel.set_converting(True)
-        self.btn_export.setEnabled(False)
-        self.btn_open_out.setVisible(False)
+        return self._export_ctrl.prepare_export_start()
 
     def _wire_export_worker(self, worker):
-        worker.log.connect(self.progress_panel.append_log)
-        worker.progress.connect(self.progress_panel.append_progress)
-        worker.progress_pct.connect(self.progress_panel.set_progress_pct)
-        worker.eta.connect(self.progress_panel.set_eta)
-        worker.done.connect(self._on_export_done)
+        return self._export_ctrl.wire_export_worker(worker)
 
     def converter_cleanup_for_new_task(self):
-        """旧导出仍在跑：按转换页同样方式收尾（杀 ffmpeg + 等线程）"""
-        worker = self._worker
-        if worker is None:
-            return
-        try:
-            worker.done.disconnect()
-            worker.log.disconnect()
-            worker.progress.disconnect()
-            worker.progress_pct.disconnect()
-            worker.eta.disconnect()
-        except (TypeError, RuntimeError):
-            pass
-        segments_signal = getattr(worker, 'segments_ready', None)
-        if segments_signal is not None:
-            try:
-                segments_signal.disconnect()
-            except (TypeError, RuntimeError):
-                pass
-        self._converter.cleanup()
-        self._stop_worker(worker)
-        self._worker = None
+        return self._export_ctrl.converter_cleanup_for_new_task()
 
     def _on_segments_ready(self, files):
-        self._last_segments = list(files or [])
+        return self._export_ctrl.on_segments_ready(files)
 
     def _on_export_done(self, success: bool, output_path: str):
-        self._retire_worker(self._worker)
-        self._worker = None
-        self.progress_panel.set_converting(False)
-        self.progress_panel.set_eta('')
-        self.btn_export.setEnabled(True)
-        if success:
-            self.progress_panel.set_progress(100)
-            self.progress_panel.set_status("完成", "success")
-            if self._last_segments:
-                folder = str(Path(self._last_segments[0]).parent)
-                self.progress_panel.append_log(
-                    'info', f'完成! 已分段导出到: {folder}')
-                self.status_message.emit(
-                    f"导出完成：{len(self._last_segments)} 段")
-                self._last_output = self._last_segments[0]
-            else:
-                self.progress_panel.append_log(
-                    'info', f'完成! 输出: {output_path}')
-                self.status_message.emit("导出完成")
-                self._last_output = output_path or ''
-            self.conversion_done.emit()
-            self.btn_open_out.setVisible(bool(self._last_output))
-        else:
-            self.progress_panel.set_status("失败", "error")
-            self.progress_panel.append_log('error', '导出失败')
-            self.status_message.emit("导出失败")
+        return self._export_ctrl.on_export_done(success, output_path)
 
     def _on_preview_command(self):
-        if not self._sequence.clips or self._selected < 0:
-            QMessageBox.warning(self, "提示",
-                                "请先从视频池把视频拖到时间轴")
-            return
-        clip = self._current_clip()
-        if clip is None:
-            return
-        first_source = self._sequence.clips[0].source
-        output = _unique_path(str(
-            self._output_dir() /
-            f"{Path(first_source).stem}_edited.{self._format()}"))
-        multi = len(self._sequence.clips) > 1
-        if multi:
-            plan = build_sequence_plan(
-                self._converter, self._sequence.clips, output,
-                dataclass_replace(self._model, start=0.0, end=None),
-                quality=self.spin_quality.value(),
-                use_gpu=(self.check_gpu.isChecked() and self._gpu_available),
-                rate_control=self._rate_control_value(),
-                lookahead=self._lookahead_value())
-            cmd = plan.cmd if plan is not None else None
-        elif self._needs_advanced_export():
-            plan = build_export_plan(
-                self._converter, clip.source, output, self._model,
-                source_duration=clip.duration,
-                quality=self.spin_quality.value(),
-                use_gpu=(self.check_gpu.isChecked() and self._gpu_available),
-                rate_control=self._rate_control_value(),
-                lookahead=self._lookahead_value(),
-                stream_copy=self.check_stream_copy.isChecked())
-            cmd = plan.cmd if plan is not None else None
-        else:
-            cmd = self._converter.build_command(
-                clip.source, output, self._build_export_options())
-        if cmd is None:
-            QMessageBox.warning(self, "提示", "无法构建命令，请检查参数")
-            return
-        if pc.IS_WINDOWS:
-            text = ' '.join(f'"{arg}"' if ' ' in arg else arg for arg in cmd)
-        else:
-            text = pc.shell_join(cmd)
-        box = QMessageBox(self)
-        box.setWindowTitle("FFmpeg 命令预览")
-        box.setText(text)
-        box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-        box.exec()
+        return self._export_ctrl.on_preview_command()
 
     def _browse_dir(self):
-        directory = QFileDialog.getExistingDirectory(self, "选择输出目录")
-        if directory:
-            self.combo_output.setCurrentText(directory)
+        return self._export_ctrl.browse_dir()
 
     def _open_output_dir(self):
-        if not self._last_output:
-            return
-        folder = str(Path(self._last_output).parent)
-        if not os.path.isdir(folder):
-            QMessageBox.warning(self, "提示", f"目录不存在:\n{folder}")
-            return
-        if not pc.open_path(folder):
-            self.status_message.emit("无法打开输出目录")
+        return self._export_ctrl.open_output_dir()
 
     # ══════════════════════════════════════════════════════
     #  worker 生命周期 / 清理
     # ══════════════════════════════════════════════════════
     def _stop_worker(self, worker, wait_ms: int = 10000):
-        if worker is None:
-            return None
-        try:
-            if worker.isRunning():
-                worker.requestInterruption()
-                if not worker.wait(wait_ms):
-                    logger.warning("worker 未在 %sms 内退出，转后台等待", wait_ms)
-                    self._pending_workers.append(worker)
-                    worker.finished.connect(
-                        lambda w=worker: self._release_pending_worker(w))
-                    worker.finished.connect(worker.deleteLater)
-                    return worker
-            else:
-                worker.deleteLater()
-        except RuntimeError:
-            pass
-        return None
+        return self._registry.stop(worker, wait_ms)
 
     def _retire_worker(self, worker):
         if worker is None:
             return
         if worker is self._worker:
             self._worker = None
-        self._pending_workers.append(worker)
-        worker.finished.connect(lambda w=worker: self._release_pending_worker(w))
-        worker.finished.connect(worker.deleteLater)
+        self._registry.retire(worker)
 
     def _release_pending_worker(self, worker):
-        try:
-            self._pending_workers.remove(worker)
-        except (ValueError, RuntimeError):
-            pass
+        self._registry.release(worker)
+
+    def wait_pending_workers(self, timeout_ms: int = 2000) -> int:
+        """窗口关闭时有界等待仍挂起的 worker（P2 GUI #9）。"""
+        return self._registry.wait_pending(timeout_ms)
 
     def _stop_preview_workers(self):
-        """停止选段/视频池的后台探测线程（单例字段 + 多源 worker 容器）"""
+        """停止选段/视频池的后台探测线程（按源登记的 dict + 信息 worker 队列）。"""
         workers = []
-        for attr in ('_sprite_worker', '_keyframe_worker', '_info_worker',
-                     '_streams_worker'):
-            workers.append(getattr(self, attr, None))
-            setattr(self, attr, None)
         workers.extend(self._sprite_workers.values())
+        workers.extend(self._keyframe_workers.values())
+        workers.extend(self._streams_workers.values())
         workers.extend(self._info_workers)
         self._sprite_workers.clear()
+        self._keyframe_workers.clear()
+        self._streams_workers.clear()
         self._info_workers = []
+        self._info_queue = []
+        self._active_info_paths.clear()
+        self._info_worker = None
         # 探测 ffprobe 由 converter 探测实例持有，worker.cancel 之外再联动收尸
         cancel_probes = getattr(self._converter, 'cancel_probes', None)
         if callable(cancel_probes):
@@ -2907,15 +2183,37 @@ class EditPage(QWidget):
         roots = list(self._sprite_roots)
         if self._sprites_root:
             roots.append(self._sprites_root)
+        # 兜底：未登记到 _sprite_roots 的缓存条目也要清掉临时目录
+        for index in self._sprites_by_source.values():
+            root = getattr(index, 'root', '')
+            if root:
+                roots.append(root)
         self._sprite_roots = []
         self._sprites_root = ''
         for root in dict.fromkeys(roots):
             cleanup_sprites(root)
         self._sprites_by_source.clear()
+        self._sprite_stamps.clear()
         if self._sequence.clips:
             self._refresh_timeline()
         else:
             self.timeline.set_sprites(None)
+
+    def _prune_source_caches(self):
+        """清理既不在视频池也不在时间轴里的源缓存（避免 dict / 临时目录堆积）。"""
+        try:
+            pool = set(self.media_pool.paths())
+        except (AttributeError, TypeError, RuntimeError):
+            pool = set()
+        active = set(pool) | {clip.source for clip in self._sequence.clips}
+        for source in list(self._sprites_by_source):
+            if source not in active:
+                self._drop_sprite(source)
+        for cache in (self._keyframes_by_source, self._streams_by_source,
+                      self._pool_info, self._pool_stamps):
+            for source in list(cache):
+                if source not in active:
+                    cache.pop(source, None)
 
     def _on_cancel(self):
         worker = self._worker
@@ -2951,14 +2249,7 @@ class EditPage(QWidget):
         self._stop_analysis()
         self._stop_preview_workers()
         self._cancel_proxy_workers()
-        crop_worker = self._crop_worker
-        self._crop_worker = None
-        if crop_worker is not None:
-            try:
-                crop_worker.cancel()
-                crop_worker.wait(2000)
-            except RuntimeError:
-                pass
+        self._crop_ctrl.shutdown()
         shutil.rmtree(tmp_dir() / 'crop', ignore_errors=True)
         if self._proxy_cache_mode == 'off':
             proxy_cache.clear()

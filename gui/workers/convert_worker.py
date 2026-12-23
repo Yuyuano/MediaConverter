@@ -21,7 +21,6 @@ class ConvertWorker(MediaWorker):
                     self.done.emit(False, '')
                     return
 
-            self.converter.reset_cancellation()
             self._bridge_callbacks()
             success = self.converter.convert(self.input_file, self.output_file, self.opts)
             self.done.emit(success, self.output_file if success else '')
@@ -52,7 +51,6 @@ class BatchWorker(MediaWorker):
     def run(self):
         success = False
         try:
-            self.converter.reset_cancellation()
             self._bridge_callbacks()
 
             self._queue = ConversionQueue(

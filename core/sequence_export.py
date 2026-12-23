@@ -33,14 +33,27 @@ FFmpeg **多输入 + concat filter**（而不是 concat demuxer）：每段素�
 但仍会构建正常的多段命令，并在 ``ExportPlan.notes`` 里写明已忽略的参数。
 元数据与分段导出按普通导出一致支持。
 """
+import logging
+import math
+import os
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from .command_builder import CommandBuilder, build_transform_filters
 from .constants import VIDEO_EXTS
 from .edit import EditModel, format_timecode
-from .export_plan import ExportPlan, _strip_filter_args
+from .export_plan import ExportPlan, _same_file, _strip_filter_args
 from .sequence import SequenceClip
+
+logger = logging.getLogger('MediaConverter')
+
+#: 多段导出的片段数上限（每段至少一个输入 + 一条滤镜链；防止突破 FFmpeg
+#: 输入数限制 / 内存与滤镜图规模）
+MAX_SEQUENCE_CLIPS = 64
+
+#: 命令行字符数安全上限（Windows CreateProcess 上限 32767，留出余量；POSIX 也
+#: 避免超长 argv）。超过时构建失败返回 ``None``，由调用方提示。
+MAX_COMMAND_LINE_CHARS = 30000
 
 #: 音频统一的采样格式 / 采样率 / 声道布局（concat 要求各段一致）
 _AUDIO_FILTER = ('aformat=sample_fmts=fltp:sample_rates=48000:'
@@ -54,11 +67,35 @@ def _format_number(value: float) -> str:
     """数字转滤镜参数文本（整数不带小数点，小数最多 6 位有效数字）"""
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        return '0'
+    if not math.isfinite(number):
         return '0'
     if abs(number - round(number)) < 1e-9:
         return str(int(round(number)))
     return f'{number:.6g}'
+
+
+def _to_positive_int(value) -> Optional[int]:
+    """把尺寸类字段收敛成正整数；非法 / 0 / 负数返回 ``None``"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if number > 0 else None
+
+
+def _to_positive_rate(value) -> Optional[float]:
+    """把帧率类字段收敛成有限正数；非法 / 非有限 / 非正数返回 ``None``"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) and number > 0 else None
 
 
 def _resolve_frame_format(model: EditModel,
@@ -69,12 +106,17 @@ def _resolve_frame_format(model: EditModel,
     分辨率；帧率 ``model.fps`` 优先，否则第一段的 fps。
     """
     if model.width and model.height:
-        width, height = int(model.width), int(model.height)
+        width = _to_positive_int(model.width)
+        height = _to_positive_int(model.height)
     else:
         first = clips[0]
-        width, height = int(first.width), int(first.height)
-    fps = float(model.fps) if model.fps else float(clips[0].fps)
-    if width < 2 or height < 2 or fps <= 0:
+        width = _to_positive_int(first.width)
+        height = _to_positive_int(first.height)
+    fps = (_to_positive_rate(model.fps) if model.fps
+           else _to_positive_rate(clips[0].fps))
+    if width is None or height is None or fps is None:
+        return None
+    if width < 2 or height < 2:
         return None
     return width, height, fps
 
@@ -182,12 +224,23 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
         return None
     if any(not isinstance(clip, SequenceClip) for clip in clip_list):
         return None
+    if len(clip_list) > MAX_SEQUENCE_CLIPS:
+        logger.warning("多段导出片段过多（%d > %d），已拒绝",
+                       len(clip_list), MAX_SEQUENCE_CLIPS)
+        return None
     if any(not clip.source or clip.span <= 0 for clip in clip_list):
         return None
+    for clip in clip_list:
+        if not os.path.isfile(clip.source):
+            logger.warning("多段导出源文件不存在: %s", clip.source)
+            return None
 
     output_file = str(output_file or '')
     ext = Path(output_file).suffix.lower()
     if not output_file or ext not in VIDEO_EXTS:
+        return None
+    if any(_same_file(clip.source, output_file) for clip in clip_list):
+        logger.warning("输出文件不能与输入文件相同，请换一个输出文件名")
         return None
 
     # ``remove_audio`` 从原始 model 读：normalized() 是 dataclasses.replace 的
@@ -307,6 +360,13 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
         cmd.append(segment_pattern)
     else:
         cmd.append(output_file)
+
+    command_chars = sum(len(str(part)) + 1 for part in cmd)
+    if command_chars > MAX_COMMAND_LINE_CHARS:
+        logger.warning(
+            "多段导出命令过长（%d > %d 字符），已拒绝；请减少片段数或缩短路径",
+            command_chars, MAX_COMMAND_LINE_CHARS)
+        return None
 
     return ExportPlan(cmd=cmd, output_file=output_file,
                       segment_pattern=segment_pattern,

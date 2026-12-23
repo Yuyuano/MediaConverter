@@ -138,6 +138,11 @@ class TimelineView(QGraphicsView):
         self._keyframes: List[float] = []
         self._clips: List[TimelineClip] = []
         self._selected = -1
+        #: 段起点前缀和（``_offsets[i]`` = 第 i 段之前的累计时长，末项 = 总时长）
+        #: 与 ``_total`` 在 set_sequence / update_clip / 拖动改入出点后重算，避免
+        #: 每次重绘 / 命中 / 播放游标刷新都 O(n²) 累加。
+        self._offsets: List[float] = []
+        self._total = 0.0
         self._pixmap_cache = {}
         self._drag_mode = ''
         self._scrubbing = False
@@ -185,7 +190,9 @@ class TimelineView(QGraphicsView):
     def duration(self) -> float:
         """序列总时长；没有序列时退回单段时长（兼容旧调用）"""
         if self._clips:
-            return sum(clip.span for clip in self._clips)
+            if len(self._offsets) != len(self._clips) + 1:
+                self._refresh_offsets()
+            return self._total
         return self._duration
 
     @property
@@ -224,13 +231,23 @@ class TimelineView(QGraphicsView):
             return self._clips[self._selected]
         return None
 
-    def _clip_global_start(self, index: int) -> float:
+    def _refresh_offsets(self):
+        """预计算段起点前缀和（O(n)），供绘制 / 命中 / 游标查询 O(1) 使用。"""
+        offsets = [0.0]
         total = 0.0
-        for position, clip in enumerate(self._clips):
-            if position == index:
-                break
+        for clip in self._clips:
             total += clip.span
-        return total
+            offsets.append(total)
+        self._offsets = offsets
+        self._total = total
+
+    def _clip_global_start(self, index: int) -> float:
+        """第 ``index`` 段在序列时间轴上的起点（前缀和查询，O(1)）。"""
+        if 0 <= index < len(self._clips):
+            if len(self._offsets) != len(self._clips) + 1:
+                self._refresh_offsets()
+            return self._offsets[index]
+        return self._total
 
     def set_sequence(self, clips, selected: int = 0):
         """载入多段序列（空列表 = 清空轨道）
@@ -241,6 +258,7 @@ class TimelineView(QGraphicsView):
         """
         previous_total = self.duration
         self._clips = list(clips or [])
+        self._refresh_offsets()
         if self._clips:
             self._selected = min(max(0, int(selected)),
                                  len(self._clips) - 1)
@@ -263,8 +281,10 @@ class TimelineView(QGraphicsView):
         """更新某段的雪碧图（页面异步生成完成后回填，避免重建整个控件）"""
         if 0 <= index < len(self._clips):
             self._clips[index].sprites = sprites
-            if sprites is not None:
-                self._pixmap_cache.pop('__cleared__', None)
+            # 雪碧图路径变了：旧的整张 jpg QPixmap 缓存必须整体淘汰（旧实现
+            # pop 了一个从不存在的 '__cleared__' 键，异步到达的新雪碧图仍可能
+            # 命中旧缓存；单张 jpg 可能上百 MB 的 QPixmap 也不能长期滞留）。
+            self._pixmap_cache.clear()
             self.viewport().update()
 
     def update_clip(self, index: int, start: float, end: float):
@@ -276,6 +296,7 @@ class TimelineView(QGraphicsView):
         clip.end = max(clip.start + 0.01, float(end))
         if clip.duration > 0:
             clip.end = min(clip.end, clip.duration)
+        self._refresh_offsets()
         self._refresh_scene_rect()
         self.viewport().update()
 
@@ -293,6 +314,8 @@ class TimelineView(QGraphicsView):
     def set_duration(self, duration: float):
         self._clips = []
         self._selected = -1
+        self._offsets = []
+        self._total = 0.0
         self._duration = max(0.0, float(duration or 0.0))
         self._start = 0.0
         self._end = self._duration
@@ -709,12 +732,12 @@ class TimelineView(QGraphicsView):
         if not self._clips:
             return -1
         time = self.x_to_time(scene_x)
-        total = 0.0
+        if len(self._offsets) != len(self._clips) + 1:
+            self._refresh_offsets()
         last = len(self._clips) - 1
-        for position, clip in enumerate(self._clips):
-            if time < total + clip.span or position == last:
+        for position in range(len(self._clips)):
+            if time < self._offsets[position + 1] or position == last:
                 return position
-            total += clip.span
         return last
 
     def _insert_index(self, scene_x: float) -> int:
@@ -722,11 +745,11 @@ class TimelineView(QGraphicsView):
         if not self._clips:
             return 0
         time = self.x_to_time(scene_x)
-        total = 0.0
+        if len(self._offsets) != len(self._clips) + 1:
+            self._refresh_offsets()
         for position, clip in enumerate(self._clips):
-            if time < total + clip.span / 2.0:
+            if time < self._offsets[position] + clip.span / 2.0:
                 return position
-            total += clip.span
         return len(self._clips)
 
     def _paint_foreground(self, painter: QPainter, rect: QRectF):
@@ -1102,6 +1125,7 @@ class TimelineView(QGraphicsView):
         else:
             self._playhead = min(max(0.0, time), self.duration)
             self.seek_requested.emit(self._playhead)
+        self._refresh_offsets()
         self._refresh_scene_rect()
 
     def _trim_base(self, handle_x: float, value: float) -> Tuple[float, float]:

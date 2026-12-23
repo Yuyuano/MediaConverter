@@ -14,6 +14,8 @@
 - `detect_ffmpeg()` 返回 `path / source(env|system|bundled|None) / ffprobe / winget / install_hint`。
 - `find_ffmpeg()` 兜底用 `shutil.which`，**不要用 `where`**；`_find_ffprobe()` 先找同目录 `FFPROBE_EXE`，再 PATH。
 - SHA256 指纹写 `history_dir()/ffmpeg.sha256`（不写程序目录，只读安装会失败）。
+- 指纹变化时 `_verify_ffmpeg_hash()` 写入 `FFmpegManager.ffmpeg_hash_warning`（完整中文告警：文件 / 历史 / 当前 SHA256 / 来源提示）并 `logger.warning`；`MediaConverter.init()` 把它转发成 UI 可读的 warning 日志（**非阻断**，不拒绝运行）。
+- 所有探测 / GPU 实测 / 硬件信息子进程统一 `stdin=subprocess.DEVNULL`；`ffprobe` 探测经 `MediaProbe._run_capture()` 登记到 `MediaConverter`，`cancel_active()` 会 `kill()` 后 `wait(timeout=1)` 收尸。
 
 ## GPU 检测流程（core/ffmpeg.py）
 
@@ -27,7 +29,7 @@
 
 2. `ffmpeg -encoders` 只用于筛选候选；**每个候选都跑 1 帧 lavfi 实测**（`_verify_gpu_encoder_detail`）才可能 `usable=True`。
 3. VAAPI 额外要求真实渲染节点（`vaapi_devices()` 扫 `/dev/dri/renderD*`）并用 `-vaapi_device <dev> -vf format=nv12,hwupload` 实测；没有节点直接判不可用。
-4. 失败时探测真实硬件（驱动过旧也能报型号）：Windows `Get-CimInstance Win32_VideoController` + `wmic` 兜底；Linux `nvidia-smi`（兜底 `/usr/bin/nvidia-smi`）+ `lspci -nn`；macOS `system_profiler SPDisplaysDataType -json`。所有探测 timeout ≤ 15s、异常吞掉返回空结构。
+4. 失败时探测真实硬件（驱动过旧也能报型号）：Windows `Get-CimInstance Win32_VideoController` + `wmic` 兜底（非 JSON 输出用 `csv.reader` 按表头解析 `_parse_wmic_csv()`，不要按逗号 split）；Linux `nvidia-smi`（兜底 `/usr/bin/nvidia-smi`）+ `lspci -nn`；macOS `system_profiler SPDisplaysDataType -json`。所有探测 timeout ≤ 15s、异常吞掉返回空结构。
 5. `_classify_gpu_failure()` 按 FFmpeg 原文归类（NVIDIA 驱动过旧 / nvcuda / amfrt64 / mfx / libva / cannot load libva / VideoToolbox / VTCompressionSession）。
 
 ## GPUStatus 契约
@@ -42,7 +44,7 @@ reason ∈ ok | no_hardware | encoder_missing | driver_too_old | driver_missing 
 
 - `GPU_REASON_LABELS` 是中文短标签；`gpu_type` / `hwaccel` **仅在 `usable=True` 时非空**。
 - 「本机有卡但不可用」必须 WARNING 级别记录并给出建议，不能静默回退 CPU。
-- 检测结果缓存 `_GPU_DETECT_CACHE`（键 = ffmpeg path + mtime_ns + size），`clear_gpu_cache()` 供测试。
+- 检测结果缓存 `_GPU_DETECT_CACHE`（键 = ffmpeg path + mtime_ns + size），读写 / 回填在 `_GPU_CACHE_LOCK` 内；`clear_gpu_cache()` 同样加锁，供测试与重复 `init()` 使用。`converter._gpu_warned` 也加锁，避免并发 `init()` 重复告警。
 
 ## 命令构建（core/command_builder.py）
 
@@ -56,7 +58,7 @@ reason ∈ ok | no_hardware | encoder_missing | driver_too_old | driver_missing 
 
 ## 失败回退
 
-- GPU 路径失败 → `_retry_with_cpu()` 用 CPU 重试一次（清 `use_gpu` 与硬件编码器）。
+- GPU 路径失败 → `_retry_with_cpu()` 用 CPU 重试一次（清 `use_gpu` 与硬件编码器）；`use_gpu=False` 但显式指定硬件编码器时按 CPU 回退处理（忽略硬件编码器、走容器软件默认编码器并告警，避免 VAAPI 缺 `-vaapi_device`/`hwupload` 必然失败）。
 - 超时、已取消、磁盘/权限/输入损坏类失败**不重试**（`_NO_GPU_RETRY_RE`）。
 - 失败日志必须包含完整命令、返回码、输出文件大小、FFmpeg 输出尾部 20 行。
 

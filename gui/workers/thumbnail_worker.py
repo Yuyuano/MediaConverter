@@ -1,8 +1,11 @@
 import os
 import tempfile
+import logging
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core.paths import tmp_dir
+
+logger = logging.getLogger('MediaConverter')
 
 
 class ThumbnailWorker(QThread):
@@ -28,10 +31,12 @@ class ThumbnailWorker(QThread):
             else:
                 self._unlink(tmp.name)
                 tmp = None
-        except (OSError, ValueError, TypeError, RuntimeError, AttributeError):
+        except (OSError, ValueError, TypeError, RuntimeError, AttributeError) as exc:
+            logger.warning("生成缩略图失败（%s）: %s", self.input_file, exc)
             if tmp and os.path.exists(tmp.name):
                 self._unlink(tmp.name)
-        except Exception:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.exception("生成缩略图异常（%s）: %s", self.input_file, exc)
             if tmp and os.path.exists(tmp.name):
                 self._unlink(tmp.name)
 
@@ -39,5 +44,5 @@ class ThumbnailWorker(QThread):
     def _unlink(path: str):
         try:
             os.unlink(path)
-        except OSError:
-            pass
+        except OSError as exc:
+            logger.debug("删除临时缩略图失败（%s）: %s", path, exc)

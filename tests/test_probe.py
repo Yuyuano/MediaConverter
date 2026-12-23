@@ -13,6 +13,12 @@ class TestMediaProbe(unittest.TestCase):
         self.mgr.ffprobe_path = '/fake/ffprobe'
         self.probe = MediaProbe(self.mgr)
 
+    def _capture(self, payload, returncode=0):
+        """探测统一走登记的 _run_capture（stdin DEVNULL + 可取消/可收尸）"""
+        return patch.object(
+            MediaProbe, '_run_capture',
+            return_value=(returncode, payload, ''))
+
     def test_get_info_no_ffprobe(self):
         self.mgr.ffprobe_path = None
         result = self.probe.get_info('test.mp4')
@@ -24,11 +30,10 @@ class TestMediaProbe(unittest.TestCase):
                          'r_frame_rate': '30/1', 'codec_name': 'h264', 'bit_rate': '1000000'}],
             'format': {'duration': '60.0', 'size': '1000000', 'bit_rate': '1000000', 'format_name': 'mov,mp4,m4a'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)) as mock_capture:
             result1 = self.probe.get_info('test.mp4')
             result2 = self.probe.get_info('test.mp4')
-            mock_run.assert_called_once()
+            mock_capture.assert_called_once()
             self.assertEqual(result1, result2)
 
     def test_get_info_json_parsing(self):
@@ -37,8 +42,7 @@ class TestMediaProbe(unittest.TestCase):
                          'r_frame_rate': '30/1', 'codec_name': 'h264', 'bit_rate': '1000000'}],
             'format': {'duration': '60.0', 'size': '1000000', 'bit_rate': '1000000', 'format_name': 'mov,mp4,m4a'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             result = self.probe.get_info('test.mp4')
             self.assertEqual(result['width'], '1920')
             self.assertEqual(result['height'], '1080')
@@ -52,8 +56,7 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [],
             'format': {'duration': '120.0', 'size': '5000000', 'bit_rate': '320000', 'format_name': 'mp3'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             result = self.probe.get_info('test.mp3')
             self.assertEqual(result.get('codec_name'), None)
             self.assertEqual(result['duration'], '120.0')
@@ -64,8 +67,7 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [{'duration': '59.0', 'bit_rate': '900000'}],
             'format': {'duration': '60.0', 'bit_rate': '1000000', 'format_name': 'mp4'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             result = self.probe.get_info('test.mp4')
             self.assertEqual(result['duration'], '60.0')
             self.assertEqual(result['bit_rate'], '1000000')
@@ -75,12 +77,11 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [{'duration': '60.0'}],
             'format': {'duration': '60.0'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)) as mock_capture:
             self.probe.get_info('test.mp4')
             duration1 = self.probe.get_duration('test.mp4')
             duration2 = self.probe.get_duration('test.mp4')
-            mock_run.assert_called_once()
+            mock_capture.assert_called_once()
             self.assertEqual(duration1, 60.0)
             self.assertEqual(duration2, 60.0)
 
@@ -90,8 +91,7 @@ class TestMediaProbe(unittest.TestCase):
                          'r_frame_rate': '30/1', 'codec_name': 'h264', 'bit_rate': '1000000'}],
             'format': {'duration': '60.0', 'size': '1000000', 'bit_rate': '1000000', 'format_name': 'mov,mp4,m4a'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             result = self.probe.get_file_summary('test.mp4')
             self.assertTrue(result['valid'])
             self.assertEqual(result['width'], 1920)
@@ -101,8 +101,7 @@ class TestMediaProbe(unittest.TestCase):
             self.assertEqual(result['fps'], 30.0)
 
     def test_get_file_summary_invalid(self):
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=1, stdout='')
+        with self._capture('', returncode=1):
             result = self.probe.get_file_summary('test.mp4')
             self.assertFalse(result['valid'])
 
@@ -111,8 +110,7 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [{'r_frame_rate': '30', 'duration': '60.0'}],
             'format': {'duration': '60.0', 'format_name': 'mp4'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             result = self.probe.get_file_summary('test.mp4')
             self.assertEqual(result['fps'], 30.0)
 
@@ -121,8 +119,7 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [{'duration': '60.0'}],
             'format': {'duration': '60.0', 'size': '1000000'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             opts = ConvertOptions(bitrate='2M')
             result = self.probe.estimate_output_size('test.mp4', opts)
             self.assertIsNotNone(result)
@@ -134,8 +131,7 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [],
             'format': {'duration': '60.0', 'size': '10000000'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             opts = ConvertOptions(quality=20)
             result = self.probe.estimate_output_size('test.mp4', opts)
             self.assertIsNotNone(result)
@@ -144,8 +140,7 @@ class TestMediaProbe(unittest.TestCase):
 
     def test_estimate_output_size_zero_duration(self):
         mock_data = {'streams': [], 'format': {'duration': '0'}}
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             result = self.probe.estimate_output_size('test.mp4', ConvertOptions())
             self.assertIsNone(result)
 
@@ -153,6 +148,7 @@ class TestMediaProbe(unittest.TestCase):
         with patch('subprocess.Popen') as mock_popen:
             proc = MagicMock()
             proc.returncode = 0
+            proc.poll.return_value = 0
             proc.communicate.return_value = (
                 '', 'some lines\n[cropdetect @ 0x55] crop=1280:720:0:30\nmore lines')
             mock_popen.return_value = proc
@@ -168,6 +164,7 @@ class TestMediaProbe(unittest.TestCase):
         with patch('subprocess.Popen') as mock_popen:
             proc = MagicMock()
             proc.returncode = 0
+            proc.poll.return_value = 0
             proc.communicate.return_value = ('', '')
             mock_popen.return_value = proc
             result = self.probe.extract_thumbnail('test.mp4', 'out.jpg')
@@ -184,8 +181,7 @@ class TestMediaProbe(unittest.TestCase):
                          'r_frame_rate': '30/1', 'codec_name': 'h264', 'bit_rate': '1000000'}],
             'format': {'duration': '60.0', 'size': '1000000', 'bit_rate': '1000000', 'format_name': 'mov,mp4,m4a'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             with patch('builtins.open', MagicMock()) as mock_open:
                 mock_open.return_value.__enter__ = MagicMock(return_value=mock_open.return_value)
                 mock_open.return_value.write = MagicMock()
@@ -197,8 +193,7 @@ class TestMediaProbe(unittest.TestCase):
             'streams': [],
             'format': {'duration': '60.0', 'size': '1000000', 'format_name': 'mp4'}
         }
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout=json.dumps(mock_data))
+        with self._capture(json.dumps(mock_data)):
             with patch('builtins.open', MagicMock()) as mock_open:
                 mock_open.return_value.__enter__ = MagicMock(return_value=mock_open.return_value)
                 mock_open.return_value.write = MagicMock()
@@ -206,8 +201,7 @@ class TestMediaProbe(unittest.TestCase):
                 self.assertTrue(result)
 
     def test_export_file_info_invalid(self):
-        with patch('subprocess.run') as mock_run:
-            mock_run.return_value = MagicMock(returncode=1, stdout='')
+        with self._capture('', returncode=1):
             result = self.probe.export_file_info('test.mp4', 'out.txt')
             self.assertFalse(result)
 

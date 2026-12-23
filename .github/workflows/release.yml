@@ -99,6 +99,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements.lock
 
       - name: 安装 Linux 无头 GUI 依赖
         if: runner.os == 'Linux'
@@ -121,8 +122,7 @@ jobs:
 
       - name: 安装依赖
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
 
       - name: 单元测试（不过不打包）
         run: python -m unittest discover tests
@@ -141,6 +141,11 @@ jobs:
     name: 打包发布包 · ${{ matrix.os }}
     needs: [version, test]
     runs-on: ${{ matrix.os }}
+    # 可选代码签名 secrets 只在对应步骤的 env 里注入（最小暴露面），未配置时都是空字符串，
+    # 步骤内自行跳过并记录（不阻断发布）。真实签名需要仓库 secrets + 证书：
+    #   - Windows：WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD（+ 可选 WINDOWS_SIGNTOOL）
+    #   - macOS  ：MACOS_SIGN_IDENTITY / MACOS_CERT_P12_BASE64 / MACOS_CERT_PASSWORD
+    #              + MACOS_NOTARY_*（公证；未配置时仅 ad-hoc 签名并提示）
     strategy:
       fail-fast: false
       matrix:
@@ -162,6 +167,7 @@ jobs:
           cache-dependency-path: |
             requirements.txt
             requirements-dev.txt
+            requirements.lock
 
       - name: 安装 Linux 无头 GUI 依赖
         if: runner.os == 'Linux'
@@ -184,8 +190,7 @@ jobs:
 
       - name: 安装依赖
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --require-hashes -r requirements.lock
 
       # ---------------- Windows：获取 libmpv 预览运行库 ----------------
       - name: 获取 libmpv 预览运行库（Windows，GUI 的 Slim / Full 都内置）
@@ -209,6 +214,11 @@ jobs:
         env:
           # Full 版需要内置 FFmpeg：本地 ffmpeg/ 缺失时由 build.py 自动下载
           FFMPEG_AUTO_DOWNLOAD: 'true'
+          # 固定到具体 build（不是滚动 URL）+ SHA256 + 强制校验：
+          # 发布包内置的第三方二进制必须可复现、可验证。
+          FFMPEG_URL: 'https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.1-essentials_build.zip'
+          FFMPEG_SHA256: 'b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd'
+          FFMPEG_REQUIRE_HASH: 'true'
         run: python build.py --ui both --variant both
 
       - name: 压缩为发布包（Windows，4 个 zip）
@@ -220,8 +230,16 @@ jobs:
         # runner 上默认没有 Inno Setup：找不到就安装；仍失败必须让 job 失败。
         # 安装版自动更新依赖 setup.exe，静默跳过的结果就是「该版本安装版用户
         # 永远收不到更新，但 CI 全绿」。
+        # Inno Setup 版本固定为 6.7.1（Chocolatey 上已发布的 6.x 最新版）：避免
+        # runner 镜像 / choco 上游漂移导致安装包元数据与压缩行为变化。
+        # 可选代码签名：配置 WINDOWS_CERT_PFX_BASE64 / WINDOWS_CERT_PASSWORD secrets 时
+        # 解码 PFX 交给 build_installer.py 的 SignTool；未配置时跳过并打印提示。
         if: runner.os == 'Windows'
         shell: pwsh
+        env:
+          WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
+          WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
+          WINDOWS_SIGNTOOL: ${{ secrets.WINDOWS_SIGNTOOL }}
         run: |
           $ErrorActionPreference = 'Stop'
           $candidates = @(
@@ -232,8 +250,8 @@ jobs:
           )
           $iscc = $candidates | Where-Object { Test-Path $_ } | Select-Object -First 1
           if (-not $iscc) {
-            Write-Host '未找到 ISCC.exe，尝试通过 Chocolatey 安装 Inno Setup...'
-            choco install innosetup --no-progress -y
+            Write-Host '未找到 ISCC.exe，尝试通过 Chocolatey 安装固定版本 Inno Setup 6.7.1...'
+            choco install innosetup --version=6.7.1 --no-progress -y
             if ($LASTEXITCODE -ne 0) {
               throw "Chocolatey 安装 Inno Setup 失败（退出码 $LASTEXITCODE）"
             }
@@ -243,8 +261,40 @@ jobs:
             throw '未找到 ISCC.exe（Inno Setup 不可用）；拒绝发布缺少 setup.exe 的 Release'
           }
           Write-Host "使用 ISCC: $iscc"
+
+          # ---- 可选代码签名：证书只从 secrets 解码到 runner 临时目录，用完即删 ----
+          $signPfx = $null
+          if ($env:WINDOWS_CERT_PFX_BASE64) {
+            if (-not $env:WINDOWS_CERT_PASSWORD) {
+              throw '已配置 WINDOWS_CERT_PFX_BASE64 secret，但缺少 WINDOWS_CERT_PASSWORD secret'
+            }
+            $signPfx = Join-Path $env:RUNNER_TEMP 'mediaconverter-codesign.pfx'
+            [IO.File]::WriteAllBytes($signPfx, [Convert]::FromBase64String($env:WINDOWS_CERT_PFX_BASE64))
+            $env:WINDOWS_CERT_PFX = $signPfx
+            if (-not $env:WINDOWS_SIGNTOOL) {
+              $cmd = Get-Command signtool.exe -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($cmd) {
+                $env:WINDOWS_SIGNTOOL = $cmd.Source
+              } else {
+                $sdkTool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe' `
+                  -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1
+                if (-not $sdkTool) {
+                  throw '已配置 Windows 代码签名证书，但找不到 signtool.exe（Windows SDK 未安装？可用 WINDOWS_SIGNTOOL secret 指定绝对路径）'
+                }
+                $env:WINDOWS_SIGNTOOL = $sdkTool.FullName
+              }
+            }
+            Write-Host '[*] 已从 secrets 解码 Windows 代码签名证书；setup.exe / 卸载程序将使用 signtool 签名'
+          } else {
+            Write-Host '[!] 未配置 WINDOWS_CERT_PFX_BASE64 secret：跳过 setup.exe 签名（SmartScreen 会提示未知发布者）'
+          }
+
           python build_installer.py --iscc "$iscc"
-          if ($LASTEXITCODE -ne 0) { throw "build_installer.py 执行失败（退出码 $LASTEXITCODE）" }
+          $buildExit = $LASTEXITCODE
+          if ($signPfx -and (Test-Path -LiteralPath $signPfx)) {
+            Remove-Item -LiteralPath $signPfx -Force
+          }
+          if ($buildExit -ne 0) { throw "build_installer.py 执行失败（退出码 $buildExit）" }
 
       # ---------------- Linux：Slim 便携版 + AppImage ----------------
       - name: 打包 GUI + TUI 的 Slim 版（Linux，不内置 FFmpeg）
@@ -257,31 +307,12 @@ jobs:
         shell: bash
         run: python packaging/gen_icon.py
 
-      - name: 下载 appimagetool（Linux）
-        # GitHub 托管 runner 默认没有 appimagetool：下载官方 continuous 版，
-        # 交给 build_appimage.sh 的 APPIMAGETOOL / APPIMAGETOOL_EXTRACT 使用。
+      - name: 下载并校验 appimagetool + runtime（Linux）
+        # 固定 release 版本 + SHA256（常量在 packaging/linux/fetch_appimagetool.py）：
+        # 不再使用上游 continuous / latest 标签；工具本体与内嵌 runtime 都必须校验通过。
         if: runner.os == 'Linux'
         shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p tmp/appimage-tools
-          urls=(
-            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage"
-            "https://github.com/AppImage/AppImageKit/releases/download/continuous/appimagetool-x86_64.AppImage"
-          )
-          ok=0
-          for url in "${urls[@]}"; do
-            echo "下载 appimagetool: $url"
-            if curl -fL --retry 3 --retry-delay 2 -o tmp/appimage-tools/appimagetool.AppImage "$url"; then
-              ok=1
-              break
-            fi
-          done
-          if [ "$ok" -ne 1 ]; then
-            echo "::error::appimagetool 下载失败（两个官方源都不可用）"
-            exit 1
-          fi
-          chmod +x tmp/appimage-tools/appimagetool.AppImage
+        run: python packaging/linux/fetch_appimagetool.py --dest tmp/appimage-tools
 
       - name: 构建 AppImage（Linux）
         if: runner.os == 'Linux'
@@ -289,8 +320,11 @@ jobs:
         env:
           # build_appimage.sh：APPIMAGETOOL 指定工具本体，APPIMAGETOOL_EXTRACT=1 让
           # 它加 --appimage-extract-and-run（runner 上没有 FUSE，无法直接执行 AppImage）
+          # APPIMAGETOOL_RUNTIME 传入已校验的固定 runtime，避免 appimagetool 构建时
+          # 自行下载 type2-runtime 的 latest。
           APPIMAGETOOL: ${{ github.workspace }}/tmp/appimage-tools/appimagetool.AppImage
           APPIMAGETOOL_EXTRACT: '1'
+          APPIMAGETOOL_RUNTIME: ${{ github.workspace }}/tmp/appimage-tools/runtime
         run: bash packaging/linux/build_appimage.sh MediaConverter-slim dist-release
 
       - name: 压缩为发布包（Linux，tar.gz）
@@ -310,9 +344,55 @@ jobs:
         shell: bash
         run: python build.py --ui gui --variant slim
 
-      - name: 构建 DMG（macOS）
+      - name: 导入 macOS 签名证书（仅在配置 secrets 时）
+        # 未配置 MACOS_CERT_P12_BASE64 时跳过；make_dmg.sh 会退回 ad-hoc 签名并提示。
+        # 证书只写进 runner 临时目录下的临时 keychain，job 结束随 runner 销毁。
         if: runner.os == 'macOS'
         shell: bash
+        env:
+          MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${MACOS_CERT_P12_BASE64:-}" ]; then
+            echo "[*] 未配置 MACOS_CERT_P12_BASE64 secret：跳过导入签名证书（make_dmg.sh 将退回 ad-hoc 签名并提示）"
+            exit 0
+          fi
+          if [ -z "${MACOS_CERT_PASSWORD:-}" ]; then
+            echo "::error::已配置 MACOS_CERT_P12_BASE64 secret，但缺少 MACOS_CERT_PASSWORD secret"
+            exit 1
+          fi
+          keychain="$RUNNER_TEMP/mediaconverter-signing.keychain-db"
+          keychain_password="$(openssl rand -base64 32)"
+          p12="$RUNNER_TEMP/mediaconverter-cert.p12"
+          # 用 python3 解码 base64，避免 macOS / GNU 的 base64 参数差异（-D vs -d/--decode）
+          P12_PATH="$p12" python3 - <<'PY'
+          import base64
+          import os
+          import pathlib
+          pathlib.Path(os.environ['P12_PATH']).write_bytes(
+              base64.b64decode(os.environ['MACOS_CERT_P12_BASE64']))
+          PY
+          security create-keychain -p "$keychain_password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$keychain_password" "$keychain"
+          security import "$p12" -P "$MACOS_CERT_PASSWORD" -A -t cert -f pkcs12 -k "$keychain"
+          security set-key-partition-list -S apple-tool:,apple: -k "$keychain_password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$p12"
+          echo "[+] 已导入 macOS 签名证书到临时 keychain"
+
+      - name: 构建 DMG（macOS）
+        # 签名 / 公证凭据仅在步骤 env 注入（未配置时为空，make_dmg.sh 退回 ad-hoc 并提示）：
+        # MACOS_SIGN_IDENTITY + MACOS_NOTARY_*（未配置 notarization 凭据时跳过公证）。
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          MACOS_NOTARY_KEYCHAIN_PROFILE: ${{ secrets.MACOS_NOTARY_KEYCHAIN_PROFILE }}
+          MACOS_NOTARY_APPLE_ID: ${{ secrets.MACOS_NOTARY_APPLE_ID }}
+          MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
+          MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
         run: |
           set -euo pipefail
           app_path="MediaConverter-slim.app"

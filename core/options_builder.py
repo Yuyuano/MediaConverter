@@ -49,7 +49,9 @@ def merge_options(
         override: 界面控件收集到的参数。
 
     Returns:
-        合并后的新对象（不修改传入的任一对象）。
+        合并后的新对象（不修改传入的任一对象）。合并结果重新经
+        :class:`ConvertOptions` 构造，字段会再走一遍与 ``__post_init__``
+        相同的收敛校验（旧实现用 ``setattr`` 直接写入，绕过校验）。
     """
     if override is None:
         return baseline if baseline is not None else ConvertOptions()
@@ -57,14 +59,14 @@ def merge_options(
         return override
 
     defaults = ConvertOptions()
-    merged = ConvertOptions()
+    values = {}
     for field_info in fields(ConvertOptions):
         name = field_info.name
         value = getattr(override, name)
         base_value = getattr(baseline, name)
         default_value = getattr(defaults, name)
         if value == default_value and base_value != default_value:
-            setattr(merged, name, base_value)
+            values[name] = base_value
         else:
-            setattr(merged, name, value)
-    return merged
+            values[name] = value
+    return ConvertOptions(**values)

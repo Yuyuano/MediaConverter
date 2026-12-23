@@ -91,7 +91,7 @@ class TestOutputPath(unittest.TestCase):
                 input_file=str(source), media_type='video', output_format='mp4',
                 output_dir=str(out_dir))
             self.assertEqual(_real(worker.output_path(request)), _real(out_dir / 'movie_converted.mp4'))
-            self.assertTrue(worker.is_output_dir_valid(request))
+            self.assertEqual(_real(worker.output_dir_for(request)), _real(out_dir))
 
     def test_invalid_dir_falls_back_to_source(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -102,7 +102,7 @@ class TestOutputPath(unittest.TestCase):
                 input_file=str(source), media_type='video', output_format='mp4',
                 output_dir=os.path.join('..', 'escape'))
             self.assertEqual(_real(worker.output_path(request)), _real(Path(tmp) / 'movie_converted.mp4'))
-            self.assertFalse(worker.is_output_dir_valid(request))
+            self.assertEqual(_real(worker.output_dir_for(request)), _real(tmp))
 
     def test_explicit_output_file_wins(self):
         request = worker.ConvertRequest(
@@ -196,10 +196,15 @@ class TestBuildOptions(unittest.TestCase):
         self.assertEqual(opts.audio_bitrate, '320k')
 
     def test_output_dir_copied(self):
+        """合法输出目录经 validate_output_dir 规范化后写入 opts.output_dir"""
         request = worker.ConvertRequest(
             input_file='a.mp4', media_type='video', output_format='mp4',
             output_dir='C:/out', options={})
-        self.assertEqual(worker.build_options(self.converter, request).output_dir, 'C:/out')
+        actual = worker.build_options(self.converter, request).output_dir
+        self.assertEqual(
+            os.path.normcase(os.path.realpath(actual)),
+            os.path.normcase(os.path.realpath('C:/out')),
+        )
 
 
 class TestEvents(unittest.TestCase):
@@ -274,6 +279,14 @@ class TestConversion(unittest.TestCase):
         converter.convert.return_value = False
         self.assertFalse(worker.run_conversion(converter, self._request(), worker.Events()))
 
+    def test_run_conversion_does_not_reset_cancellation(self):
+        """取消授权只能由 UI 线程在派发前完成（P0-2：worker 里 reset 会吞掉用户取消）"""
+        converter = _converter()
+        converter.ffmpeg_path = 'ffmpeg.exe'
+        converter.convert.return_value = True
+        self.assertTrue(worker.run_conversion(converter, self._request(), worker.Events()))
+        converter.reset_cancellation.assert_not_called()
+
     def test_run_conversion_without_ffmpeg(self):
         """未找到 FFmpeg 时直接失败，不调用 convert"""
         converter = _converter()
@@ -307,6 +320,16 @@ class TestConversion(unittest.TestCase):
     def test_run_batch_empty(self):
         converter = _converter()
         self.assertEqual(worker.run_batch(converter, [], worker.Events()), (0, 0))
+
+    def test_run_batch_does_not_reset_cancellation(self):
+        converter = _converter()
+        converter.ffmpeg_path = 'ffmpeg.exe'
+        converter.convert.return_value = True
+        requests = [
+            worker.ConvertRequest(input_file='a.mp4', output_format='mkv', options={}),
+        ]
+        self.assertEqual(worker.run_batch(converter, requests, worker.Events()), (1, 1))
+        converter.reset_cancellation.assert_not_called()
 
     def test_run_batch_same_name_different_dirs_gets_unique_outputs(self):
         """同文件名不同目录 + 统一输出目录：批量输出不能互相覆盖"""

@@ -22,6 +22,7 @@ from typing import List, Optional, Tuple
 
 from .options import ConvertOptions
 from .command_builder import build_filter_chain
+from .sequence import _to_pixels, _to_rate, _to_seconds
 
 #: 选区最短时长（秒）。小于一帧的选区没有意义，UI 层作钳制用。
 MIN_CLIP_SECONDS = 0.05
@@ -69,28 +70,43 @@ def parse_timecode(text: str) -> Optional[float]:
     """时间码 / 秒数文本 → 秒；无法解析返回 ``None``
 
     支持 ``10.5``、``10``、``1:02.5``、``01:02:03.250``；负数与非法输入返回
-    ``None``（UI 据此回退到上一次有效值，而不是静默变成 0）。
+    ``None``（UI 据此回退到上一次有效值，而不是静默变成 0）。冒号形式按
+    ``[小时:]分钟:秒`` 解析：除首段外每段必须落在 ``[0, 60)``，且结果必须是
+    有限值（``nan`` / ``inf`` / ``1:-2`` / ``1:99`` 均返回 ``None``）。
     """
     if not isinstance(text, str):
         return None
     raw = text.strip()
     if not raw:
         return None
-    try:
-        if ':' in raw:
-            parts = raw.split(':')
-            if len(parts) > 3:
+    if ':' in raw:
+        parts = raw.split(':')
+        if len(parts) > 3:
+            return None
+        total = 0.0
+        for index, part in enumerate(parts):
+            if part == '':
                 return None
-            total = 0.0
-            for part in parts:
-                if part == '':
-                    return None
-                total = total * 60 + float(part)
-            return total if total >= 0 else None
+            try:
+                value = float(part)
+            except (TypeError, ValueError, OverflowError):
+                return None
+            if not math.isfinite(value) or value < 0:
+                return None
+            # 除首段（小时 / 总分钟）外，分钟与秒必须在 [0, 60) 内
+            if index > 0 and value >= 60:
+                return None
+            total = total * 60 + value
+            if not math.isfinite(total):
+                return None
+        return total if total >= 0 else None
+    try:
         value = float(raw)
-        return value if value >= 0 else None
-    except ValueError:
+    except (TypeError, ValueError, OverflowError):
         return None
+    if not math.isfinite(value) or value < 0:
+        return None
+    return value
 
 
 def _to_seconds(value) -> float:
@@ -112,9 +128,48 @@ def _track_index(value) -> Optional[int]:
         return None
     try:
         index = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return index if index >= 0 else None
+
+
+def _optional_int(value) -> Optional[int]:
+    """把值收敛成整数；``None`` / 布尔 / 非数字 / 非有限值返回 ``None``"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _optional_number(value) -> Optional[float]:
+    """把值收敛成有限浮点数；``None`` / 布尔 / 非数字 / NaN / inf 返回 ``None``"""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _text(value) -> str:
+    """把字段值收敛成字符串（``None`` → 空串）"""
+    return '' if value is None else str(value)
+
+
+def _to_speed(value) -> float:
+    """速度收敛：缺失 / 非数字 / 非有限 → 1.0；有限数值原样保留供校验与钳制"""
+    if value is None or isinstance(value, bool):
+        return 1.0
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return 1.0
+    if not math.isfinite(number):
+        return 1.0
+    return number
 
 
 def _fit_preview(width: Optional[int], height: Optional[int],
@@ -178,6 +233,78 @@ class EditModel:
     cover_image: str = ''              # 音频输出嵌入专辑封面
     segment_seconds: Optional[int] = None  # >0 时导出后按时长切分
 
+    def __post_init__(self) -> None:
+        """把外部输入的脏值收敛成合法类型（与 ``SequenceClip.__post_init__`` 同策略）
+
+        只做**类型 / 数值收敛**，不做跨字段修正（start/end 顺序、裁剪宽高配对、
+        未知旋转角度等仍由 :meth:`validate` 报告问题、由 :meth:`normalized`
+        钳制），避免把「用户填错」静默吞掉。
+
+        对「被收敛掉的原始非法值」（如 ``start='abc'``、``rotate='spin'``）记入
+        ``_deferred_problems``：``validate()`` 在对应字段未被后续改成其它值时会把
+        它们作为问题返回（字段被修正后自动失效），这样既完成清洗又保留校验语义。
+        """
+        deferred = []
+
+        raw_start = self.start
+        self.start = _to_seconds(raw_start)
+        if raw_start is not None:
+            number = _optional_number(raw_start)
+            if number is None:
+                deferred.append(('start', self.start, '入点无效'))
+            elif number < 0:
+                deferred.append(('start', self.start, '入点不能是负数'))
+
+        raw_end = self.end
+        self.end = None if raw_end is None else _to_seconds(raw_end)
+        if raw_end is not None:
+            number = _optional_number(raw_end)
+            if number is None:
+                deferred.append(('end', self.end, '出点无效'))
+            elif number < 0:
+                deferred.append(('end', self.end, '出点不能是负数'))
+
+        self.crop_x = _to_pixels(self.crop_x)
+        self.crop_y = _to_pixels(self.crop_y)
+        self.crop_w = None if self.crop_w is None else _to_pixels(self.crop_w)
+        self.crop_h = None if self.crop_h is None else _to_pixels(self.crop_h)
+        raw_rotate = self.rotate
+        rotate = _optional_int(raw_rotate)
+        self.rotate = 0 if rotate is None else rotate
+        if raw_rotate is not None and rotate is None:
+            deferred.append(('rotate', self.rotate,
+                             '旋转角度只能是 0 / 90 / 180 / 270'))
+        self.flip_h = bool(self.flip_h)
+        self.flip_v = bool(self.flip_v)
+        self.width = None if self.width is None else _to_pixels(self.width)
+        self.height = None if self.height is None else _to_pixels(self.height)
+        self.fps = None if self.fps is None else _to_rate(self.fps)
+        self.speed = _to_speed(self.speed)
+        self.denoise = _text(self.denoise)
+        self.interpolate = bool(self.interpolate)
+        self.loudnorm = bool(self.loudnorm)
+        self.silence_remove = bool(self.silence_remove)
+        self.subtitle_file = _text(self.subtitle_file)
+        self.watermark_text = _text(self.watermark_text)
+        self.watermark_image = _text(self.watermark_image)
+        self.watermark_video = _text(self.watermark_video)
+        self.watermark_position = (
+            '右下' if self.watermark_position is None
+            else _text(self.watermark_position))
+        size = _optional_int(self.watermark_size)
+        self.watermark_size = 200 if size is None else max(16, min(4096, size))
+        self.audio_track = _track_index(self.audio_track)
+        self.subtitle_track = _track_index(self.subtitle_track)
+        self.metadata_title = _text(self.metadata_title)
+        self.metadata_artist = _text(self.metadata_artist)
+        self.cover_image = _text(self.cover_image)
+        raw_segment = self.segment_seconds
+        self.segment_seconds = (
+            None if raw_segment is None else _optional_int(raw_segment))
+        if raw_segment is not None and self.segment_seconds is None:
+            deferred.append(('segment_seconds', None, '分段时长无效'))
+        self._deferred_problems = tuple(deferred)
+
     # ── 查询 ────────────────────────────────────────────
     def selection_duration(self, source_duration: Optional[float] = None) -> Optional[float]:
         """选区时长（秒）；出点为 ``None`` 时返回 ``None``（表示到底）"""
@@ -188,77 +315,122 @@ class EditModel:
 
     def crop(self) -> Optional[Tuple[int, int, int, int]]:
         """裁剪框 ``(宽, 高, x, y)``；未启用裁剪返回 ``None``"""
-        if not self.crop_w or not self.crop_h:
+        crop_w = _optional_int(self.crop_w)
+        crop_h = _optional_int(self.crop_h)
+        if not crop_w or not crop_h or crop_w < 0 or crop_h < 0:
             return None
-        return (int(self.crop_w), int(self.crop_h),
-                max(0, int(self.crop_x or 0)), max(0, int(self.crop_y or 0)))
+        return (crop_w, crop_h,
+                max(0, _optional_int(self.crop_x) or 0),
+                max(0, _optional_int(self.crop_y) or 0))
 
     # ── 校验 / 归一 ─────────────────────────────────────
     def validate(self, source_duration: Optional[float] = None) -> List[str]:
-        """返回人类可读的问题列表（空列表 = 可导出）"""
+        """返回人类可读的问题列表（空列表 = 可导出）
+
+        所有字段都经安全收敛：脏值（非数字 / NaN / 非字符串）只转成问题条目，
+        不抛异常——即使字段在构造后被直接赋值。
+        """
         problems: List[str] = []
         duration = _to_seconds(source_duration)
-        start = _to_seconds(self.start)
-        if start != float(self.start or 0.0):
-            problems.append('入点不能是负数')
+
+        raw_start = _optional_number(self.start)
+        if raw_start is None:
+            problems.append('入点无效')
+            start = 0.0
+        else:
+            start = raw_start
+            if start < 0:
+                problems.append('入点不能是负数')
+                start = 0.0
         if duration > 0 and start >= duration:
             problems.append('入点超出视频时长')
+
         if self.end is not None:
-            end = _to_seconds(self.end)
-            if end != float(self.end):
+            raw_end = _optional_number(self.end)
+            if raw_end is None:
+                problems.append('出点无效')
+            elif raw_end < 0:
                 problems.append('出点不能是负数')
-            elif end <= start:
+            elif raw_end <= start:
                 problems.append('出点必须晚于入点')
-            elif duration > 0 and end > duration + 1e-6:
+            elif duration > 0 and raw_end > duration + 1e-6:
                 problems.append('出点超出视频时长')
-        crop = self.crop()
-        if (self.crop_w is None) != (self.crop_h is None):
+
+        crop_w = _optional_int(self.crop_w)
+        crop_h = _optional_int(self.crop_h)
+        if bool(crop_w) != bool(crop_h):
             problems.append('裁剪宽高必须同时填写')
+        crop = self.crop()
         if crop is not None:
             cw, ch, cx, cy = crop
             if cw < 2 or ch < 2:
                 problems.append('裁剪宽高至少为 2 像素')
             if cx < 0 or cy < 0:
                 problems.append('裁剪起点不能是负数')
-        if int(self.rotate or 0) not in ROTATIONS:
+
+        rotate = _optional_int(self.rotate)
+        if rotate is None or rotate not in ROTATIONS:
             problems.append('旋转角度只能是 0 / 90 / 180 / 270')
-        if self.width is not None and int(self.width) < 2:
-            problems.append('输出宽度至少为 2 像素')
-        if self.height is not None and int(self.height) < 2:
-            problems.append('输出高度至少为 2 像素')
+
+        for label, value in (('输出宽度', self.width), ('输出高度', self.height)):
+            if value is None:
+                continue
+            dimension = _optional_int(value)
+            if dimension is None:
+                problems.append(f'{label}无效')
+            elif dimension < 2:
+                problems.append(f'{label}至少为 2 像素')
+
         if self.fps is not None:
-            try:
-                if float(self.fps) <= 0:
-                    problems.append('帧率必须大于 0')
-            except (TypeError, ValueError):
+            fps = _optional_number(self.fps)
+            if fps is None:
                 problems.append('帧率无效')
-        try:
-            speed_value = float(self.speed or 1.0)
-        except (TypeError, ValueError):
+            elif fps <= 0:
+                problems.append('帧率必须大于 0')
+
+        raw_speed = self.speed
+        if raw_speed is None or raw_speed == 0:
             speed_value = 1.0
-        if not (SPEED_RANGE[0] <= speed_value <= SPEED_RANGE[1]):
+        else:
+            speed_value = _optional_number(raw_speed)
+        if speed_value is None:
+            problems.append('速度无效')
+        elif not (SPEED_RANGE[0] <= speed_value <= SPEED_RANGE[1]):
             problems.append(f'速度必须在 {SPEED_RANGE[0]}–{SPEED_RANGE[1]} 之间')
-        if self.denoise and self.denoise not in DENOISE_MODES:
+
+        denoise = _text(self.denoise)
+        if denoise and denoise not in DENOISE_MODES:
             problems.append('未知的降噪算法')
-        if self.watermark_position not in WATERMARK_POSITIONS:
+        position = _text(self.watermark_position)
+        if position not in WATERMARK_POSITIONS:
             problems.append('未知的水印位置')
-        for label, path in (('字幕文件', self.subtitle_file),
-                            ('水印图片', self.watermark_image),
-                            ('水印视频', self.watermark_video),
-                            ('封面图片', self.cover_image)):
+
+        for label, raw_path in (('字幕文件', self.subtitle_file),
+                                ('水印图片', self.watermark_image),
+                                ('水印视频', self.watermark_video),
+                                ('封面图片', self.cover_image)):
+            path = _text(raw_path)
             if path and not os.path.isfile(path):
                 problems.append(f'{label}不存在: {path}')
+
         if self.segment_seconds is not None:
-            try:
-                if int(self.segment_seconds) < MIN_SEGMENT_SECONDS:
-                    problems.append(f'分段时长至少 {MIN_SEGMENT_SECONDS} 秒')
-            except (TypeError, ValueError):
+            segment = _optional_int(self.segment_seconds)
+            if segment is None:
                 problems.append('分段时长无效')
-        for label, text in (('标题', self.metadata_title),
-                            ('作者', self.metadata_artist),
-                            ('水印文字', self.watermark_text)):
-            if len(text or '') > MAX_TEXT_FIELD:
+            elif segment < MIN_SEGMENT_SECONDS:
+                problems.append(f'分段时长至少 {MIN_SEGMENT_SECONDS} 秒')
+
+        for label, raw_text in (('标题', self.metadata_title),
+                                ('作者', self.metadata_artist),
+                                ('水印文字', self.watermark_text)):
+            if len(_text(raw_text)) > MAX_TEXT_FIELD:
                 problems.append(f'{label}过长（最多 {MAX_TEXT_FIELD} 字符）')
+
+        # 构造时被收敛掉的原始非法值（字段未被后续修正时继续报告）
+        for field_name, expected, message in getattr(
+                self, '_deferred_problems', ()):
+            if getattr(self, field_name, None) == expected and message not in problems:
+                problems.append(message)
         return problems
 
     def normalized(self, source_duration: Optional[float] = None) -> "EditModel":
@@ -273,42 +445,42 @@ class EditModel:
         elif end is not None:
             end = max(end, start + MIN_CLIP_SECONDS)
 
-        crop_w = self.crop_w if self.crop_w and self.crop_h else None
-        crop_h = self.crop_h if crop_w else None
-        crop_x = max(0, int(self.crop_x or 0)) if crop_w else 0
-        crop_y = max(0, int(self.crop_y or 0)) if crop_w else 0
-        rotate = int(self.rotate) if int(self.rotate or 0) in ROTATIONS else 0
-        width = int(self.width) if self.width and int(self.width) >= 2 else None
-        height = int(self.height) if self.height and int(self.height) >= 2 else None
-        fps = None
-        if self.fps is not None:
-            try:
-                value = float(self.fps)
-            except (TypeError, ValueError):
-                value = 0.0
-            fps = value if value > 0 else None
-        try:
-            speed = float(self.speed or 1.0)
-        except (TypeError, ValueError):
-            speed = 1.0
-        speed = min(SPEED_RANGE[1], max(SPEED_RANGE[0], speed))
-        denoise = self.denoise if self.denoise in DENOISE_MODES else ''
-        position = (self.watermark_position
-                    if self.watermark_position in WATERMARK_POSITIONS else '右下')
-        try:
-            watermark_size = int(self.watermark_size or 200)
-        except (TypeError, ValueError):
-            watermark_size = 200
-        watermark_size = max(16, min(4096, watermark_size))
+        crop_w = _optional_int(self.crop_w)
+        crop_h = _optional_int(self.crop_h)
+        if not (crop_w and crop_h and crop_w > 0 and crop_h > 0):
+            crop_w = None
+            crop_h = None
+        crop_x = max(0, _optional_int(self.crop_x) or 0) if crop_w else 0
+        crop_y = max(0, _optional_int(self.crop_y) or 0) if crop_w else 0
+        rotate = _optional_int(self.rotate)
+        rotate = rotate if rotate in ROTATIONS else 0
+        width = _optional_int(self.width)
+        width = width if width is not None and width >= 2 else None
+        height = _optional_int(self.height)
+        height = height if height is not None and height >= 2 else None
+        fps = _optional_number(self.fps)
+        fps = fps if fps is not None and fps > 0 else None
+        raw_speed = self.speed
+        if raw_speed is None or raw_speed == 0:
+            speed_value = 1.0
+        else:
+            speed_value = _optional_number(raw_speed)
+            if speed_value is None:
+                speed_value = 1.0
+        speed = min(SPEED_RANGE[1], max(SPEED_RANGE[0], speed_value))
+        denoise = _text(self.denoise)
+        denoise = denoise if denoise in DENOISE_MODES else ''
+        position = _text(self.watermark_position)
+        position = position if position in WATERMARK_POSITIONS else '右下'
+        size = _optional_int(self.watermark_size)
+        watermark_size = 200 if size is None else max(16, min(4096, size))
         audio_track = _track_index(self.audio_track)
         subtitle_track = _track_index(self.subtitle_track)
         segment = None
         if self.segment_seconds is not None:
-            try:
-                value = int(self.segment_seconds)
-            except (TypeError, ValueError):
-                value = 0
-            segment = value if value >= MIN_SEGMENT_SECONDS else None
+            value = _optional_int(self.segment_seconds)
+            segment = (value if value is not None
+                       and value >= MIN_SEGMENT_SECONDS else None)
         return replace(
             self, start=start, end=end, crop_w=crop_w, crop_h=crop_h,
             crop_x=crop_x, crop_y=crop_y, rotate=rotate, width=width,
@@ -317,15 +489,15 @@ class EditModel:
             speed=speed, denoise=denoise, interpolate=bool(self.interpolate),
             loudnorm=bool(self.loudnorm),
             silence_remove=bool(self.silence_remove),
-            subtitle_file=(self.subtitle_file or '').strip(),
-            watermark_text=(self.watermark_text or '').strip(),
-            watermark_image=(self.watermark_image or '').strip(),
-            watermark_video=(self.watermark_video or '').strip(),
+            subtitle_file=_text(self.subtitle_file).strip(),
+            watermark_text=_text(self.watermark_text).strip(),
+            watermark_image=_text(self.watermark_image).strip(),
+            watermark_video=_text(self.watermark_video).strip(),
             watermark_position=position, watermark_size=watermark_size,
             audio_track=audio_track, subtitle_track=subtitle_track,
-            metadata_title=(self.metadata_title or '').strip(),
-            metadata_artist=(self.metadata_artist or '').strip(),
-            cover_image=(self.cover_image or '').strip(),
+            metadata_title=_text(self.metadata_title).strip(),
+            metadata_artist=_text(self.metadata_artist).strip(),
+            cover_image=_text(self.cover_image).strip(),
             segment_seconds=segment)
 
     def has_advanced_effects(self) -> bool:
@@ -385,7 +557,10 @@ class EditModel:
             stream_copy=bool(stream_copy),
         )
         if quality is not None:
-            opts.quality = int(quality)
+            try:
+                opts.quality = int(quality)
+            except (TypeError, ValueError, OverflowError):
+                pass
         return opts
 
     def to_mpv_vf(self, preview_width: int = 1280,

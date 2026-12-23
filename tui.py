@@ -17,8 +17,24 @@ Windows 双击 ``MediaConverterTUI\\MediaConverterTUI.exe``；Linux / macOS
 4. 导入并启动 ``MediaConverterTUI``。
 
 界面语言：``MEDIACONVERTER_LANG=zh|en``，未设置时跟随系统语言。
+
+日志级别：默认 ``INFO``；排查问题时可设 ``MEDIACONVERTER_DEBUG=1`` 临时降到
+``DEBUG``（与 GUI 入口 ``main.py`` 一致，文件 ``history/converter.log`` 跟随
+root 级别；控制台日志仍受 TUI 闸门静音）。
+
+自检开关（打包 / CI 用，不是后门）：
+    ``MC_TUI_SMOKE=1`` 启动无头自检：在内存里创建一次 App、挂载界面并运行约
+    2 秒，验证冻结环境下 Textual 默认资源可加载、CSS 可解析、界面能组合，然后
+    直接退出，不进入交互界面、不读取键盘输入。
+
+    * 退出码：``0`` 表示自检通过；非 ``0`` 表示自检失败（异常原样抛出，便于
+      CI 判定）；``Ctrl+C`` 仍按入口约定返回 ``130``。
+    * 自检模式默认关闭更新自动检查（``MEDIACONVERTER_NO_UPDATE_CHECK=1``），
+      避免 CI / 打包验证时联网。
+    * 只认精确值 ``'1'``；正式运行时不要设置该变量。
 """
 
+import logging
 import os
 import sys
 from pathlib import Path
@@ -49,6 +65,29 @@ def _prepare_stdio() -> None:
             pass
 
 
+def _cleanup_stale_runtime() -> None:
+    """启动清理：删除上次异常退出遗留的超龄临时文件（失败只记日志）
+
+    清理范围由 core 决定：``tmp/subs``（视频编辑导出临时字幕）与
+    ``tmp/sprites``（剪辑时间轴缩略图）。在 App 启动之前同步执行，不占用
+    Textual 事件循环；清理失败不能阻止 TUI 启动。
+    """
+    from core import export_plan, sprites
+
+    log = logging.getLogger('MediaConverter')
+    for label, cleanup in (
+        ('subs', export_plan.cleanup_stale),
+        ('sprites', sprites.cleanup_stale),
+    ):
+        try:
+            removed = cleanup()
+        except (OSError, RuntimeError, TypeError, ValueError) as exc:
+            log.debug('启动清理 %s 临时残留失败: %s', label, exc)
+        else:
+            if removed:
+                log.info('启动清理 %s 临时残留: %d 项', label, removed)
+
+
 def main() -> int:
     """
     启动 TUI 主程序
@@ -69,10 +108,17 @@ def main() -> int:
 
     configure_language(os.environ.get('MEDIACONVERTER_LANG'))
 
-    # 打包冒烟检查：验证「冻结环境下 textual 资源可加载 + App 能组合」，不进入交互界面。
-    # 用于 CI / 打包后自检：MC_TUI_SMOKE=1 MediaConverterTUI.exe
+    # 启动清理（超龄临时字幕 / 缩略图残留），失败不影响启动
+    _cleanup_stale_runtime()
+
+    # 打包冒烟检查（自检开关语义见模块 docstring）：
+    #   MC_TUI_SMOKE=1 MediaConverterTUI.exe
+    # 通过 → 退出码 0；失败 → 异常抛出、进程以非 0 退出；不进入交互界面。
     if os.environ.get('MC_TUI_SMOKE') == '1':
         import asyncio
+
+        # 自检不联网：关闭启动自动检查更新（不影响用户手动检查）
+        os.environ.setdefault('MEDIACONVERTER_NO_UPDATE_CHECK', '1')
 
         from tui.app import MediaConverterTUI
 

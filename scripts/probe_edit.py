@@ -1,11 +1,13 @@
 """EditPage 布局探针：测量右侧参数栏最小宽度 / 水平滚动条，并截图。
 
 用法（offscreen）：
-    .venv\\Scripts\\python.exe scripts\\probe_edit.py [--sprites]
+    .venv\\Scripts\\python.exe scripts\\probe_edit.py [--video 样片路径] [--sprites]
 
---sprites: 用 ffmpeg/ffmpeg.exe 对真实 694s 样片抽雪碧图（缓存在 tmp/inspect/sprites.json），
-           用于复现时间轴缩略图观感。
+--video: 样片路径（不再写死个人目录；不提供也能跑布局检查，只是时间轴没有真实素材）。
+--sprites: 用 ffmpeg 对 --video 指定的样片抽雪碧图（缓存在 tmp/inspect/sprites.json），
+           用于复现时间轴缩略图观感；必须同时提供 --video。
 """
+import argparse
 import json
 import os
 import sys
@@ -15,16 +17,35 @@ os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
-from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QFont, QFontDatabase  # noqa: E402
-from PyQt6.QtWidgets import QApplication, QScrollArea  # noqa: E402
+from PyQt6.QtWidgets import QApplication  # noqa: E402
+
+import core.platform_compat as pc  # noqa: E402
 
 APP = QApplication([])
-for _font in ('C:/Windows/Fonts/msyh.ttc', 'C:/Windows/Fonts/msyhbd.ttc',
-              'C:/Windows/Fonts/segoeui.ttf'):
-    if Path(_font).exists():
-        QFontDatabase.addApplicationFont(_font)
-APP.setFont(QFont('Microsoft YaHei UI', 10))
+
+#: 中文字体优先级（按系统实际安装的字体族探测，不再硬编码 Windows 字体文件路径）
+PREFERRED_FONTS = (
+    'Microsoft YaHei UI',
+    'Microsoft YaHei',
+    'PingFang SC',
+    'Hiragino Sans GB',
+    'Noto Sans CJK SC',
+    'Source Han Sans SC',
+    'WenQuanYi Micro Hei',
+)
+
+
+def pick_ui_font() -> str:
+    """从系统已安装字体中挑一个中文 UI 字体族；都没有时沿用 Qt 默认字体。"""
+    families = set(QFontDatabase.families())
+    for candidate in PREFERRED_FONTS:
+        if candidate in families:
+            return candidate
+    return QApplication.font().family()
+
+
+APP.setFont(QFont(pick_ui_font(), 10))
 from gui.theme import ThemeManager, set_theme  # noqa: E402
 
 THEME = ThemeManager(APP, ROOT)
@@ -35,14 +56,14 @@ from core.options import ConvertOptions  # noqa: E402
 from core.sprites import SpriteIndex  # noqa: E402
 from gui.pages.edit_page import EditPage  # noqa: E402
 
-VIDEO = Path.home() / 'Videos' / '打印服务_converted.MKV'
-DURATION = 694.142
-CACHE = ROOT / 'tmp' / 'inspect' / 'sprites.json'
+INSPECT_DIR = ROOT / 'tmp' / 'inspect'
+CACHE = INSPECT_DIR / 'sprites.json'
+DEFAULT_DURATION = 60.0
 
 
 class StubConverter:
-    ffmpeg_path = str(ROOT / 'ffmpeg' / 'ffmpeg.exe')
-    ffprobe_path = str(ROOT / 'ffmpeg' / 'ffprobe.exe')
+    ffmpeg_path = str(ROOT / 'ffmpeg' / pc.FFMPEG_EXE)
+    ffprobe_path = str(ROOT / 'ffmpeg' / pc.FFPROBE_EXE)
 
     def get_default_opts(self, fmt, media_type='video'):
         return ConvertOptions(quality=23, preset='medium')
@@ -51,17 +72,38 @@ class StubConverter:
         pass
 
 
-def load_sprites() -> SpriteIndex | None:
+def parse_args(argv=None) -> argparse.Namespace:
+    """解析命令行参数。"""
+    parser = argparse.ArgumentParser(description='EditPage 布局探针（offscreen）')
+    parser.add_argument('--video', default='', help='样片路径（用于时间轴 / 雪碧图）')
+    parser.add_argument('--sprites', action='store_true', help='对 --video 抽雪碧图')
+    return parser.parse_args(argv)
+
+
+def probe_duration(video: Path) -> float:
+    """用 ffprobe 探测样片时长；失败时退回默认值（探针不因探测失败而中断）。"""
+    try:
+        from core.probe import MediaProbe
+
+        duration = float(MediaProbe(StubConverter()).get_duration(str(video)))
+    except (OSError, RuntimeError, ValueError, TypeError):
+        return DEFAULT_DURATION
+    return duration if duration > 0 else DEFAULT_DURATION
+
+
+def load_sprites(video: Path, duration: float) -> SpriteIndex | None:
+    """读取/生成雪碧图缓存（缓存目录 / 截图目录按需创建）。"""
     if not CACHE.exists():
-        if not VIDEO.exists():
+        if not video.is_file():
             return None
         from core.sprites import SpriteGenerator
 
         gen = SpriteGenerator(StubConverter.ffmpeg_path,
                               StubConverter.ffprobe_path)
-        index = gen.generate(str(VIDEO), DURATION)
+        index = gen.generate(str(video), duration)
         if index is None:
             return None
+        CACHE.parent.mkdir(parents=True, exist_ok=True)
         CACHE.write_text(json.dumps({
             'files': [Path(p).name for p in index.files],
             'root': index.root,
@@ -79,22 +121,24 @@ def load_sprites() -> SpriteIndex | None:
     return SpriteIndex(
         files=files, duration=data['duration'], interval=data['interval'],
         grid=tuple(data['grid']), thumb_w=data['thumb_w'],
-        thumb_h=data['thumb_h'], source=str(VIDEO), root=str(root))
+        thumb_h=data['thumb_h'], source=str(video), root=str(root))
 
 
-def build(width: int, height: int, with_sprites: bool) -> EditPage:
+def build(width: int, height: int, with_sprites: bool,
+          video: Path | None = None, duration: float = DEFAULT_DURATION) -> EditPage:
+    """构造 EditPage 并按指定尺寸布局。"""
     page = EditPage(StubConverter())
     page._start_timeline_workers = lambda: None
     page.resize(width, height)
     page.show()
     APP.processEvents()
-    page._media_path = str(VIDEO)
-    page._on_info_ready('' if False else str(VIDEO),
-                        {'valid': True, 'duration': DURATION})
+    source = str(video) if video is not None else ''
+    page._media_path = source
+    page._on_info_ready(source, {'valid': True, 'duration': duration})
     page._preview_timer.stop()
     APP.processEvents()
-    if with_sprites:
-        index = load_sprites()
+    if with_sprites and video is not None:
+        index = load_sprites(video, duration)
         if index is not None:
             page.timeline.set_sprites(index)
     page.timeline.fit_to_width()
@@ -181,7 +225,8 @@ def report(page: EditPage, tag: str):
 
 
 def shot(page: EditPage, name: str):
-    out = ROOT / 'tmp' / 'inspect' / name
+    INSPECT_DIR.mkdir(parents=True, exist_ok=True)
+    out = INSPECT_DIR / name
     page.grab().save(str(out))
     print('saved', out)
     scroll = getattr(page, 'params_scroll', None)
@@ -192,26 +237,40 @@ def shot(page: EditPage, name: str):
         print('saved params', out.stem + '_params.png')
 
 
-if __name__ == '__main__':
-    with_sprites = '--sprites' in sys.argv
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    video = Path(args.video).expanduser().resolve() if args.video else None
+    if args.sprites and video is None:
+        print('[!] --sprites 需要同时提供 --video <样片路径>', file=sys.stderr)
+        return 2
+    if video is not None and not video.is_file():
+        print(f'[!] 样片不存在: {video}', file=sys.stderr)
+        return 2
+    duration = probe_duration(video) if video is not None else DEFAULT_DURATION
+    with_sprites = args.sprites
+
     layout_width = 1069
-    page = build(layout_width, 760, with_sprites)
+    page = build(layout_width, 760, with_sprites, video, duration)
     report(page, 'default window ~1277')
     shot(page, 'edit_before_1277.png')
 
-    params = page._build_params_column  # noqa: F841  (仅静态检查 hush)
-    big = build(1500, 900, with_sprites)
+    big = build(1500, 900, with_sprites, video, duration)
     report(big, 'wide 1500')
     shot(big, 'edit_before_1500.png')
 
-    narrow = build(900, 760, with_sprites)
+    narrow = build(900, 760, with_sprites, video, duration)
     report(narrow, 'narrow 900')
     shot(narrow, 'edit_before_900.png')
 
-    for page in (locals().get('page'), big, narrow):
+    for item in (page, big, narrow):
         try:
-            page.cleanup()
-            page.deleteLater()
+            item.cleanup()
+            item.deleteLater()
         except (RuntimeError, AttributeError):
             pass
     APP.processEvents()
+    return 0
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

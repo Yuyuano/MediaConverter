@@ -16,13 +16,32 @@ import os
 
 from PyQt6.QtCore import QRect, QRectF, QSize, Qt
 from PyQt6.QtGui import (
-    QColor, QImage, QImageReader, QPainter, QPixmap,
+    QColor, QGuiApplication, QImage, QImageReader, QPainter, QPixmap,
 )
 from PyQt6.QtWidgets import (
     QGraphicsBlurEffect, QGraphicsPixmapItem, QGraphicsScene, QWidget,
 )
 
 _DEFAULT_BASE = '#F3F3F3'
+#: 壁纸解码上限（同时受「2× 屏幕」约束）：8K 壁纸全尺寸解码约 130MB 常驻，
+#: 而背景层最终会被 cover/contain 缩到窗口大小，按显示上限解码无损观感。
+_WALLPAPER_MAX = (3840, 2160)
+
+
+def _max_wallpaper_size() -> tuple:
+    """壁纸允许解码到的最大像素尺寸：2× 主屏，且不超过 ``_WALLPAPER_MAX``。"""
+    width, height = _WALLPAPER_MAX
+    try:
+        app = QGuiApplication.instance()
+        screen = app.primaryScreen() if app is not None else None
+        if screen is not None:
+            size = screen.size()
+            if size.width() > 0 and size.height() > 0:
+                width = min(width, size.width() * 2)
+                height = min(height, size.height() * 2)
+    except (AttributeError, RuntimeError):
+        pass
+    return max(1, width), max(1, height)
 
 
 def _blur_pixmap(pixmap: QPixmap, radius: int) -> QPixmap:
@@ -33,7 +52,12 @@ def _blur_pixmap(pixmap: QPixmap, radius: int) -> QPixmap:
     item = QGraphicsPixmapItem(pixmap)
     effect = QGraphicsBlurEffect()
     effect.setBlurRadius(float(radius))
-    effect.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
+    # 大尺寸壁纸用 PerformanceHint 降级（结果仍按窗口尺寸缓存 + 滑条防抖，
+    # 不再每 tick 重算）；小图保持 QualityHint。
+    if pixmap.width() * pixmap.height() > 4_000_000:
+        effect.setBlurHints(QGraphicsBlurEffect.BlurHint.PerformanceHint)
+    else:
+        effect.setBlurHints(QGraphicsBlurEffect.BlurHint.QualityHint)
     item.setGraphicsEffect(effect)
     scene.addItem(item)
     out = QImage(pixmap.size(), QImage.Format.Format_ARGB32_Premultiplied)
@@ -140,6 +164,16 @@ class BackgroundHost(QWidget):
     def _load_source(self, path: str) -> QPixmap:
         reader = QImageReader(path)
         reader.setAutoTransform(True)
+        # 限制解码尺寸：只在图片超过上限时等比缩小，小图保持原始像素
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            max_w, max_h = _max_wallpaper_size()
+            scale = min(1.0, max_w / float(size.width()),
+                        max_h / float(size.height()))
+            if scale < 1.0:
+                reader.setScaledSize(QSize(
+                    max(1, int(round(size.width() * scale))),
+                    max(1, int(round(size.height() * scale)))))
         image = reader.read()
         if image.isNull():
             self._error = reader.errorString() or '无法读取图片'

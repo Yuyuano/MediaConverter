@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock, patch
@@ -149,15 +150,25 @@ class TestWinget(unittest.TestCase):
         self.assertEqual(command[0], 'winget')
         self.assertIn('--id', command)
         self.assertIn(ffmpeg_setup.WINGET_PACKAGE_ID, command)
-        for flag in ('--exact', '--accept-package-agreements',
+        for flag in ('--exact', '--source', '--accept-package-agreements',
                      '--accept-source-agreements', '--silent'):
             self.assertIn(flag, command)
+        # 固定只用官方 winget 源（防第三方源提供同名包）
+        self.assertEqual(command[command.index('--source') + 1], 'winget')
+
+    def test_winget_command_uses_resolved_executable(self):
+        command = ffmpeg_setup.winget_install_command('C:/WindowsApps/winget.exe')
+        self.assertEqual(command[0], 'C:/WindowsApps/winget.exe')
 
     def test_winget_available(self):
         with patch.object(pc, 'IS_WINDOWS', True), \
-                patch('shutil.which', return_value='C:/winget.exe'):
+                patch.object(ffmpeg_setup, '_winget_absolute_candidates', return_value=[]), \
+                patch('shutil.which',
+                      return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'):
             self.assertTrue(ffmpeg_setup.winget_available())
-        with patch('shutil.which', return_value=None):
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, '_winget_absolute_candidates', return_value=[]), \
+                patch('shutil.which', return_value=None):
             self.assertFalse(ffmpeg_setup.winget_available())
 
     def test_winget_available_false_on_posix(self):
@@ -166,6 +177,41 @@ class TestWinget(unittest.TestCase):
                 patch('shutil.which', return_value='/usr/bin/winget'):
             self.assertFalse(ffmpeg_setup.winget_available())
 
+    def test_winget_prefers_absolute_windowsapps_path(self):
+        """优先解析 %LOCALAPPDATA%\\Microsoft\\WindowsApps\\winget.exe 绝对路径"""
+        with tempfile.TemporaryDirectory() as tmp:
+            local = Path(tmp) / 'Microsoft' / 'WindowsApps'
+            local.mkdir(parents=True)
+            exe = local / 'winget.exe'
+            exe.write_bytes(b'')
+            with patch.object(pc, 'IS_WINDOWS', True), \
+                    patch.dict(os.environ, {'LOCALAPPDATA': tmp}, clear=False), \
+                    patch('shutil.which', return_value='C:/evil/winget.exe'):
+                self.assertEqual(ffmpeg_setup.winget_executable(), str(exe))
+
+    def test_winget_rejects_untrusted_path_fallback(self):
+        """PATH 回退只接受系统管理的 WindowsApps / WinGet\\Links 路径"""
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, '_winget_absolute_candidates', return_value=[]), \
+                patch('shutil.which', return_value='C:/evil/winget.exe'):
+            self.assertIsNone(ffmpeg_setup.winget_executable())
+            self.assertFalse(ffmpeg_setup.winget_available())
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(ffmpeg_setup, '_winget_absolute_candidates', return_value=[]), \
+                patch('shutil.which',
+                      return_value='C:/Users/Test/AppData/Local/Microsoft/WinGet/Links/winget.exe'):
+            self.assertTrue(ffmpeg_setup.winget_available())
+
+    def test_winget_dirs_skip_empty_localappdata(self):
+        """LOCALAPPDATA 为空时不能拼出相对路径（Path('') / 'Microsoft' / ...）"""
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.dict(os.environ, {'LOCALAPPDATA': '', 'ProgramFiles': ''}, clear=False):
+            self.assertEqual(ffmpeg_setup.winget_link_dirs(), [])
+            self.assertIsNone(ffmpeg_setup.winget_package_dir())
+            self.assertEqual(ffmpeg_setup._winget_absolute_candidates(), [])
+            candidates = ffmpeg_setup.system_candidates()
+        self.assertFalse(any('WinGet' in c and not os.path.isabs(c) for c in candidates))
+
     @patch('subprocess.Popen')
     def test_install_success_streams_logs(self, mock_popen):
         process = MagicMock()
@@ -173,11 +219,83 @@ class TestWinget(unittest.TestCase):
         process.wait.return_value = 0
         mock_popen.return_value = process
         logs = []
-        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'), \
+                patch.object(ffmpeg_setup, 'detect_ffmpeg',
+                             return_value={'path': 'C:/ffmpeg/bin/ffmpeg.exe'}):
             ok = ffmpeg_setup.install_ffmpeg_via_winget(on_log=logs.append)
         self.assertTrue(ok)
         self.assertTrue(any('Installing' in line for line in logs))
         self.assertTrue(any('winget 安装完成' in line for line in logs))
+        command = mock_popen.call_args.args[0]
+        self.assertEqual(
+            command[0], 'C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe')
+        self.assertIn('--source', command)
+
+    @patch('subprocess.Popen')
+    def test_install_returns_false_when_ffmpeg_still_missing(self, mock_popen):
+        """winget 退出码 0 但探测不到 FFmpeg：不能报成功（需重启 / 手动配置）"""
+        process = MagicMock()
+        process.stdout = iter(['done\n'])
+        process.wait.return_value = 0
+        mock_popen.return_value = process
+        logs = []
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'), \
+                patch.object(ffmpeg_setup, 'detect_ffmpeg', return_value={'path': None}):
+            ok = ffmpeg_setup.install_ffmpeg_via_winget(on_log=logs.append)
+        self.assertFalse(ok)
+        self.assertTrue(any('未探测到 FFmpeg' in line for line in logs))
+
+    @patch('subprocess.Popen')
+    def test_install_cancel_terminates_tree(self, mock_popen):
+        """cancel 置位后中止安装并收割进程"""
+        process = MagicMock()
+        process.stdout = iter([])
+        process.wait.return_value = 0
+        mock_popen.return_value = process
+        cancel = threading.Event()
+        cancel.set()
+        logs = []
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'), \
+                patch.object(ffmpeg_setup, 'detect_ffmpeg') as detect:
+            ok = ffmpeg_setup.install_ffmpeg_via_winget(
+                on_log=logs.append, timeout=5, cancel=cancel)
+        self.assertFalse(ok)
+        self.assertTrue(any('已取消' in line for line in logs))
+        detect.assert_not_called()
+
+    @patch('subprocess.Popen')
+    def test_install_timeout_ignores_blocked_stdout(self, mock_popen):
+        """输出管道被阻塞（不产出 EOF）时整体超时仍然生效并终止进程树"""
+        release = threading.Event()
+
+        class _BlockingStream:
+            def __iter__(self):
+                release.wait(5)
+                return iter(())
+
+            def close(self):
+                release.set()
+
+        process = MagicMock()
+        process.stdout = _BlockingStream()
+        process.wait.return_value = 0
+        mock_popen.return_value = process
+        logs = []
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'), \
+                patch.object(ffmpeg_setup, 'detect_ffmpeg') as detect:
+            ok = ffmpeg_setup.install_ffmpeg_via_winget(on_log=logs.append, timeout=0.3)
+        release.set()
+        self.assertFalse(ok)
+        self.assertTrue(any('超时' in line for line in logs))
+        detect.assert_not_called()
 
     @patch('subprocess.Popen')
     def test_install_failure_returncode(self, mock_popen):
@@ -185,7 +303,9 @@ class TestWinget(unittest.TestCase):
         process.stdout = iter(['error'])
         process.wait.return_value = 1
         mock_popen.return_value = process
-        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'):
             self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget())
 
     @patch('subprocess.Popen')
@@ -194,7 +314,9 @@ class TestWinget(unittest.TestCase):
         process.stdout = iter([])
         process.wait.side_effect = subprocess.TimeoutExpired('winget', 1)
         mock_popen.return_value = process
-        with patch.object(ffmpeg_setup, 'winget_available', return_value=True):
+        with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'):
             self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget(timeout=1))
         process.kill.assert_called_once()
 
@@ -204,6 +326,8 @@ class TestWinget(unittest.TestCase):
 
     def test_install_popen_error(self):
         with patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'), \
                 patch('subprocess.Popen', side_effect=OSError('no winget')):
             self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget())
 

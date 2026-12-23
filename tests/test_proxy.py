@@ -10,9 +10,11 @@
 """
 import io
 import os
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -141,6 +143,13 @@ class TestProxyDir(_ProxyDataRootCase):
         self.assertEqual(proxy_cache.PROXY_SUBDIR, 'proxy')
         self.assertEqual(proxy_cache.MAX_CACHE_BYTES, 2 * 1024 ** 3)
 
+    def test_proxy_dir_is_private_on_posix(self):
+        """代理目录在 POSIX 下必须按 0700 创建（防其它用户预置文件 / 读取）"""
+        if pc.IS_WINDOWS:
+            self.skipTest('POSIX 权限位语义')
+        directory = proxy_cache.proxy_dir()
+        self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o700)
+
 
 class TestCacheKey(_ProxyDataRootCase):
     """cache_key：路径 + mtime + size + 720p 的稳定摘要"""
@@ -244,6 +253,34 @@ class TestProxyCacheFiles(_ProxyDataRootCase):
         self.assertEqual(proxy_cache.clear(), 0)
         self.assertTrue(nested.is_dir())
 
+    def test_cache_lock_serializes_same_key(self):
+        """同一 key 的第二个生成者在锁超时后失败，而不是并发覆盖同一代理"""
+        source = self.make_source()
+        results = []
+
+        def contender():
+            try:
+                with proxy_cache.cache_lock(str(source), timeout=0.2):
+                    results.append('acquired')
+            except TimeoutError:
+                results.append('timeout')
+
+        with proxy_cache.cache_lock(str(source), timeout=2.0):
+            thread = threading.Thread(target=contender)
+            thread.start()
+            thread.join(timeout=5)
+        self.assertEqual(results, ['timeout'])
+
+    def test_new_partial_path_is_unique_and_hidden(self):
+        source = self.make_source()
+        output = proxy_cache.proxy_path(str(source))
+        first = proxy_cache.new_partial_path(output)
+        second = proxy_cache.new_partial_path(output)
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.parent, output.parent)
+        self.assertTrue(first.name.startswith('.'))
+        self.assertTrue(first.name.endswith('.part'))
+
 
 class TestPruneLru(_ProxyDataRootCase):
     """prune_lru：按 mtime 从旧到新淘汰"""
@@ -329,6 +366,13 @@ class TestTargetSize(unittest.TestCase):
     def test_custom_max_height(self):
         self.assertEqual(target_size(3840, 2160, max_height=1080), (1920, 1080))
         self.assertEqual(target_size(640, 360, max_height=360), (640, 360))
+
+    def test_extreme_aspect_ratio_falls_back(self):
+        """极宽 / 极窄 / 1px 源不放大：返回 (0, 0) 交给有界兜底表达式"""
+        self.assertEqual(target_size(100000, 100), (0, 0))
+        self.assertEqual(target_size(1, 1), (0, 0))
+        self.assertEqual(target_size(1, 2), (0, 0))
+        self.assertEqual(target_size(99999, 1000, max_height=720), (0, 0))
 
 
 class TestSmartNeedsProxy(unittest.TestCase):
@@ -428,6 +472,28 @@ class TestBuildProxyCommand(unittest.TestCase):
         # 非法线程数回退默认值
         self.assertEqual(self.value_after(self.build(threads=0), '-threads'), '2')
 
+    def test_extreme_source_uses_bounded_fallback_scale(self):
+        command = build_proxy_command(
+            self.FFMPEG, 'in.mov', 'out.mp4',
+            source_width=100000, source_height=100)
+        vf = self.value_after(command, '-vf')
+        self.assertIn('force_original_aspect_ratio=decrease', vf)
+        self.assertIn('1280:720', vf)
+
+    def test_rejects_symlink_output(self):
+        """输出是符号链接时拒绝构建命令（防 -y 跟随预置链接覆盖任意文件）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            victim = root / 'victim.bin'
+            victim.write_bytes(b'keep')
+            link = root / 'proxy.mp4'
+            try:
+                os.symlink(victim, link)
+            except (OSError, NotImplementedError):
+                self.skipTest('当前环境无法创建符号链接')
+            with self.assertRaises(ValueError):
+                build_proxy_command(self.FFMPEG, 'in.mov', str(link))
+
 
 # ---------------------------------------------------------------- worker
 
@@ -438,6 +504,9 @@ class TestProxyWorker(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-proxy-worker-')
         self.addCleanup(self._tmp.cleanup)
         self.dir = Path(self._tmp.name)
+        # 缓存锁 / 临时文件路径按数据根目录解析，测试钉到临时目录（不写项目 tmp/）
+        paths.override_data_root(self.dir / 'data')
+        self.addCleanup(paths.reset_cache)
         self.source = self.dir / 'source.mp4'
         self.source.write_bytes(b'source')
         self.output = self.dir / 'proxy.mp4'
@@ -465,7 +534,8 @@ class TestProxyWorker(unittest.TestCase):
         def fake_popen(command, **kwargs):
             captured['command'] = command
             captured['kwargs'] = kwargs
-            self.output.write_bytes(b'proxy-bytes')
+            # FFmpeg 现在先写随机 .part 临时文件，成功后由 worker 原子发布
+            Path(command[-1]).write_bytes(b'proxy-bytes')
             return process
 
         with patch('gui.workers.proxy_worker.subprocess.Popen',
@@ -484,15 +554,20 @@ class TestProxyWorker(unittest.TestCase):
         for key, value in pc.no_window_kwargs().items():
             self.assertEqual(captured['kwargs'].get(key), value)
         self.assertEqual(captured['kwargs'].get('stderr'), subprocess.STDOUT)
-        self.assertEqual(captured['command'][-1], str(self.output))
+        # 命令输出目标是不可预测的临时文件（不是正式代理路径）
+        part = captured['command'][-1]
+        self.assertNotEqual(part, str(self.output))
+        self.assertTrue(part.endswith('.part'), part)
+        self.assertEqual(self.output.read_bytes(), b'proxy-bytes')
+        self.assertEqual(list(self.dir.glob('*.part')), [])
 
     def test_unknown_duration_emits_indeterminate(self):
         process = _FakeProcess(['out_time_ms=1000000', 'progress=end'])
         worker = self._worker(duration=0.0)
         progress, ready, _failed = self._connect(worker)
 
-        def fake_popen(_command, **_kwargs):
-            self.output.write_bytes(b'proxy')
+        def fake_popen(command, **_kwargs):
+            Path(command[-1]).write_bytes(b'proxy')
             return process
 
         with patch('gui.workers.proxy_worker.subprocess.Popen',
@@ -508,8 +583,8 @@ class TestProxyWorker(unittest.TestCase):
         worker = self._worker(duration=10.0)
         _progress, ready, failed = self._connect(worker)
 
-        def fake_popen(_command, **_kwargs):
-            self.output.write_bytes(b'partial')
+        def fake_popen(command, **_kwargs):
+            Path(command[-1]).write_bytes(b'partial')
             return process
 
         with patch('gui.workers.proxy_worker.subprocess.Popen',
@@ -517,6 +592,7 @@ class TestProxyWorker(unittest.TestCase):
             worker.run()
 
         self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.dir.glob('*.part')), [], '失败后必须清理 .part 临时文件')
         self.assertEqual(ready, [])
         self.assertEqual(len(failed), 1)
         self.assertEqual(failed[0][0], str(self.source))
@@ -584,8 +660,8 @@ class TestProxyWorker(unittest.TestCase):
         process = _FakeProcess(stdout=stream, returncode=None)
         progress, ready, failed = self._connect(worker)
 
-        def fake_popen(_command, **_kwargs):
-            self.output.write_bytes(b'partial')
+        def fake_popen(command, **_kwargs):
+            Path(command[-1]).write_bytes(b'partial')
             return process
 
         with patch('gui.workers.proxy_worker.subprocess.Popen',
@@ -595,6 +671,7 @@ class TestProxyWorker(unittest.TestCase):
         self.assertTrue(process.terminated)
         self.assertTrue(stream.closed)
         self.assertFalse(self.output.exists())
+        self.assertEqual(list(self.dir.glob('*.part')), [], '取消后必须清理 .part 临时文件')
         self.assertEqual(ready, [])
         self.assertEqual(failed, [])
         self.assertIn(10, progress)
@@ -609,7 +686,7 @@ class TestProxyWorker(unittest.TestCase):
 
         def fake_popen(command, **_kwargs):
             captured['command'] = command
-            self.output.write_bytes(b'proxy')
+            Path(command[-1]).write_bytes(b'proxy')
             return process
 
         with patch('gui.workers.proxy_worker.subprocess.Popen',
@@ -617,9 +694,37 @@ class TestProxyWorker(unittest.TestCase):
             worker.run()
 
         self.assertIn('-an', captured['command'])
+        self.assertNotEqual(captured['command'][-1], str(self.output))
+        self.assertEqual(self.output.read_bytes(), b'proxy')
         self.assertIn('scale=1280:720:flags=bicubic,format=yuv420p',
                       captured['command'])
         self.assertEqual(len(ready), 1)
+
+    def test_symlink_target_is_rejected_without_overwriting(self):
+        """正式代理路径是符号链接时拒绝发布，链接指向的外部文件保持原样"""
+        external = self.dir / 'external.bin'
+        external.write_bytes(b'keep')
+        try:
+            os.symlink(external, self.output)
+        except (OSError, NotImplementedError):
+            self.skipTest('当前环境无法创建符号链接')
+        process = _FakeProcess([], returncode=0)
+        worker = self._worker(duration=1.0)
+        _progress, ready, failed = self._connect(worker)
+
+        def fake_popen(command, **_kwargs):
+            Path(command[-1]).write_bytes(b'evil-proxy')
+            return process
+
+        with patch('gui.workers.proxy_worker.subprocess.Popen',
+                   side_effect=fake_popen):
+            worker.run()
+
+        self.assertEqual(ready, [])
+        self.assertEqual(len(failed), 1)
+        self.assertIn('保存预览代理失败', failed[0][1])
+        self.assertEqual(external.read_bytes(), b'keep', '符号链接目标不能被覆盖')
+        self.assertEqual(list(self.dir.glob('*.part')), [])
 
 
 if __name__ == '__main__':

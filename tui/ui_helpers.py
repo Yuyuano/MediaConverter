@@ -25,6 +25,23 @@ ASCII_SYMBOLS_ENV = 'MEDIACONVERTER_ASCII'
 # 视为「开启」的布尔文本
 _TRUE_VALUES = ('1', 'true', 'yes', 'on')
 
+# 界面符号统一表：日志前缀、结果表状态、文件信息错误标记共用同一套兜底，
+# 避免只改了日志前缀、结果表仍硬编码 ✖ / ✔ 导致 ASCII 终端出现豆腐块。
+_UNICODE_SYMBOLS = {
+    'ok': '✔ ',
+    'fail': '✖ ',
+    'cancel': '✖ ',
+    'warn': '⚠ ',
+    'error': '✖ ',
+}
+_ASCII_SYMBOLS = {
+    'ok': '+ ',
+    'fail': 'x ',
+    'cancel': 'x ',
+    'warn': '! ',
+    'error': 'x ',
+}
+
 
 def _use_ascii_symbols() -> bool:
     """
@@ -34,6 +51,20 @@ def _use_ascii_symbols() -> bool:
         bool: True 表示 ``MEDIACONVERTER_ASCII`` 已开启
     """
     return os.environ.get(ASCII_SYMBOLS_ENV, '').strip().lower() in _TRUE_VALUES
+
+
+def _symbol(kind: str) -> str:
+    """
+    返回界面符号（默认 ✔ / ✖ / ⚠；``MEDIACONVERTER_ASCII`` 开启时为 + / x / !）
+
+    Args:
+        kind: ``ok`` / ``fail`` / ``cancel`` / ``warn`` / ``error``
+
+    Returns:
+        str: 带尾随空格的符号；未知类型返回空串
+    """
+    table = _ASCII_SYMBOLS if _use_ascii_symbols() else _UNICODE_SYMBOLS
+    return table.get(str(kind), '')
 
 
 def _level_prefix(level: str) -> str:
@@ -46,9 +77,8 @@ def _level_prefix(level: str) -> str:
     Returns:
         str: 前缀文本（info 为空串）
     """
-    if _use_ascii_symbols():
-        return {'error': 'x ', 'warning': '! ', 'info': ''}.get(str(level), '')
-    return {'error': '✖ ', 'warning': '⚠ ', 'info': ''}.get(str(level), '')
+    kind = {'error': 'error', 'warning': 'warn'}.get(str(level), '')
+    return _symbol(kind) if kind else ''
 
 
 def _auto_update_supported() -> bool:

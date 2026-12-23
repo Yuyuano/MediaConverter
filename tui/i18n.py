@@ -69,29 +69,6 @@ def _normalize_language(value: object) -> Optional[str]:
     return 'en'
 
 
-def _detect_windows_language() -> Optional[str]:
-    """
-    读取 Windows 系统界面语言的主语言 ID
-
-    ``ctypes`` 在函数内局部 import：冻结打包时不必让分析器处理
-    ``ctypes.windll``（非 Windows 上也没有 ``windll`` 属性），同时避免模块
-    顶层把 ``ctypes`` 误判成依赖。
-
-    Returns:
-        Optional[str]: ``'zh'`` / ``'en'``；接口不可用时返回 None
-    """
-    try:
-        import ctypes
-
-        langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()  # type: ignore[attr-defined]
-    except (AttributeError, OSError, ImportError):
-        return None
-
-    # LANGID 低 10 位为主语言 ID，0x04 表示中文（简繁均为 0x04）
-    primary = langid & 0x3FF
-    return 'zh' if primary == 0x04 else 'en'
-
-
 def _detect_platform_language() -> Optional[str]:
     """
     用 :mod:`core.platform_compat` 探测系统界面语言（三平台统一入口）

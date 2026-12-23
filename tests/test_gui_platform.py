@@ -59,6 +59,10 @@ class _WindowStub:
     def _set_status(self, msg):
         self.status.append(msg)
 
+    def _confirm_quit_with_pending_work(self):
+        """平台测试桩：默认没有正在运行的任务 / 未保存序列。"""
+        return True
+
     def _quit_for_update(self):
         self.quit_called = True
 

@@ -5,7 +5,7 @@
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 from core.command_builder import CommandBuilder
 from core.converter import MediaConverter
@@ -117,6 +117,46 @@ class TestHistoryReviewRegressions(_TempCase):
         # 再写一条记录不能因为坏元素抛 AttributeError
         manager.add_record('b.mp4', 'mp4', ConvertOptions(), 'b_out.mp4')
         self.assertEqual(len(manager.load_history()), 2)
+
+    def test_invalid_utf8_history_recovers_and_is_rewritten(self):
+        """P0-1：非法 UTF-8 不能让每次转换都删成品，且坏文件要能被覆盖修复。"""
+        manager = HistoryManager()
+        manager.history_dir = self.dir / 'history'
+        manager.history_file = manager.history_dir / 'history.json'
+        manager.history_dir.mkdir(parents=True, exist_ok=True)
+        manager.history_file.write_bytes(b'{"recent": [\xff\xfe]}')
+        self.assertEqual(manager.load_history(), [])
+        manager.add_record('ok.mp4', 'mp4', ConvertOptions(), 'ok_out.mp4')
+        records = manager.load_history()
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]['file'], 'ok.mp4')
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_history_write_failure_keeps_successful_output(self, mock_dur, mock_popen):
+        """P0-1：写历史抛异常不能把成功判成失败并删掉成品。"""
+        output = self.dir / 'out.mp4'
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter(['frame=1 time=00:00:01.00\n'])
+        mock_proc.returncode = 0
+        mock_proc.poll.return_value = 0
+
+        def _produce(timeout=None):
+            output.write_bytes(b'x' * 4096)
+            return 0
+
+        mock_proc.wait.side_effect = _produce
+        mock_popen.return_value = mock_proc
+        self.conv.history = MagicMock()
+        self.conv.history.add_record.side_effect = ValueError('history boom')
+
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', str(output)]
+        result = self.conv._run_ffmpeg(
+            cmd, 'in.mp4', str(output), '.mp4', ConvertOptions())
+
+        self.assertTrue(result)
+        self.assertTrue(output.is_file(), '历史写入失败不能删除已生成的成品')
+        self.conv.history.add_record.assert_called_once()
 
 
 if __name__ == '__main__':

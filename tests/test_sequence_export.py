@@ -1,7 +1,11 @@
 """多段序列导出命令（core/sequence_export.py）测试：只校验命令形状，不执行 FFmpeg。"""
+import os
+import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
@@ -10,8 +14,33 @@ from core.command_builder import CommandBuilder  # noqa: E402
 from core.edit import EditModel  # noqa: E402
 from core.sequence import SequenceClip  # noqa: E402
 from core.sequence_export import (  # noqa: E402
+    MAX_COMMAND_LINE_CHARS, MAX_SEQUENCE_CLIPS,
     build_sequence_plan, sequence_notes,
 )
+
+_TMPDIR = None
+
+
+def _src(name='a.mp4'):
+    """在测试临时目录里创建一个真实源文件（``build_sequence_plan`` 会校验存在性）"""
+    global _TMPDIR
+    if _TMPDIR is None:
+        _TMPDIR = tempfile.mkdtemp(prefix='mediaconverter-seq-')
+    path = Path(_TMPDIR) / name
+    if not path.exists():
+        path.write_bytes(b'x')
+    return str(path)
+
+
+def setUpModule():
+    _src('a.mp4')
+
+
+def tearDownModule():
+    global _TMPDIR
+    if _TMPDIR is not None:
+        shutil.rmtree(_TMPDIR, ignore_errors=True)
+        _TMPDIR = None
 
 
 class _Mgr:
@@ -48,8 +77,10 @@ class _VaapiConverter(_StubConverter):
         self.command_builder = CommandBuilder(_VaapiMgr())
 
 
-def _clip(source='C:/tmp/a.mp4', duration=10.0, start=0.0, end=None,
+def _clip(source=None, duration=10.0, start=0.0, end=None,
           width=1280, height=720, fps=30.0, has_audio=True):
+    if source is None:
+        source = _src('a.mp4')
     return SequenceClip(source=source, duration=duration, start=start, end=end,
                         width=width, height=height, fps=fps,
                         has_audio=has_audio)
@@ -57,8 +88,8 @@ def _clip(source='C:/tmp/a.mp4', duration=10.0, start=0.0, end=None,
 
 def _two_clips():
     return [
-        _clip('C:/tmp/a.mp4', 10.0),
-        _clip('C:/tmp/b.mp4', 5.0, width=1920, height=1080, fps=25.0),
+        _clip(_src('a.mp4'), 10.0),
+        _clip(_src('b.mp4'), 5.0, width=1920, height=1080, fps=25.0),
     ]
 
 
@@ -98,8 +129,8 @@ def _contains_sequence(cmd, sequence):
 class TestCommandShape(unittest.TestCase):
 
     def test_two_inputs_with_input_side_trim(self):
-        clips = [_clip('C:/tmp/a.mp4', 10.0, start=1.5, end=4.5),
-                 _clip('C:/tmp/b.mp4', 5.0)]
+        clips = [_clip(_src('a.mp4'), 10.0, start=1.5, end=4.5),
+                 _clip(_src('b.mp4'), 5.0)]
         plan = _plan(clips=clips)
         cmd = plan.cmd
         self.assertEqual(cmd.count('-i'), 2)
@@ -108,10 +139,10 @@ class TestCommandShape(unittest.TestCase):
         self.assertEqual(cmd[-3:-1], ['-t', '00:00:08.000'])
         self.assertTrue(_contains_sequence(
             cmd, ['-ss', '00:00:01.500', '-t', '00:00:03.000',
-                  '-i', 'C:/tmp/a.mp4']))
+                  '-i', _src('a.mp4')]))
         self.assertTrue(_contains_sequence(
             cmd, ['-ss', '00:00:00.000', '-t', '00:00:05.000',
-                  '-i', 'C:/tmp/b.mp4']))
+                  '-i', _src('b.mp4')]))
 
     def test_filter_complex_pipeline_and_maps(self):
         graph = _value_after(_plan().cmd, '-filter_complex')
@@ -131,8 +162,8 @@ class TestCommandShape(unittest.TestCase):
 
     def test_each_video_branch_resets_timestamps_before_fps(self):
         """非帧对齐 -ss 出来的首帧 PTS 略大于 0；fps 前必须归零，否则多停一帧。"""
-        clips = [_clip('C:/tmp/a.mp4', 3.0, end=0.813),
-                 _clip('C:/tmp/a.mp4', 3.0, start=0.813)]
+        clips = [_clip(_src('a.mp4'), 3.0, end=0.813),
+                 _clip(_src('a.mp4'), 3.0, start=0.813)]
         graph = _value_after(_plan(clips=clips).cmd, '-filter_complex')
         branches = graph.split(';')
         self.assertEqual(graph.count('setpts=PTS-STARTPTS'), 2)
@@ -157,8 +188,8 @@ class TestCommandShape(unittest.TestCase):
         self.assertIn('fps=24', graph)
 
     def test_frame_format_falls_back_to_first_clip(self):
-        clips = [_clip('C:/tmp/a.mp4', 10.0, width=1920, height=1080, fps=25.0),
-                 _clip('C:/tmp/b.mp4', 5.0, width=1280, height=720, fps=30.0)]
+        clips = [_clip(_src('a.mp4'), 10.0, width=1920, height=1080, fps=25.0),
+                 _clip(_src('b.mp4'), 5.0, width=1280, height=720, fps=30.0)]
         plan = _plan(model=EditModel(), clips=clips)
         graph = _value_after(plan.cmd, '-filter_complex')
         self.assertIn('scale=1920:1080:force_original_aspect_ratio=decrease', graph)
@@ -170,13 +201,13 @@ class TestCommandShape(unittest.TestCase):
         self.assertEqual(_value_after(plan.cmd, '-crf'), '23')
 
     def test_single_clip_is_supported(self):
-        plan = _plan(clips=[_clip('C:/tmp/only.mp4', 4.0)])
+        plan = _plan(clips=[_clip(_src('only.mp4'), 4.0)])
         graph = _value_after(plan.cmd, '-filter_complex')
         self.assertIn('concat=n=1:v=1:a=1', graph)
 
     def test_vaapi_upload_only_when_gpu_enabled(self):
         model = _model()
-        clips = [_clip('C:/tmp/a.mp4', 4.0)]
+        clips = [_clip(_src('a.mp4'), 4.0)]
         gpu_plan = _plan(model=model, clips=clips,
                          converter=_VaapiConverter(), use_gpu=True)
         self.assertIn('format=nv12,hwupload',
@@ -190,8 +221,8 @@ class TestCommandShape(unittest.TestCase):
 class TestAudio(unittest.TestCase):
 
     def test_silent_clip_gets_anullsrc_input(self):
-        clips = [_clip('C:/tmp/a.mp4', 10.0, has_audio=True),
-                 _clip('C:/tmp/b.mp4', 5.0, has_audio=False)]
+        clips = [_clip(_src('a.mp4'), 10.0, has_audio=True),
+                 _clip(_src('b.mp4'), 5.0, has_audio=False)]
         plan = _plan(clips=clips)
         cmd = plan.cmd
         self.assertEqual(cmd.count('-i'), 3)
@@ -204,8 +235,8 @@ class TestAudio(unittest.TestCase):
         self.assertIn('[v0][a0][v1][a1]concat=n=2:v=1:a=1[outv][outa]', graph)
 
     def test_all_silent_clips_get_separate_inputs(self):
-        clips = [_clip('C:/tmp/a.mp4', 4.0, has_audio=False),
-                 _clip('C:/tmp/b.mp4', 6.0, has_audio=False)]
+        clips = [_clip(_src('a.mp4'), 4.0, has_audio=False),
+                 _clip(_src('b.mp4'), 6.0, has_audio=False)]
         plan = _plan(clips=clips)
         cmd = plan.cmd
         self.assertEqual(cmd.count('-i'), 4)
@@ -217,8 +248,8 @@ class TestAudio(unittest.TestCase):
     def test_remove_audio_skips_audio_inputs_and_concat(self):
         model = _model()
         model.remove_audio = True
-        clips = [_clip('C:/tmp/a.mp4', 10.0, has_audio=True),
-                 _clip('C:/tmp/b.mp4', 5.0, has_audio=False)]
+        clips = [_clip(_src('a.mp4'), 10.0, has_audio=True),
+                 _clip(_src('b.mp4'), 5.0, has_audio=False)]
         plan = _plan(model=model, clips=clips)
         cmd = plan.cmd
         self.assertEqual(cmd.count('-i'), 2)
@@ -253,6 +284,8 @@ class TestMetadataAndSegment(unittest.TestCase):
         self.assertTrue(plan.segment_pattern.endswith('_part_%03d.mp4'))
         self.assertTrue(plan.produce_check_path.endswith('_part_000.mp4'))
         self.assertNotIn(plan.output_file, cmd)
+        self.assertEqual(cmd[-1], plan.segment_pattern,
+                         '分段 pattern 必须是最后一个参数（converter.run_command 契约）')
 
     def test_segment_seconds_kept_on_plan(self):
         plan = _plan(model=_model(segment_seconds=30))
@@ -314,22 +347,22 @@ class TestInvalidInputs(unittest.TestCase):
         self.assertIsNone(_build(clips=[{'source': 'a.mp4'}]))
 
     def test_zero_span_clip_returns_none(self):
-        self.assertIsNone(_build(clips=[_clip('C:/tmp/a.mp4', 10.0, start=4.0,
+        self.assertIsNone(_build(clips=[_clip(_src('a.mp4'), 10.0, start=4.0,
                                              end=4.0)]))
-        self.assertIsNone(_build(clips=[_clip('C:/tmp/a.mp4', 0.0)]))
+        self.assertIsNone(_build(clips=[_clip(_src('a.mp4'), 0.0)]))
 
     def test_empty_source_returns_none(self):
         self.assertIsNone(_build(clips=[_clip('', 10.0)]))
 
     def test_missing_frame_size_returns_none(self):
-        clips = [_clip('C:/tmp/a.mp4', 10.0, width=0, height=0)]
+        clips = [_clip(_src('a.mp4'), 10.0, width=0, height=0)]
         self.assertIsNone(_build(model=EditModel(fps=30), clips=clips))
         # 只给单边尺寸不算「都有」，仍回退第一段；第一段也没有 → None
         self.assertIsNone(_build(model=EditModel(width=1280, fps=30),
                                  clips=clips))
 
     def test_missing_fps_returns_none(self):
-        clips = [_clip('C:/tmp/a.mp4', 10.0, fps=0.0)]
+        clips = [_clip(_src('a.mp4'), 10.0, fps=0.0)]
         self.assertIsNone(_build(model=EditModel(width=1280, height=720),
                                  clips=clips))
 
@@ -340,6 +373,58 @@ class TestInvalidInputs(unittest.TestCase):
 
     def test_missing_ffmpeg_returns_none(self):
         self.assertIsNone(_build(converter=_NoFFmpegConverter()))
+
+
+class TestBuildGuards(unittest.TestCase):
+    """P1 #3b / P2 #13：输出==输入、源文件存在性、片段数上限、命令行长度。"""
+
+    def test_missing_source_file_returns_none(self):
+        with tempfile.TemporaryDirectory(prefix='mediaconverter-missing-') as tmp:
+            missing = str(Path(tmp) / 'nope.mp4')
+            self.assertIsNone(_build(clips=[_clip(_src('a.mp4'), 4.0),
+                                            _clip(missing, 4.0)]))
+
+    def test_directory_as_source_returns_none(self):
+        with tempfile.TemporaryDirectory(prefix='mediaconverter-dir-') as tmp:
+            self.assertIsNone(_build(clips=[_clip(tmp, 4.0)]))
+
+    def test_output_equal_to_source_returns_none(self):
+        source = _src('a.mp4')
+        plan = build_sequence_plan(
+            _StubConverter(), [_clip(source, 4.0)], source, _model())
+        self.assertIsNone(plan)
+
+    def test_output_hardlink_to_source_returns_none(self):
+        source = _src('a.mp4')
+        link = Path(_TMPDIR) / 'hardlink.mp4'
+        if link.exists():
+            link.unlink()
+        try:
+            os.link(source, link)
+        except (OSError, NotImplementedError, AttributeError):
+            self.skipTest('当前文件系统不支持硬链接')
+        self.addCleanup(lambda: link.exists() and link.unlink())
+        self.assertIsNone(build_sequence_plan(
+            _StubConverter(), [_clip(source, 4.0)], str(link), _model()))
+
+    def test_too_many_clips_returns_none(self):
+        clips = [_clip(_src('a.mp4'), 4.0)
+                 for _ in range(MAX_SEQUENCE_CLIPS + 1)]
+        self.assertIsNone(_build(clips=clips))
+
+    def test_max_clips_is_supported(self):
+        clips = [_clip(_src('a.mp4'), 1.0) for _ in range(MAX_SEQUENCE_CLIPS)]
+        plan = _build(clips=clips)
+        self.assertIsNotNone(plan)
+        self.assertIn(f'concat=n={MAX_SEQUENCE_CLIPS}:v=1:a=1',
+                      _value_after(plan.cmd, '-filter_complex'))
+
+    def test_overlong_command_line_returns_none(self):
+        with patch('core.sequence_export.MAX_COMMAND_LINE_CHARS', 100):
+            self.assertIsNone(_build())
+
+    def test_command_line_limit_constant_is_safe_for_windows(self):
+        self.assertLessEqual(MAX_COMMAND_LINE_CHARS, 32767)
 
 
 class TestSequenceNotes(unittest.TestCase):

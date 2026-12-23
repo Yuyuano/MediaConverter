@@ -18,7 +18,9 @@
 * 版本号唯一来源是 ``core.constants.APP_VERSION``。
 """
 
+import os
 import re
+import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -42,6 +44,18 @@ UPDATER_STARTUP_PROBE_SECONDS = 0.8
 #: 主程序正常退出只需几百毫秒；GUI 关闭时最多等检测 / 安装类 worker 几秒。给 3
 #: 分钟足够，超过就取消更新（绝不能无限等，否则用户会看到一个永不消失的窗口）。
 UPDATER_WAIT_TIMEOUT_SECONDS = 180
+
+#: 安装版等待 Inno Setup 安装向导结束的最长时间（秒）
+#:
+#: 超过后只停止等待并提示用户手动处理，**绝不终止安装进程 / 任何进程**
+#: （更新器不 kill 任何进程是硬约束）。
+UPDATER_INSTALL_TIMEOUT_SECONDS = 1800
+
+#: 便携版更新包允许的最大条目数（防 zip 炸弹 / 海量小文件）
+UPDATER_MAX_ENTRIES = 20000
+
+#: 便携版更新包解压后的最大总体积（2 GiB，解压阶段累计超限即中止）
+UPDATER_MAX_EXTRACT_BYTES = 2 * 1024 ** 3
 
 #: 最近一次成功启动的更新器进程（保持 Popen 引用，避免它被回收时告警；
 #: 子进程拥有独立控制台，父进程退出后仍会继续运行）
@@ -67,8 +81,15 @@ def _updater_module():
 #  更新器（等待退出 → 安装 / 解压覆盖 → 重启）
 # ══════════════════════════════════════════════════════════
 def _ps_quote(value: object) -> str:
-    """PowerShell 单引号字符串（内部单引号双写转义）。"""
-    return "'" + str(value).replace("'", "''") + "'"
+    """PowerShell 单引号字符串（内部单引号双写转义）。
+
+    Raises:
+        ValueError: 值包含换行 / NUL 等控制字符（会破坏生成的脚本结构）。
+    """
+    text = str(value)
+    if any(char in text for char in ('\r', '\n', '\0')):
+        raise ValueError('PowerShell 字符串值不能包含换行或 NUL 字符')
+    return "'" + text.replace("'", "''") + "'"
 
 
 def _render_script(template: str, **values: object) -> str:
@@ -90,6 +111,9 @@ $AppDir = @@APP_DIR@@
 $Package = @@PACKAGE@@
 $WaitPid = @@WAIT_PID@@
 $WaitTimeout = @@WAIT_TIMEOUT@@
+$InstallTimeout = @@INSTALL_TIMEOUT@@
+$MaxEntries = @@MAX_ENTRIES@@
+$MaxTotalBytes = @@MAX_TOTAL_BYTES@@
 $LogPath = @@LOG_PATH@@
 $Executable = @@EXECUTABLE@@
 $ExpectedSha = @@EXPECTED_SHA@@
@@ -98,11 +122,72 @@ Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
+$script:AllowClose = $false
+$script:CancelRequested = $false
+
 function Write-UpdateLog([string]$Message) {
     try {
         Add-Content -LiteralPath $LogPath -Encoding UTF8 `
             -Value ('[{0}] {1}' -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $Message)
     } catch { }
+}
+
+function Test-ReparsePoint([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $false }
+    try {
+        $item = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+        return (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0)
+    } catch {
+        return $true
+    }
+}
+
+function Assert-NoReparsePoint([string]$Path) {
+    if (Test-ReparsePoint $Path) {
+        throw ('检测到重解析点（符号链接 / 目录联接），已拒绝操作: ' + $Path)
+    }
+}
+
+function Assert-SafeParents([string]$Root, [string]$Relative) {
+    # 逐级检查目标路径的每一段：已存在的重解析点（junction / symlink）可能把
+    # 写入重定向到程序目录之外，直接拒绝（由调用方回滚 / 中止，原目录不受影响）。
+    $current = $Root
+    foreach ($segment in ($Relative -split '[\\/]')) {
+        if (-not $segment) { continue }
+        $current = Join-Path $current $segment
+        if (Test-Path -LiteralPath $current) {
+            if (Test-ReparsePoint $current) {
+                throw ('目标路径包含重解析点（符号链接 / 目录联接），已拒绝操作: ' + $current)
+            }
+        }
+    }
+}
+
+function Test-AppRunning {
+    # 按可执行文件完整路径匹配正在运行的进程（不再只按同名进程名）
+    try {
+        $target = [System.IO.Path]::GetFullPath($Executable)
+    } catch {
+        return $false
+    }
+    foreach ($item in @(Get-Process -ErrorAction SilentlyContinue)) {
+        try {
+            if ($item.Path -and ([System.IO.Path]::GetFullPath($item.Path) -ieq $target)) {
+                return $true
+            }
+        } catch { }
+    }
+    return $false
+}
+
+function Get-InnoDirArgument([string]$Dir) {
+    # Inno Setup 把引号前的 \" 当作转义引号：路径以反斜杠结尾（如盘符根 C:\）
+    # 时必须把结尾反斜杠双写，否则 /DIR="C:\" 会解析错乱。
+    $clean = $Dir.TrimEnd('\')
+    if ($clean -match '^[A-Za-z]:$') {
+        return '/DIR="' + $clean + '\\"'
+    }
+    return '/DIR="' + $clean + '"'
 }
 
 function New-UpdateWindow {
@@ -130,6 +215,18 @@ function New-UpdateWindow {
     $form.Controls.Add($bar)
     $form.Show()
     $form.Activate()
+    # 用户点 × 时不直接销毁窗口：置取消标志，由主流程中止并显示原因，
+    # 避免「窗口关了但更新仍在后台覆盖文件」。
+    $form.Add_FormClosing({
+        param($sender, $e)
+        if (-not $script:AllowClose) {
+            $e.Cancel = $true
+            $script:CancelRequested = $true
+            Write-UpdateLog '用户关闭更新器窗口，正在取消更新'
+            try { $sender.Text = 'MediaConverter 更新器（正在取消…）' } catch { }
+            try { [System.Windows.Forms.Application]::DoEvents() } catch { }
+        }
+    })
     [System.Windows.Forms.Application]::DoEvents()
     return @{ Form = $form; Label = $label; Bar = $bar }
 }
@@ -154,9 +251,7 @@ function Restart-AppIfNeeded {
             Write-UpdateLog '原版本主程序不存在，无法自动重启，请手动运行或重新安装'
             return
         }
-        $name = [System.IO.Path]::GetFileNameWithoutExtension($Executable)
-        $running = Get-Process -Name $name -ErrorAction SilentlyContinue
-        if (-not $running) {
+        if (-not (Test-AppRunning)) {
             Start-Process -FilePath $Executable -WorkingDirectory $AppDir
             Write-UpdateLog '已重新启动原版本'
         }
@@ -181,9 +276,28 @@ function Assert-PackageHash {
 $Window = New-UpdateWindow
 Write-UpdateLog '更新器已启动，等待主程序退出'
 try {
+    if ($WaitPid -le 0) {
+        throw ('主进程 PID 无效（' + $WaitPid + '），已取消更新')
+    }
+    $waitStartTime = $null
+    try {
+        $waitProc = Get-Process -Id $WaitPid -ErrorAction Stop
+        $waitStartTime = $waitProc.StartTime
+    } catch { }
     $deadline = (Get-Date).AddSeconds($WaitTimeout)
     $timedOut = $false
-    while (Get-Process -Id $WaitPid -ErrorAction SilentlyContinue) {
+    while ($true) {
+        if ($script:CancelRequested) {
+            throw '用户取消了更新'
+        }
+        $current = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+        if (-not $current) { break }
+        # PID 复用防护：同一 PID 的启动时间变了，说明原主进程已退出、PID 被复用
+        if ($null -ne $waitStartTime) {
+            try {
+                if ($current.StartTime -ne $waitStartTime) { break }
+            } catch { }
+        }
         if ((Get-Date) -gt $deadline) {
             $timedOut = $true
             break
@@ -194,8 +308,10 @@ try {
     if ($timedOut) {
         Write-UpdateLog ('等待主程序退出超时（' + $WaitTimeout + ' 秒），已取消更新')
         Set-UpdateStatus $Window '等待主程序退出超时，已取消更新。' 0
+        # 超时后允许用户直接关窗（不再被 FormClosing 拦截）
+        $script:AllowClose = $true
         Start-Sleep -Seconds 5
-        $Window.Form.Close()
+        if ($Window.Form.Visible) { $Window.Form.Close() }
     } else {
         Write-UpdateLog '主程序已退出'
         Assert-PackageHash
@@ -213,13 +329,15 @@ try {
         Set-UpdateStatus $Window ('更新失败: ' + $_.Exception.Message) 0
         $Window.Label.ForeColor = [System.Drawing.Color]::DarkRed
         Start-Sleep -Milliseconds 300
+        # 错误提示期间允许用户关窗（FormClosing 只在更新进行中拦截并置取消标志）
+        $script:AllowClose = $true
         # 让用户看清原因：等用户关窗，最多 30s（无人值守时自动继续）
         $closeDeadline = (Get-Date).AddSeconds(30)
         while ($Window.Form.Visible -and (Get-Date) -lt $closeDeadline) {
             [System.Windows.Forms.Application]::DoEvents()
             Start-Sleep -Milliseconds 100
         }
-        $Window.Form.Close()
+        if ($Window.Form.Visible) { $Window.Form.Close() }
     } catch { }
     Restart-AppIfNeeded
 }
@@ -231,9 +349,9 @@ try {
 #:   版本没变」；
 #: * 装完以主程序的 ``LastWriteTimeUtc`` 变化作为「确实装了」的校验；
 #: * 用户取消 / 安装失败一律 ``throw``，由模板的 catch 重新拉起原版本。
-_INSTALLER_BODY = r"""    $before = $null
+_INSTALLER_BODY = r"""    $beforeHash = $null
     if (Test-Path -LiteralPath $Executable) {
-        $before = (Get-Item -LiteralPath $Executable).LastWriteTimeUtc
+        $beforeHash = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
     }
     Set-UpdateStatus $Window '正在启动安装程序，请按向导完成安装…' 0
     Write-UpdateLog ('启动安装程序，目标目录: ' + $AppDir)
@@ -241,10 +359,21 @@ _INSTALLER_BODY = r"""    $before = $null
     # 同尺寸的进度窗口也可能盖在向导上，用户会以为安装器“点不动”。
     $Window.Form.Hide()
     [System.Windows.Forms.Application]::DoEvents()
+    # /DIR 经 Get-InnoDirArgument 处理：盘符根（C:\）等以反斜杠结尾的路径
+    # 会把结尾反斜杠双写，避免 \" 被 Inno Setup 当作转义引号。
+    $innoDirArg = Get-InnoDirArgument $AppDir
+    Write-UpdateLog ('安装目录参数: ' + $innoDirArg)
     $proc = Start-Process -FilePath $Package `
-        -ArgumentList @('/CLOSEAPPLICATIONS', '/NORESTART', ('/DIR="' + $AppDir + '"')) -PassThru
+        -ArgumentList @('/CLOSEAPPLICATIONS', '/NORESTART', $innoDirArg) -PassThru
     Set-UpdateStatus $Window '安装程序已启动，请在弹出的向导中完成安装…' -1
+    $installDeadline = (Get-Date).AddSeconds($InstallTimeout)
     while (-not $proc.HasExited) {
+        if ($script:CancelRequested) {
+            throw '用户取消了更新（安装向导可能仍在运行，请自行完成或关闭）'
+        }
+        if ((Get-Date) -gt $installDeadline) {
+            throw ('等待安装向导超过 ' + $InstallTimeout + ' 秒仍未结束，已停止等待；请完成安装后手动启动程序')
+        }
         Start-Sleep -Milliseconds 300
         [System.Windows.Forms.Application]::DoEvents()
     }
@@ -255,12 +384,14 @@ _INSTALLER_BODY = r"""    $before = $null
         }
         throw ('安装程序返回码 ' + $proc.ExitCode + '，未安装更新')
     }
-    # 返回 0 不代表装到了当前目录：校验主程序确实被替换（时间戳前进）
-    $after = $null
+    # 返回 0 不代表装到了当前目录：比较主程序内容哈希确实变化。
+    # 不再用 mtime「前进」判定：可复现构建 / 重发旧构建 / 同秒写入都会让时间戳
+    # 不前进，从而「装成功却报未更新」并拉起旧版本。
+    $afterHash = $null
     if (Test-Path -LiteralPath $Executable) {
-        $after = (Get-Item -LiteralPath $Executable).LastWriteTimeUtc
+        $afterHash = (Get-FileHash -LiteralPath $Executable -Algorithm SHA256).Hash
     }
-    if ($null -eq $after -or ($null -ne $before -and $after -le $before)) {
+    if ($null -eq $afterHash -or ($null -ne $beforeHash -and $afterHash -eq $beforeHash)) {
         $reason = '安装程序返回成功，但 ' + $AppDir + ' 下的主程序没有被更新（可能装到了其它目录），请从开始菜单启动新版本或手动重新安装'
         throw $reason
     }
@@ -270,11 +401,10 @@ _INSTALLER_BODY = r"""    $before = $null
     Remove-Item -LiteralPath $Package -Force -ErrorAction SilentlyContinue
     # 安装包可能已经自行拉起新版本（[Run] postinstall），稍等再判断，避免重复启动
     Start-Sleep -Milliseconds 1500
-    $running = Get-Process -Name ([System.IO.Path]::GetFileNameWithoutExtension($Executable)) `
-        -ErrorAction SilentlyContinue
-    if (-not $running -and (Test-Path -LiteralPath $Executable)) {
+    if (-not (Test-AppRunning) -and (Test-Path -LiteralPath $Executable)) {
         Start-Process -FilePath $Executable -WorkingDirectory $AppDir
     }
+    $script:AllowClose = $true
     $Window.Form.Close()
 """
 
@@ -285,7 +415,11 @@ _INSTALLER_BODY = r"""    $before = $null
 #: ``tmp\``（更新时排除的目录）内，且结束后清理。
 _PORTABLE_BODY = r"""    $StageDir = Join-Path $AppDir 'tmp\updater-stage'
     $BackupDir = Join-Path $AppDir 'tmp\updater-backup'
+    # 清理 / 创建前先确认 tmp 与暂存、备份路径都不是重解析点（junction / symlink）：
+    # PowerShell 5.1 的 Remove-Item -Recurse 对目录联接可能删到目标内容。
+    Assert-NoReparsePoint (Join-Path $AppDir 'tmp')
     foreach ($stale in @($StageDir, $BackupDir)) {
+        Assert-NoReparsePoint $stale
         if (Test-Path -LiteralPath $stale) {
             Remove-Item -LiteralPath $stale -Recurse -Force -ErrorAction SilentlyContinue
         }
@@ -294,6 +428,7 @@ _PORTABLE_BODY = r"""    $StageDir = Join-Path $AppDir 'tmp\updater-stage'
         }
     }
     New-Item -ItemType Directory -Path $StageDir -Force | Out-Null
+    Assert-NoReparsePoint $StageDir
     $relativePaths = New-Object System.Collections.ArrayList
     $zip = [System.IO.Compression.ZipFile]::OpenRead($Package)
     try {
@@ -305,11 +440,26 @@ _PORTABLE_BODY = r"""    $StageDir = Join-Path $AppDir 'tmp\updater-stage'
             }
         }
         $fileEntries = @($zip.Entries | Where-Object { $_.Name -ne '' })
+        # 条目数与解压体积上限：解压阶段就超限即中止（此时程序目录尚未被改动）
+        if ($fileEntries.Count -gt $MaxEntries) {
+            throw ('更新包条目数过多（' + $fileEntries.Count + ' 个，上限 ' + $MaxEntries + '），已取消更新（原文件未修改）')
+        }
+        $declaredBytes = 0
+        foreach ($probe in $fileEntries) {
+            try { $declaredBytes += [int64]$probe.Length } catch { }
+        }
+        if ($declaredBytes -gt $MaxTotalBytes) {
+            throw ('更新包解压后体积过大（' + $declaredBytes + ' 字节，上限 ' + $MaxTotalBytes + '），已取消更新（原文件未修改）')
+        }
         $total = [Math]::Max(1, $fileEntries.Count)
         $done = 0
+        $extractedBytes = 0
         $sep = [System.IO.Path]::DirectorySeparatorChar
         Set-UpdateStatus $Window ('正在解压到暂存目录（0/{0}）…' -f $total) 0
         foreach ($entry in $fileEntries) {
+            if ($script:CancelRequested) {
+                throw '用户取消了更新（原文件未修改）'
+            }
             $relative = $entry.FullName
             if ($prefix -and $relative.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
                 $relative = $relative.Substring($prefix.Length)
@@ -338,11 +488,16 @@ _PORTABLE_BODY = r"""    $StageDir = Join-Path $AppDir 'tmp\updater-stage'
                 $done++
                 continue
             }
+            Assert-SafeParents $StageDir $relative
             $parent = [System.IO.Path]::GetDirectoryName($target)
             if ($parent -and -not (Test-Path -LiteralPath $parent)) {
                 New-Item -ItemType Directory -Path $parent -Force | Out-Null
             }
             [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+            try { $extractedBytes += [int64](Get-Item -LiteralPath $target -Force).Length } catch { }
+            if ($extractedBytes -gt $MaxTotalBytes) {
+                throw ('解压体积超过上限（' + $MaxTotalBytes + ' 字节），已取消更新（原文件未修改）')
+            }
             $null = $relativePaths.Add($relative)
             $done++
             $percent = [int](($done / $total) * 100)
@@ -365,6 +520,10 @@ _PORTABLE_BODY = r"""    $StageDir = Join-Path $AppDir 'tmp\updater-stage'
         $index = 0
         foreach ($relative in $relativePaths) {
             $index++
+            if ($script:CancelRequested) {
+                throw '用户关闭了更新窗口，已取消更新'
+            }
+            Assert-SafeParents $AppDir $relative
             $source = Join-Path $StageDir $relative
             $target = Join-Path $AppDir $relative
             $parent = [System.IO.Path]::GetDirectoryName($target)
@@ -436,6 +595,7 @@ _PORTABLE_BODY = r"""    $StageDir = Join-Path $AppDir 'tmp\updater-stage'
     Set-UpdateStatus $Window '文件已覆盖，正在启动新版本…' 100
     Start-Sleep -Milliseconds 500
     Start-Process -FilePath $Executable -WorkingDirectory $AppDir
+    $script:AllowClose = $true
     $Window.Form.Close()
     Remove-Item -LiteralPath $Package -Force -ErrorAction SilentlyContinue
 """
@@ -467,7 +627,7 @@ def build_update_script(
 
     Raises:
         UpdateError: 当前平台不支持应用内自动更新（非 Windows）
-        ValueError: 源码运行（未冻结）没有可替换的程序目录
+        ValueError: 源码运行（未冻结）没有可替换的程序目录，或 ``wait_pid`` 不是正整数
     """
     upd = _updater_module()
     del stage_dir  # 兼容旧签名；暂存目录固定用 <AppDir>\tmp\updater-stage
@@ -475,6 +635,12 @@ def build_update_script(
         raise upd.UpdateError(upd.AUTO_UPDATE_UNSUPPORTED_MESSAGE)
     if build_info.is_source:
         raise ValueError('源码运行不支持自动更新')
+    try:
+        pid = int(wait_pid)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f'wait_pid 必须是正整数: {wait_pid!r}') from exc
+    if pid <= 0:
+        raise ValueError(f'wait_pid 必须大于 0: {pid}')
     package = Path(package_path)
     app_dir = Path(build_info.program_dir)
     if build_info.exe_path:
@@ -493,13 +659,59 @@ def build_update_script(
         VERSION=APP_VERSION,
         APP_DIR=_ps_quote(app_dir),
         PACKAGE=_ps_quote(package),
-        WAIT_PID=int(wait_pid),
+        WAIT_PID=pid,
         WAIT_TIMEOUT=int(UPDATER_WAIT_TIMEOUT_SECONDS),
+        INSTALL_TIMEOUT=int(UPDATER_INSTALL_TIMEOUT_SECONDS),
+        MAX_ENTRIES=int(UPDATER_MAX_ENTRIES),
+        MAX_TOTAL_BYTES=int(UPDATER_MAX_EXTRACT_BYTES),
         LOG_PATH=_ps_quote(log_path),
         EXECUTABLE=_ps_quote(executable),
         EXPECTED_SHA=_ps_quote(upd.normalize_sha256(expected_sha256)),
         BODY=body,
     )
+
+
+def _powershell_executable() -> str:
+    """定位系统自带的 Windows PowerShell 绝对路径（不依赖 PATH 搜索顺序）。
+
+    ``powershell.exe`` 裸名在 Windows 进程搜索顺序里「父进程当前目录」优先于
+    System32；旧实现又把 cwd 设为可被低权限用户写入的 ``tmp/updates``（脚本与
+    更新包都在那里），应用以管理员运行时可被本地提权。这里改为：
+
+    1. 优先 ``%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe``；
+    2. 再试 ``Sysnative``（32 位进程在 64 位系统上）；
+    3. 以上都没有时只用 PATH 解析出的**绝对路径**，绝不回退裸名。
+
+    Raises:
+        UpdateError: 找不到可用的 PowerShell 绝对路径（fail-closed）。
+    """
+    upd = _updater_module()
+    candidates = []
+    for env_name in ('SystemRoot', 'WINDIR'):
+        root = os.environ.get(env_name, '').strip()
+        if not root:
+            continue
+        base = Path(root)
+        candidates.append(
+            base / 'System32' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
+        candidates.append(
+            base / 'Sysnative' / 'WindowsPowerShell' / 'v1.0' / 'powershell.exe')
+    for candidate in candidates:
+        try:
+            if candidate.is_file():
+                return str(candidate)
+        except OSError:
+            continue
+    for name in ('powershell.exe', 'powershell'):
+        try:
+            found = shutil.which(name)
+        except OSError:
+            found = None
+        if found and Path(found).is_absolute():
+            return found
+    raise upd.UpdateError(
+        '无法定位系统 PowerShell（powershell.exe），已取消更新；'
+        '请手动从 Release 页面下载更新包')
 
 
 def apply_update(
@@ -538,6 +750,12 @@ def apply_update(
         raise upd.UpdateError(upd.AUTO_UPDATE_UNSUPPORTED_MESSAGE)
     if build_info.is_source:
         raise upd.UpdateError('源码运行不支持自动更新，请使用 Git 拉取更新')
+    try:
+        pid = int(wait_pid)
+    except (TypeError, ValueError):
+        pid = 0
+    if pid <= 0:
+        raise upd.UpdateError('主进程 PID 无效，已取消更新')
     package = Path(package_path)
     try:
         exists = package.is_file()
@@ -563,7 +781,9 @@ def apply_update(
     else:
         raise upd.UpdateError('缺少更新包校验值，请重新下载更新包')
 
-    script_text = build_update_script(package, build_info, wait_pid, stage_dir,
+    # 先解析 PowerShell 绝对路径（失败时不写 .ps1、不启动任何进程）
+    powershell = _powershell_executable()
+    script_text = build_update_script(package, build_info, pid, stage_dir,
                                       expected_sha256=expected_sha256)
     script_path = upd.updates_dir() / 'apply_update.ps1'
     try:
@@ -574,11 +794,13 @@ def apply_update(
 
     # 关键：不能带 DETACHED_PROCESS（PowerShell 会静默退出，见
     # platform_compat.updater_launch_kwargs 的说明），但也不能与调用方共用控制台。
+    # 可执行文件用绝对路径、cwd 设为 PowerShell 自己所在的系统目录：
+    # 不再把「父进程当前目录」（tmp/updates，脚本与更新包所在处）放入搜索路径。
     try:
         process = subprocess.Popen(
-            ['powershell.exe', '-NoProfile', '-ExecutionPolicy', 'Bypass',
+            [powershell, '-NoProfile', '-ExecutionPolicy', 'Bypass',
              '-File', str(script_path)],
-            cwd=str(upd.updates_dir()),
+            cwd=str(Path(powershell).parent),
             close_fds=True,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,

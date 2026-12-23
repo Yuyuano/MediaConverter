@@ -25,9 +25,12 @@ from PyQt6.QtWidgets import (
 
 from gui import design as D
 from gui.theme import get_theme
+from gui.widgets.responsive import ElidedLabel, ResponsiveRow
 
 #: 8 个手柄 id（角 + 边中点）
 _HANDLES = ('nw', 'n', 'ne', 'e', 'se', 's', 'sw', 'w')
+_HINT = ('在画面上拖拽框选 / 拖边框缩放 · 回车应用 · Esc 取消'
+         '（框选基于源画面坐标，裁剪先于旋转）')
 
 
 def _token_color(widget: QWidget, key: str, role) -> QColor:
@@ -49,6 +52,9 @@ class _CropCanvas(QWidget):
     crop_changed = pyqtSignal(int, int, int, int)
     applied = pyqtSignal()
     cancelled = pyqtSignal()
+    #: 一次拖拽 / 缩放结束（松手）后发出：控制条宽度变化只在此时重排，
+    #: 避免拖拽中途重排改变画布高度、让 `_geom()` 比例换算漂移（P2 GUI #21）
+    interaction_finished = pyqtSignal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -61,7 +67,9 @@ class _CropCanvas(QWidget):
         self._grab = QPointF()
         self._lock = False
         self._lock_ratio = 0.0
-        self.setMinimumHeight(240)
+        # 覆盖层的提示栏现在按宽度自适应，画布只需保留一个能操作的最小高度；
+        # 否则小窗下 QVBoxLayout 会按旧的最小高度把画布顶出容器并被裁掉。
+        self.setMinimumHeight(120)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
@@ -307,6 +315,7 @@ class _CropCanvas(QWidget):
         self._mode = ''
         self._handle = ''
         self.unsetCursor()
+        self.interaction_finished.emit()
         event.accept()
 
     def keyPressEvent(self, event):           # noqa: N802 (Qt 接口)
@@ -334,38 +343,50 @@ class CropOverlay(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(D.SPACE_SM)
-        bar = QHBoxLayout()
-        bar.setSpacing(D.SPACE_MD)
-        self.hint = QLabel("在画面上拖拽框选 / 拖边框缩放 · 回车应用 · Esc 取消"
-                           "（框选基于源画面坐标，裁剪先于旋转）")
+        # 提示语独占一行并在窄宽度下省略（完整文字仍在 tooltip）：
+        # 旧布局把 5 行折行的提示与按钮放在同一行，小窗时会把画布挤出卡片。
+        self.hint = ElidedLabel(_HINT)
         self.hint.setObjectName("dialogHint")
-        self.hint.setWordWrap(True)
-        bar.addWidget(self.hint, 1)
+        layout.addWidget(self.hint)
+
         self.check_lock = QCheckBox("锁定比例")
         self.check_lock.setToolTip("缩放 / 新建框时保持启用瞬间的宽高比")
-        bar.addWidget(self.check_lock)
         self.label_value = QLabel("X 0 · Y 0 · W 0 · H 0")
         self.label_value.setObjectName("etaLabel")
-        bar.addWidget(self.label_value)
         self.btn_apply = QPushButton("应用")
         self.btn_apply.setObjectName("primaryBtn")
         D.apply_control_height(self.btn_apply, D.H_BUTTON)
         self.btn_apply.setToolTip("应用裁剪框（回车）")
-        bar.addWidget(self.btn_apply)
         self.btn_cancel = QPushButton("取消")
         self.btn_cancel.setObjectName("ghostBtn")
         D.apply_control_height(self.btn_cancel, D.H_BUTTON)
         self.btn_cancel.setToolTip("放弃本次框选（Esc）")
-        bar.addWidget(self.btn_cancel)
-        layout.addLayout(bar)
+
+        buttons = QWidget()
+        buttons_layout = QHBoxLayout(buttons)
+        buttons_layout.setContentsMargins(0, 0, 0, 0)
+        buttons_layout.setSpacing(D.SPACE_SM)
+        buttons_layout.addWidget(self.btn_apply)
+        buttons_layout.addWidget(self.btn_cancel)
+        self.controls = ResponsiveRow(
+            [self.check_lock, self.label_value, buttons],
+            stretches=[0, 1, 0], spacing=D.SPACE_SM)
+        layout.addWidget(self.controls)
         self.canvas = _CropCanvas()
         layout.addWidget(self.canvas, 1)
         self.canvas.crop_changed.connect(self._on_canvas_crop)
         self.canvas.applied.connect(self.applied)
         self.canvas.cancelled.connect(self.cancelled)
+        # 只在松手 / 程序化回填时重排控制条；拖拽中的每次 mouseMove 不触发
+        # 换行判断（旧实现每次移动都调私有 `_maybe_relayout()`）。
+        self.canvas.interaction_finished.connect(self._relayout_controls)
         self.btn_apply.clicked.connect(self.applied)
         self.btn_cancel.clicked.connect(self.cancelled)
         self.check_lock.toggled.connect(self.canvas.set_aspect_lock)
+
+    def _relayout_controls(self):
+        """数值位数变化会改变期望宽度：让控制条重新判断是否换行。"""
+        self.controls.relayout()
 
     def _on_canvas_crop(self, x: int, y: int, w: int, h: int):
         self.label_value.setText(f"X {x} · Y {y} · W {w} · H {h}")
@@ -375,6 +396,7 @@ class CropOverlay(QWidget):
                   crop: Optional[Tuple[int, int, int, int]]):
         self.canvas.set_frame(pixmap, crop)
         self._on_canvas_crop(*self.canvas.crop)
+        self._relayout_controls()
 
     def set_busy(self, text: str):
         self.canvas.set_frame(None, None)
@@ -386,6 +408,7 @@ class CropOverlay(QWidget):
         self.label_value.setText(
             f"X {self.canvas.crop[0]} · Y {self.canvas.crop[1]} · "
             f"W {self.canvas.crop[2]} · H {self.canvas.crop[3]}")
+        self._relayout_controls()
 
     def crop(self) -> Tuple[int, int, int, int]:
         return self.canvas.crop

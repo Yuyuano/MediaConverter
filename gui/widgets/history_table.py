@@ -19,6 +19,7 @@ from PyQt6.QtGui import QIcon
 from core.history import HistoryManager
 from core import platform_compat as pc
 from gui import design as D
+from gui.helpers import escape_rich_text
 from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader
 
@@ -224,11 +225,13 @@ class HistoryTable(QWidget):
 
     def _open_dir(self, dirpath: str):
         if not os.path.exists(dirpath):
-            QMessageBox.warning(self, "提示", f"目录不存在:\n{dirpath}")
+            QMessageBox.warning(
+                self, "提示", escape_rich_text(f"目录不存在:\n{dirpath}"))
             return
         # 统一走跨平台封装：Windows os.startfile / macOS open / Linux xdg-open
         if not pc.open_path(dirpath):
-            QMessageBox.warning(self, "提示", f"无法打开目录:\n{dirpath}")
+            QMessageBox.warning(
+                self, "提示", escape_rich_text(f"无法打开目录:\n{dirpath}"))
 
     def _clear_all(self):
         reply = QMessageBox.question(

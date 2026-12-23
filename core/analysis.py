@@ -42,6 +42,13 @@ _LOUDNESS_INPUT_KEYS = ('input_i', 'input_tp', 'input_lra', 'input_thresh')
 #: loudnorm JSON 中「有则返回」的输出字段
 _LOUDNESS_OUTPUT_KEYS = ('output_i', 'output_tp', 'output_lra', 'target_offset')
 
+#: parse_loudnorm 接受的最大 stderr 文本长度（字符数）：loudnorm 的 JSON 块
+#: 总在 stderr 末尾输出，超长日志只看末尾 1 MiB，避免被超长输入拖慢。
+MAX_LOUDNORM_LOG_CHARS = 1024 * 1024
+#: 最多尝试解析的候选 JSON 对象个数（从后向前）
+_MAX_LOUDNORM_CANDIDATES = 64
+_LOUDNORM_ALL_KEYS = _LOUDNESS_INPUT_KEYS + _LOUDNESS_OUTPUT_KEYS
+
 
 def _to_float(value) -> Optional[float]:
     """把日志 / JSON 里的值转成有限浮点数；缺失、非法或非有限值返回 ``None``"""
@@ -216,12 +223,51 @@ def parse_volumedetect(text: str) -> Dict[str, Optional[float]]:
     return result
 
 
+def _json_object_spans(text: str) -> List[Tuple[int, int]]:
+    """扫描文本里所有配对完整的 ``{...}`` 区间（忽略 JSON 字符串内的括号）"""
+    spans: List[Tuple[int, int]] = []
+    stack: List[int] = []
+    in_string = False
+    escaped = False
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == '\\':
+                escaped = True
+            elif char == '"':
+                in_string = False
+            continue
+        if char == '"':
+            in_string = True
+        elif char == '{':
+            stack.append(index)
+        elif char == '}' and stack:
+            spans.append((stack.pop(), index))
+    return spans
+
+
+def _outermost_spans(spans: List[Tuple[int, int]]) -> List[Tuple[int, int]]:
+    """筛掉嵌套在其它完整对象内部的区间，只保留最外层对象（按起点升序）"""
+    outermost: List[Tuple[int, int]] = []
+    max_end = -1
+    for start, end in sorted(spans):
+        if start < max_end:
+            continue
+        outermost.append((start, end))
+        max_end = end
+    return outermost
+
+
 def parse_loudnorm(text: str) -> Dict[str, Optional[float]]:
     """解析 ``loudnorm`` 打印的 JSON 统计块（FFmpeg 写到 stderr）。
 
-    JSON 前后可能混有普通日志行，因此取第一个 ``{`` 到最后一个 ``}`` 的子串
-    再交给 :func:`json.loads`。解析失败 / 没有 JSON 时返回四个输入字段且值全
-    为 ``None`` 的字典，调用方无需区分「探测失败」与「格式损坏」。
+    信任边界：stderr 会混入媒体元数据等用户可控文本，不能简单取「第一个 ``{``
+    到最后一个 ``}``」（元数据可以拼出跨行的合法 JSON 从而伪造响度数值）。
+    这里只取最后一个**完整的最外层 JSON 对象**，且要求至少包含一个 loudnorm
+    字段；同时限制输入长度（只看末尾 1 MiB）。解析失败 / 没有可用 JSON 时返回
+    四个输入字段且值全为 ``None`` 的字典，调用方无需区分「探测失败」与「格式
+    损坏」。
 
     Args:
         text: FFmpeg stderr 全文
@@ -230,23 +276,29 @@ def parse_loudnorm(text: str) -> Dict[str, Optional[float]]:
         Dict[str, Optional[float]]: 四个输入字段 + 存在的输出字段
     """
     result: Dict[str, Optional[float]] = {key: None for key in _LOUDNESS_INPUT_KEYS}
-    if not text:
+    if not isinstance(text, str) or not text:
         return result
-    start = text.find('{')
-    end = text.rfind('}')
-    if start < 0 or end <= start:
-        return result
-    try:
-        payload = json.loads(text[start:end + 1])
-    except json.JSONDecodeError:
-        return result
-    if not isinstance(payload, dict):
-        return result
-    for key in _LOUDNESS_INPUT_KEYS:
-        result[key] = _to_float(payload.get(key))
-    for key in _LOUDNESS_OUTPUT_KEYS:
-        if key in payload:
+    if len(text) > MAX_LOUDNORM_LOG_CHARS:
+        text = text[-MAX_LOUDNORM_LOG_CHARS:]
+    spans = _outermost_spans(_json_object_spans(text))
+    candidates = [(start, end) for start, end in spans
+                  if any(key in text[start:end + 1]
+                         for key in _LOUDNORM_ALL_KEYS)]
+    for start, end in reversed(candidates[-_MAX_LOUDNORM_CANDIDATES:]):
+        try:
+            payload = json.loads(text[start:end + 1])
+        except (json.JSONDecodeError, ValueError, RecursionError):
+            continue
+        if not isinstance(payload, dict):
+            continue
+        if not any(key in payload for key in _LOUDNORM_ALL_KEYS):
+            continue
+        for key in _LOUDNESS_INPUT_KEYS:
             result[key] = _to_float(payload.get(key))
+        for key in _LOUDNESS_OUTPUT_KEYS:
+            if key in payload:
+                result[key] = _to_float(payload.get(key))
+        return result
     return result
 
 

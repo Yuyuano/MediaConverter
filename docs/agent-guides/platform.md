@@ -23,10 +23,12 @@
 
 **禁止**在业务代码里写 `subprocess.CREATE_NO_WINDOW`（POSIX 上不存在，直接 AttributeError）、`os.startfile`、`xdg-open`、`where`、`ffmpeg.exe`。`sys.platform` / `os.name` 判断只允许出现在本模块（`core/constants.py` 的超时取值除外）。
 
+> 跨平台文件锁（`msvcrt.locking` / `fcntl.flock`，见 `core/atomic.file_lock()`）与 Windows 长路径 `\\?\` 前缀（`core/paths.extended_path()`）是后加的底层原语，已封装在 `atomic.py` / `paths.py` 内部并只经 `pc.IS_WINDOWS` 分支；业务代码不要直接 `import msvcrt` / `fcntl` 或手工拼 `\\?\`。
+
 ## 产物落盘与只读安装
 
 - 默认全部落在程序目录：`history/`（历史、日志、更新设置、主题偏好、FFmpeg 指纹）、`tmp/`（雪碧图、缩略图、字幕抽取临时文件、更新下载）。
-- `core/paths.py::data_root()` 用**写探针**检测：程序目录不可写（Linux 装 `/usr`、macOS `/Applications`、AppImage 只读挂载）→ 回落 `user_data_dir()`（Linux `~/.local/share/MediaConverter`、macOS `~/Library/Application Support/MediaConverter`、Windows `%LOCALAPPDATA%\MediaConverter`）→ 再不行才用系统临时目录。
+- `core/paths.py::data_root()` 用**写探针**检测：程序目录不可写（Linux 装 `/usr`、macOS `/Applications`、AppImage 只读挂载）→ 回落 `user_data_dir()`（Linux `~/.local/share/MediaConverter`、macOS `~/Library/Application Support/MediaConverter`、Windows `%LOCALAPPDATA%\MediaConverter`）→ 再不行才用系统临时目录下**本进程独占的私有目录**（旧 `<temp>/MediaConverter` 校验安全才复用，否则 `mkdtemp` 0700；不安全的既有目录只告警、不删除；`tmp_dir()` 不会返回共享 `/tmp` 根）。
 - **不要**在业务代码里自己拼 `%LOCALAPPDATA%` / `~` 路径；统一用 `history_dir()` / `tmp_dir()`。
 
 ## 非 Windows 的显式降级
@@ -34,7 +36,7 @@
 | 能力 | Windows | Linux / macOS |
 |---|---|---|
 | FFmpeg 自动安装 | winget 一键安装（询问一次） | 只展示可复制的包管理器命令（`brew` / `sudo apt-get` / `dnf` / `pacman`） |
-| 应用内自动更新 | 下载 + 可见安装向导 / 可见进度覆盖 + 重启 | 关闭自动检查与下载，只保留「检查更新 / 打开 Release 页面」；绝不生成 `.ps1`、绝不启动 PowerShell |
+| 应用内自动更新 | 下载 + 可见安装向导 / 可见进度覆盖 + 重启（`powershell.exe` 绝对路径 + 系统目录 cwd） | 关闭自动检查与下载，只保留「检查更新 / 打开 Release 页面」并展示 `manual_checksum_hint` 期望 SHA256；绝不生成 `.ps1`、绝不启动 PowerShell |
 | GPU 编码 | NVENC / AMF / QSV | Linux NVENC + VAAPI（+QSV），macOS VideoToolbox |
 | 打开输出目录 | `os.startfile` | Linux `xdg-open`，macOS `open` |
 | 字体 / 控件高度 | Segoe UI + 32px 固定高 | PingFang / Noto CJK fallback + 最小高度按行高增长 |
@@ -43,3 +45,4 @@
 
 - 平台分支用 `tests/platform_fixtures.py`：`windows_platform()` / `posix_platform()` / `WindowsBehaviorMixin`（注意 `path_sep()` 读 `os.pathsep`，夹具会一并 patch）。
 - 排序/去重类逻辑用 `os.path.normcase`，不要 `str.lower()`；路径断言统一 `_real()`（`os.path.normcase(os.path.realpath(...))`）。
+- 日志默认 `INFO`（GUI `main.py` 与 TUI `tui/log_bridge.py` 一致），仅 `MEDIACONVERTER_DEBUG=1`（精确值）时降为 `DEBUG`；`history/converter.log` 不再默认写入 DEBUG 噪声与绝对路径之外的诊断细节。

@@ -6,7 +6,10 @@
   数据目录（程序目录不可写时由 :mod:`core.paths` 自动回落到用户目录）。
 * 只保存 :class:`core.options.ConvertOptions` 中已知字段，空值不下发；预设
   记录还带媒体类型与输出格式，方便 UI 应用到对应页面。
-* JSON 损坏 / 字段类型异常时回退为空列表，绝不向 UI 抛异常。
+* JSON 损坏 / 字段类型异常 / 超过大小或条目上限时回退为空列表或跳过超限项，
+  绝不向 UI 抛异常。
+* 读-改-写（保存 / 删除 / 导入）在进程内锁 + 跨进程文件锁内完成，多实例 /
+  多进程并发保存不会互相覆盖。
 * 导入 / 导出是用户通过文件对话框显式选择路径的操作；普通运行仍只写
   ``history/`` 与 ``tmp/``。
 """
@@ -19,7 +22,12 @@ from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Tuple
 
 from core import paths
-from core.atomic import atomic_write_text
+from core.atomic import (
+    MAX_JSON_FILE_BYTES,
+    atomic_write_text,
+    file_lock,
+    read_json_limited,
+)
 from core.options import ConvertOptions
 
 logger = logging.getLogger('MediaConverter')
@@ -28,6 +36,9 @@ _PRESET_VERSION = 1
 _MEDIA_TYPES = ('video', 'image', 'audio')
 _MAX_NAME_LENGTH = 64
 _OPTION_FIELDS = {item.name for item in fields(ConvertOptions)}
+
+#: 预设库 / 单次导入文件允许的最大条目数（超出部分忽略或计为跳过）
+MAX_PRESETS = 500
 
 
 def presets_path() -> Path:
@@ -97,22 +108,27 @@ def _normalize_preset(raw: object) -> Optional[Dict[str, object]]:
 
 def _read_payload(path: Path) -> Dict[str, object]:
     try:
-        if not path.is_file():
-            return {}
-        raw = json.loads(path.read_text(encoding='utf-8'))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError, TypeError) as exc:
+        raw = read_json_limited(path)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         logger.warning(f"预设文件读取失败，使用空列表: {exc}")
         return {}
+    return raw if isinstance(raw, dict) else {}
 
 
 def load_presets(path: Optional[Path] = None) -> List[Dict[str, object]]:
-    """读取全部预设；文件缺失 / 损坏时返回空列表。"""
+    """读取全部预设；文件缺失 / 损坏 / 超限时返回空列表或截断后的列表。"""
     target = Path(path) if path is not None else presets_path()
     payload = _read_payload(target)
     raw_list = payload.get('presets')
     if not isinstance(raw_list, list):
         return []
+    if len(raw_list) > MAX_PRESETS:
+        logger.warning(
+            "预设条数异常（%d > %d），仅保留前 %d 条: %s",
+            len(raw_list), MAX_PRESETS, MAX_PRESETS, target)
+        raw_list = raw_list[:MAX_PRESETS]
     presets: List[Dict[str, object]] = []
     seen = set()
     for raw in raw_list:
@@ -129,15 +145,31 @@ def load_presets(path: Optional[Path] = None) -> List[Dict[str, object]]:
 
 def _write_payload(presets: Iterable[Dict[str, object]],
                    path: Optional[Path] = None) -> Path:
-    """原子写入预设文件，返回写入路径。"""
+    """原子写入预设文件，返回写入路径（调用方负责加文件锁）。
+
+    超过 :data:`MAX_PRESETS` 或 :data:`MAX_JSON_FILE_BYTES` 时丢弃末尾（最旧）
+    条目并告警，保证写出的文件仍能被 :func:`load_presets` 读回。
+    """
     target = Path(path) if path is not None else presets_path()
     normalized = [
         preset for preset in (_normalize_preset(item) for item in presets)
         if preset is not None
     ]
+    if len(normalized) > MAX_PRESETS:
+        logger.warning("预设条数超过上限 %d，丢弃末尾 %d 条",
+                       MAX_PRESETS, len(normalized) - MAX_PRESETS)
+        normalized = normalized[:MAX_PRESETS]
     payload = json.dumps(
         {'version': _PRESET_VERSION, 'presets': normalized},
         ensure_ascii=False, indent=2)
+    while (normalized
+           and len(payload.encode('utf-8')) > MAX_JSON_FILE_BYTES):
+        dropped = normalized.pop()
+        logger.warning("预设文件超过 %d 字节上限，丢弃预设: %s",
+                       MAX_JSON_FILE_BYTES, dropped.get('name', ''))
+        payload = json.dumps(
+            {'version': _PRESET_VERSION, 'presets': normalized},
+            ensure_ascii=False, indent=2)
     atomic_write_text(target, payload)
     return target
 
@@ -169,16 +201,16 @@ def find_preset(name: str, media_type: Optional[str] = None,
 
 def save_preset(name: str, media_type: str, options: object,
                 output_format: str = '', path: Optional[Path] = None) -> Dict[str, object]:
-    """新增或覆盖同名预设，返回保存后的记录。
+    """新增或覆盖同名预设，返回保存后的记录（读-改-写在文件锁内完成）。
 
     Raises:
         ValueError: 预设名为空
+        OSError: 锁文件无法创建 / 等待锁超时 / 写入失败
     """
     cleaned_name = _clean_name(name)
     if not cleaned_name:
         raise ValueError('预设名不能为空')
     target = Path(path) if path is not None else presets_path()
-    presets = load_presets(target)
     record: Dict[str, object] = {
         'name': cleaned_name,
         'media_type': _clean_media_type(media_type),
@@ -186,42 +218,49 @@ def save_preset(name: str, media_type: str, options: object,
         'options': options_to_dict(options),
         'updated': datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
     }
-    replaced = False
-    for index, item in enumerate(presets):
-        if (str(item.get('name', '')).casefold() == cleaned_name.casefold()
-                and item.get('media_type') == record['media_type']):
-            presets[index] = record
-            replaced = True
-            break
-    if not replaced:
-        presets.insert(0, record)
-    _write_payload(presets, target)
+    with file_lock(target):
+        presets = load_presets(target)
+        replaced = False
+        for index, item in enumerate(presets):
+            if (str(item.get('name', '')).casefold() == cleaned_name.casefold()
+                    and item.get('media_type') == record['media_type']):
+                presets[index] = record
+                replaced = True
+                break
+        if not replaced:
+            presets.insert(0, record)
+        _write_payload(presets, target)
     return record
 
 
 def delete_preset(name: str, media_type: Optional[str] = None,
                   path: Optional[Path] = None) -> bool:
-    """删除指定预设；返回是否真的删除了记录。"""
+    """删除指定预设；返回是否真的删除了记录（读-改-写在文件锁内完成）。"""
     target = Path(path) if path is not None else presets_path()
-    presets = load_presets(target)
     wanted_name = _clean_name(name).casefold()
     wanted_type = _clean_media_type(media_type) if media_type else ''
-    kept = [
-        item for item in presets
-        if not (
-            str(item.get('name', '')).casefold() == wanted_name
-            and (not wanted_type or item.get('media_type') == wanted_type)
-        )
-    ]
-    if len(kept) == len(presets):
-        return False
-    _write_payload(kept, target)
+    with file_lock(target):
+        presets = load_presets(target)
+        kept = [
+            item for item in presets
+            if not (
+                str(item.get('name', '')).casefold() == wanted_name
+                and (not wanted_type or item.get('media_type') == wanted_type)
+            )
+        ]
+        if len(kept) == len(presets):
+            return False
+        _write_payload(kept, target)
     return True
 
 
 def export_presets(dest: Path, presets: Optional[List[Dict[str, object]]] = None,
                    path: Optional[Path] = None) -> Path:
-    """导出预设到用户选择的 JSON 文件，返回目标路径。"""
+    """导出预设到用户选择的 JSON 文件，返回目标路径。
+
+    导出是整份写入（无读-改-写），由原子写保证不会写出半截文件；不在用户目标
+    目录旁创建 ``.lock`` 文件，避免在桌面 / 文档目录留下隐藏残留。
+    """
     target = Path(dest)
     source = presets if presets is not None else load_presets(path)
     _write_payload(source, target)
@@ -232,12 +271,16 @@ def import_presets(src: Path, path: Optional[Path] = None) -> Tuple[int, int]:
     """从 JSON 文件导入预设并合并到当前库。
 
     接受 ``{"presets": [...]}`` 或裸数组；同名（同媒体类型）预设以导入文件
-    为准。返回 ``(导入条数, 跳过条数)``。
+    为准。返回 ``(导入条数, 跳过条数)``。源文件超过 4 MiB、含 ``NaN`` /
+    ``Infinity``、嵌套过深或条目超过 :data:`MAX_PRESETS` 时拒绝或跳过超限项。
+
+    Raises:
+        ValueError: 源文件无法读取 / 格式非法
     """
     source = Path(src)
     try:
-        raw = json.loads(source.read_text(encoding='utf-8'))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raw = read_json_limited(source)
+    except (OSError, ValueError, TypeError, RecursionError) as exc:
         raise ValueError(f'无法读取预设文件：{exc}') from exc
     if isinstance(raw, dict):
         raw_list = raw.get('presets')
@@ -246,26 +289,36 @@ def import_presets(src: Path, path: Optional[Path] = None) -> Tuple[int, int]:
     if not isinstance(raw_list, list):
         raise ValueError('预设文件格式不正确')
 
-    target = Path(path) if path is not None else presets_path()
-    current = load_presets(target)
-    index = {
-        (str(item.get('name', '')).casefold(), item.get('media_type')): i
-        for i, item in enumerate(current)
-    }
-    imported = 0
     skipped = 0
-    for raw_item in raw_list:
-        preset = _normalize_preset(raw_item)
-        if preset is None:
-            skipped += 1
-            continue
-        key = (str(preset['name']).casefold(), preset['media_type'])
-        existing = index.get(key)
-        if existing is None:
-            index[key] = len(current)
-            current.append(preset)
-        else:
-            current[existing] = preset
-        imported += 1
-    _write_payload(current, target)
+    if len(raw_list) > MAX_PRESETS:
+        skipped += len(raw_list) - MAX_PRESETS
+        logger.warning("导入预设条数超过上限 %d，超出部分跳过: %d",
+                       MAX_PRESETS, len(raw_list) - MAX_PRESETS)
+        raw_list = raw_list[:MAX_PRESETS]
+
+    target = Path(path) if path is not None else presets_path()
+    imported = 0
+    with file_lock(target):
+        current = load_presets(target)
+        index = {
+            (str(item.get('name', '')).casefold(), item.get('media_type')): i
+            for i, item in enumerate(current)
+        }
+        for raw_item in raw_list:
+            preset = _normalize_preset(raw_item)
+            if preset is None:
+                skipped += 1
+                continue
+            key = (str(preset['name']).casefold(), preset['media_type'])
+            existing = index.get(key)
+            if existing is None:
+                if len(current) >= MAX_PRESETS:
+                    skipped += 1
+                    continue
+                index[key] = len(current)
+                current.append(preset)
+            else:
+                current[existing] = preset
+            imported += 1
+        _write_payload(current, target)
     return imported, skipped

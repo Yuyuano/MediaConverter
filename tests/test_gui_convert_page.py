@@ -54,6 +54,7 @@ class _StubConverter:
         self.gpu_type = ''
         self.gpu_name = ''
         self.cleanup = MagicMock()
+        self.reset_cancellation = MagicMock()
         self.get_default_opts = MagicMock(return_value=ConvertOptions())
         self.build_command = MagicMock(return_value=None)
         self.get_file_summary = MagicMock(return_value={})
@@ -495,15 +496,29 @@ class TestConvertEntry(_ConvertPageTestBase):
         self.assertEqual(warning.call_args[0][2], '无法获取视频时长')
         page._start_convert.assert_not_called()
 
-    def test_compress_falls_back_to_converter_probe(self):
+    def test_compress_defers_while_info_probe_running(self):
+        """P1 GUI #9：信息未返回时不在 GUI 线程补跑 ffprobe，而是等探测完成后自动继续。"""
         page = self._compress_page(duration=60.0)
         page._file_info = {}
-        self.converter.get_info.return_value = {'duration': 60.0}
+        source = page._current_file
+        info_worker = MagicMock(name='InfoWorker')
+        info_worker.isRunning.return_value = True
+        page._info_worker = info_worker
         page._start_convert = MagicMock()
         page._on_convert()
-        self.converter.get_info.assert_called_once()
+        # 不阻塞、不补跑 ffprobe、不启动转换；记录待办动作
+        self.converter.get_info.assert_not_called()
+        page._start_convert.assert_not_called()
+        self.assertEqual(page._pending_compress_action, 'convert')
+        self.assertTrue(any('正在读取视频信息' in line for line in self.status))
+        # 信息返回后由 UI 线程自动继续（QTimer.singleShot 立即投递）
+        with patch('gui.pages.convert_page.QTimer.singleShot',
+                   side_effect=lambda _ms, fn: fn()):
+            page._on_info_ready(source, {'valid': True, 'duration': 60.0})
+        page._start_convert.assert_called_once()
         opts = page._start_convert.call_args.args[2]
         self.assertEqual(opts.bitrate, f'{target_size_to_bitrate(60.0, 10)}k')
+        self.assertEqual(page._pending_compress_action, '')
 
     def test_compress_min_bitrate_reports_status(self):
         page = self._compress_page(duration=10000.0, target_mb=1)
@@ -597,6 +612,7 @@ class TestConvertWorkerLifecycle(_ConvertPageTestBase):
         worker = self.convert_worker_cls.return_value
         opts = ConvertOptions()
         page._start_convert('in.mp4', 'out.mp4', opts)
+        self.converter.reset_cancellation.assert_called_once()
         self.convert_worker_cls.assert_called_once_with(
             self.converter, 'in.mp4', 'out.mp4', opts)
         worker.log.connect.assert_called_once()

@@ -42,7 +42,7 @@ def _to_pixels(value) -> int:
         return 0
     try:
         number = int(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0
     return max(0, number)
 

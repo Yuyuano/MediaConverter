@@ -4,6 +4,30 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.6（2026-12-23）
+
+### 安全与供应链
+
+- **更新器与下载链**：`SHA256SUMS` 优先并与 API `digest` 交叉核对（不一致 fail-closed）；下载与页面 URL 仅允许 HTTPS + GitHub 域名且重定向逐跳校验；Atom 降级源拒绝 `DOCTYPE/ENTITY` 并限长；下载加 1 GiB / 30 分钟上限、整体时限与取消、随机 `.part` + 流式 SHA256 + `os.replace`；更新脚本改用绝对路径 PowerShell + 系统目录 cwd，`/DIR=` 盘符根引号修正，安装版改主程序 SHA256 变化判成功，等待校验 PID 身份 / 超时 / 关闭取消；便携版解压增加重解析点与 zip 炸弹（条目数 / 体积）防护。
+- **代理与 FFmpeg 抓取**：预览代理目录 0700 + 跨进程按 key 锁 + 随机临时文件原子发布 + 符号链接拒绝；winget 安装补 `--source winget`、绝对路径优先、读线程超时、进程树收尸、取消与产物复核；`fetch_libmpv` 跳过符号链接、解压前成员校验、`--dest` 限制项目内、许可证临时目录重读校验。
+- **打包与发布**：`ci.yml` 增加最小 `permissions`；新增 `requirements.lock`（22 包 / 106 条哈希）并在 CI 使用 `--require-hashes` 安装；appimagetool 固定 1.9.1、type2-runtime 固定 20251108 并校验 SHA256；条件代码签名接通（Windows Inno `SignTool` / macOS 由内到外 `codesign` + 可选 notarytool）；CI 失败不再上传含本机路径的 `history/*`；`main.py` 先装异常钩子再配日志、默认 `INFO`（`MEDIACONVERTER_DEBUG=1` 才 `DEBUG`）、未捕获异常弹窗去重限频；Inno 卸载清理 `{app}\tmp`、ISCC 调用加超时/异常处理、CI 固定 Inno 6.7.1；打包改显式二进制白名单并修 zip-slip 校验；`pack_release.py` 限制 `--dist` 在项目内并原子替换归档；`build.py` 交互确认捕 `EOFError`；冒烟脚本隔离数据根。
+
+### 数据安全与转换稳定性
+
+- **成品保护**：转换输出先写同目录唯一临时名，成功后 `os.replace`；失败 / 取消 / 超时不再破坏既有输出。输出路径允许根、扩展名白名单、输入 `isfile`、并发同输出、输出==输入与硬链接别名检查一起生效。
+- **数据层**：历史 / 设置 / 预设读写加入进程内 + 跨进程文件锁与读改写合并；JSON 存储加 4 MiB / 深度 / 条目上限并拒绝 `NaN`/`Infinity`；`atomic_write_text` 清理 `BaseException` 残留并保留目标权限；只读安装回落改为独占私有临时目录；Windows 长路径 `\\?\` 仅用于数据文件 I/O。
+- **子进程与队列**：批量取消改为按 owner 作用域（不再全局终止其它页面子进程）；`ConversionQueue` 任务 id 单调唯一、去重、重入保护与回调隔离；探测子进程统一登记/回收、stdin DEVNULL、超时 kill+wait、失败负缓存；GPU 检测缓存加锁、WMI 非 JSON 输出用 CSV 解析、FFmpeg 指纹变化向 UI 明确告警；日志/进度去控制字符；初始超时保持线性放宽并新增 12 小时绝对运行上限。
+- **剪辑与导出**：修复文字水印 `%` / 单引号与字幕/水印路径单引号的转义（`expansion=none` + 无引号两级转义，已用真实 FFmpeg 逐像素验证）；循环视频水印补 `shortest=1` 与输出限长，不再无限写盘；`EditModel` / `ConvertOptions` 构造与赋值即清洗；命令构建尺寸取偶/上界与 GPU 家族分派、`use_gpu=False` 回退软件编码；`preview_pipeline` 不再搜索 CWD 并加锁；多段导出校验源文件存在性 / ≤64 段 / 命令行上限；雪碧图与临时字幕异常回收与启动清理。
+
+### GUI / TUI
+
+- **GUI**：快捷键不再绕过禁用按钮杀导出；命令预览与路径等用户文本统一 PlainText；分析结果陈旧守卫；输出目录解析与创建分离；多源 worker 字典管理 + 信息探测并发上限/单飞初始化；关闭、托盘退出与更新前确认运行中任务/未保存序列；背景滑条防抖与壁纸解码上限；压缩路径异步续跑；雪碧图缓存键含 mtime/size；启动清理、winget 取消接线；进度日志块上限/动画复用、时间轴前缀和、设置页后台统计。剪辑页按块拆分为 5 个控制器（`PreviewProxyController` / `CropModeController` / `ExportController` / `PlaybackController` / `SequenceController`），`edit_page.py` 2977 → 约 2260 行并保留兼容层。
+- **TUI**：动态 `Static` 全部 `markup=False`；`InvalidSelectValueError` 兜底；输出目录无效时真实回退源目录；更新包哈希移后台线程、下载可取消/关窗停止、手动下载路径展示成对 SHA256 锚点；`_deliver`/`_busy` 兜底与两段式强制退出；探测/黑边异常回报与陈旧守卫；结果表 500 行 + 过滤去抖；历史/预设/安装询问移出事件循环；模态键拦截、`set_callbacks(owner=)`、ASCII 符号兜底；日志默认 INFO、`MEDIACONVERTER_DEBUG=1` 才 DEBUG；启动清理接线。
+
+### 测试
+
+- 全量 **2456 个用例通过**（`QT_QPA_PLATFORM=offscreen`，skipped=20 为 Windows 无符号链接权限 / POSIX 权限位等），`ruff check .` 通过；新增约 506 项回归用例（按域位于 `tests/test_review_{updater,converter,editor,data,gui,tui,build}.py` 等）。
+
 ## v5.7.5（2026-12-19）
 
 ### 新增

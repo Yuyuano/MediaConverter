@@ -47,6 +47,7 @@ from PyQt6.QtWidgets import (
 
 from core.constants import VIDEO_EXTS
 from gui import design as D
+from gui.helpers import escape_rich_text
 from gui.widgets.card import Card
 from gui.widgets.responsive import ElidedLabel, ResponsiveGrid
 
@@ -150,7 +151,8 @@ def _item_tooltip(data: dict) -> str:
     """条目悬停提示：完整文件名 + 绝对路径 + 完整信息行（不受省略影响）。"""
     path = str(data.get('path') or '')
     name = str(data.get('name') or '') or os.path.basename(path)
-    lines = [line for line in (name, path) if line]
+    # tooltip 默认按富文本解析：文件名 / 路径是用户可控文本，先转义
+    lines = [escape_rich_text(line) for line in (name, path) if line]
     lines.append(_status_text(data))
     if data.get('valid') is False:
         lines.append("无法读取视频信息（可尝试重新添加）")

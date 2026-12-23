@@ -73,6 +73,8 @@ class FakeConverter:
         self.callbacks = {}
         self.cleaned = 0
         self.convert_calls = 0
+        self.reset_calls = 0
+        self.reset_owners = []
 
     def init(self):
         """假装探测到 FFmpeg"""
@@ -82,13 +84,18 @@ class FakeConverter:
         """记录界面回调（worker 会调用）"""
         self.callbacks = kwargs
 
-    def reset_callbacks(self):
-        """清空界面回调"""
+    def reset_callbacks(self, owner=None):
+        """清空界面回调（记录 owner 供 worker 代际防护用例断言）"""
+        self.reset_owners.append(owner)
         self.callbacks = {}
 
     def cleanup(self):
         """假装终止子进程（计数供取消用例断言）"""
         self.cleaned += 1
+
+    def reset_cancellation(self):
+        """假装解除上次取消（由 UI 线程在派发任务前调用；计数供用例断言）"""
+        self.reset_calls += 1
 
     def get_default_opts(self, fmt, media_type='video'):
         """默认转换参数"""

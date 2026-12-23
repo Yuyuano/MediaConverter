@@ -24,7 +24,7 @@ import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
@@ -183,6 +183,9 @@ async def _reset_shared_app(session, profile: str = 'default') -> None:
     app._exit = False
     app._busy = False
     app._cancel_requested = False
+    app._cancelling = False
+    app._shutting_down = False
+    app._force_quit_at = 0.0
     app._mode = None
     app._pending_request = None
     app._batch_total = 0
@@ -190,8 +193,13 @@ async def _reset_shared_app(session, profile: str = 'default') -> None:
     app._batch_queue = None
     app._batch_paused = False
     app._installing_ffmpeg = False
+    app._install_cancel_event.clear()
+    app._install_prompt_pending = False
     app._file_info = {}
     app._last_progress_post.clear()
+    app._pending_progress.clear()
+    app._pending_events.clear()
+    app._cancel_filter_timer()
     app._notified_versions.clear()
     # 自动检查更新在共享会话里已由模块开头付过一次；用例之间不再触发真实网络
     app._auto_check_started = True
@@ -213,6 +221,8 @@ async def _reset_shared_app(session, profile: str = 'default') -> None:
     filter_input = app.query_one('#filter', Input)
     if filter_input.value:
         filter_input.value = ''
+        app._cancel_filter_timer()
+        app._render_results()
         changed = True
     log = app.query_one('#log', RichLog)
     if log.lines:
@@ -221,6 +231,7 @@ async def _reset_shared_app(session, profile: str = 'default') -> None:
     session.converter.history = session.history
     session.converter.cleaned = 0
     session.converter.convert_calls = 0
+    session.converter.reset_calls = 0
     if app._rows or app.query_one('#results', DataTable).rows:
         app._load_history_rows()
         changed = True
@@ -571,6 +582,51 @@ class TestTuiFlows(_TuiCase):
                 self.assertIsNone(app._mode)
                 self.assertIsNone(app._pending_request)
                 self.assertGreaterEqual(len(app.query_one('#results', DataTable).rows), 1)
+
+    async def test_start_convert_resets_cancellation_before_dispatch(self):
+        """取消授权必须在 UI 线程、派发 worker 之前完成（P0-2）。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, converter):
+                app.query_one('#input-file', Input).value = str(source)
+                seen = {}
+
+                def fake_run(_converter, _request, _events=None):
+                    seen['reset_calls'] = converter.reset_calls
+                    return True
+
+                with patch('tui.app.run_conversion', side_effect=fake_run):
+                    app.action_convert()
+                    await wait_until(pilot, lambda: 'reset_calls' in seen and not app._busy)
+                self.assertGreaterEqual(seen['reset_calls'], 1)
+
+    async def test_batch_start_resets_cancellation_before_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'a.mp4'
+            source.write_bytes(b'')
+            async with _app() as (app, pilot, converter):
+                seen = {}
+
+                def fake_batch(_converter, _requests, _events=None, **_kwargs):
+                    seen['reset_calls'] = converter.reset_calls
+                    return (1, 1)
+
+                with patch('tui.app.run_batch', side_effect=fake_batch):
+                    app._on_batch_text(str(source))
+                    await wait_until(pilot, lambda: 'reset_calls' in seen and not app._busy)
+                self.assertGreaterEqual(seen['reset_calls'], 1)
+
+    async def test_batch_queue_cancelled_when_cancel_precedes_queue_ready(self):
+        """队列创建前已按取消：回填队列时必须补取消，不能继续提交任务。"""
+        async with _app() as (app, pilot, _converter):
+            app._mode = 'batch'
+            app._cancel_requested = True
+            queue = MagicMock()
+            queue.is_paused.return_value = True
+            app._set_batch_queue(queue)
+            queue.cancel.assert_called_once()
+            self.assertFalse(app._batch_paused)
 
     async def test_convert_requires_existing_input(self):
         async with _app() as (app, pilot, _converter):
@@ -1134,19 +1190,24 @@ class TestTuiNewFeatures(_TuiCase):
                      'rate_control': 'vbr', 'lookahead': 12},
                     output_format='mp4')
                 async with _app() as (app, pilot, _converter):
-                    app._refresh_presets()
-                    await settle(pilot)
-                    self.assertEqual(app._preset_choices[0]['name'], 'TUI预设')
-                    app.query_one('#quality', Input).value = '40'
-                    app.query_one('#rate-control', Select).value = ''
-                    app._apply_selected_preset()
-                    await settle(pilot)
-                    self.assertEqual(app.query_one('#format', Select).value, 'mp4')
-                    self.assertEqual(app.query_one('#width', Input).value, '1920')
-                    self.assertEqual(app.query_one('#height', Input).value, '1080')
-                    self.assertEqual(app.query_one('#quality', Input).value, '18')
-                    self.assertEqual(app.query_one('#rate-control', Select).value, 'vbr')
-                    self.assertEqual(app.query_one('#lookahead', Input).value, '12')
+                    try:
+                        app._refresh_presets(reload=True)
+                        await settle(pilot)
+                        self.assertEqual(app._preset_choices[0]['name'], 'TUI预设')
+                        app.query_one('#quality', Input).value = '40'
+                        app.query_one('#rate-control', Select).value = ''
+                        app._apply_selected_preset()
+                        await settle(pilot)
+                        self.assertEqual(app.query_one('#format', Select).value, 'mp4')
+                        self.assertEqual(app.query_one('#width', Input).value, '1920')
+                        self.assertEqual(app.query_one('#height', Input).value, '1080')
+                        self.assertEqual(app.query_one('#quality', Input).value, '18')
+                        self.assertEqual(app.query_one('#rate-control', Select).value, 'vbr')
+                        self.assertEqual(app.query_one('#lookahead', Input).value, '12')
+                    finally:
+                        # 清掉用例注入的临时预设，避免污染共享会话后续用例
+                        app._all_presets = []
+                        app._refresh_presets()
 
     async def test_gpu_advanced_fields_present(self):
         async with _app() as (app, pilot, _converter):
@@ -1159,4 +1220,3 @@ class TestTuiNewFeatures(_TuiCase):
 
 if __name__ == '__main__':
     unittest.main()
-

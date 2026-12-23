@@ -24,6 +24,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import asynccontextmanager
@@ -39,6 +40,7 @@ from textual.widgets import Button, Static  # noqa: E402
 from core import platform_compat as pc  # noqa: E402
 from core import updater  # noqa: E402
 from core.constants import APP_REPO_URL, APP_VERSION  # noqa: E402
+from tui import modals_update  # noqa: E402
 from tui.app import AboutModal, MediaConverterTUI, UpdateModal  # noqa: E402
 from tui.i18n import configure_language, reset_language  # noqa: E402
 from platform_fixtures import windows_platform  # noqa: E402
@@ -161,7 +163,10 @@ def _release(version='9.9.9', assets=True):
     if assets:
         asset_list = [{
             'name': f'MediaConverterTUI-v{version}-full.zip',
-            'browser_download_url': f'https://example.com/MediaConverterTUI-v{version}-full.zip',
+            # lead 授权的跨域夹具更新：updater 现对 API 返回的 URL 做 GitHub 主机白名单
+            'browser_download_url': (
+                f'https://github.com/Yuyuano/MediaConverter/releases/download/'
+                f'v{version}/MediaConverterTUI-v{version}-full.zip'),
             'size': 2048,
             'content_type': 'application/zip',
         }]
@@ -792,6 +797,337 @@ class TestUpdatePlatformFallback(_UpdateCase):
                 self.assertFalse(download.called)
                 self.assertFalse(apply_mock.called)
                 self.assertFalse(quit_mock.called)
+
+
+class TestUpdateReviewFixes(_UpdateCase):
+    """审查修复回归：后台哈希 / 可取消下载 / 错误文案 / 远程文本 markup"""
+
+    async def test_existing_package_hash_check_runs_off_ui_thread(self):
+        """复用缓存包前的整文件 SHA256 必须在后台线程计算（P1 TUI #4）"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=True)
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
+        package.write_bytes(b'zip')
+        settings.remember_download('9.9.9', package)
+        seen_threads = []
+        real_sha = updater.file_sha256
+
+        def recording_sha(path, *args, **kwargs):
+            seen_threads.append(threading.get_ident())
+            return real_sha(path, *args, **kwargs)
+
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                with patch('core.updater.file_sha256', side_effect=recording_sha):
+                    app.push_screen(modal)
+                    await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+                    ready = await wait_until(pilot, lambda: modal._package_path is not None)
+                self.assertTrue(ready)
+                self.assertEqual(modal._package_path, package)
+                self.assertTrue(seen_threads, '复用缓存前应重算整文件 SHA256')
+                self.assertTrue(
+                    all(tid != app._thread_id for tid in seen_threads),
+                    '缓存包 SHA256 不能在 UI 线程计算',
+                )
+
+    async def test_downloaded_package_hash_recorded_off_ui_thread(self):
+        """下载完成后的 SHA256 在下载线程计算，UI 线程只落盘记录（P1 TUI #4）"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=False)
+        package = self.tmp / 'MediaConverterTUI-v9.9.9-full.zip'
+        package.write_bytes(b'zip')
+        seen_threads = []
+        real_sha = updater.file_sha256
+
+        def recording_sha(path, *args, **kwargs):
+            seen_threads.append(threading.get_ident())
+            return real_sha(path, *args, **kwargs)
+
+        def fake_download(asset, dest_dir=None, timeout=90.0, progress=None, cancel=None,
+                          assets=None, expected_sha256=None):
+            return package
+
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                app.push_screen(modal)
+                await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+                with patch('core.updater.download_update', side_effect=fake_download), \
+                        patch('core.updater.apply_update') as apply_mock, \
+                        patch.object(app, 'exit'), \
+                        patch('core.updater.file_sha256', side_effect=recording_sha):
+                    await _press_button(modal, '#update-apply')
+                    self.assertTrue(await wait_until(pilot, lambda: apply_mock.called))
+                self.assertTrue(seen_threads, '下载完成后应计算整文件 SHA256')
+                self.assertTrue(
+                    all(tid != app._thread_id for tid in seen_threads),
+                    '下载包 SHA256 不能在 UI 线程计算',
+                )
+                self.assertEqual(settings.downloaded_sha256, real_sha(package))
+
+    async def test_download_cancel_button_stops_download_and_keeps_modal(self):
+        """下载中「下次再说」变成「取消下载」：置位 cancel 事件并保留弹窗（P1 TUI #5）"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=False)
+        started = threading.Event()
+        cancel_seen = threading.Event()
+
+        def fake_download(asset, dest_dir=None, timeout=90.0, progress=None, cancel=None,
+                          assets=None, expected_sha256=None):
+            started.set()
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if cancel is not None and cancel.is_set():
+                    cancel_seen.set()
+                    raise updater.UpdateCancelled()
+                time.sleep(0.01)
+            raise AssertionError('download was not cancelled')
+
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                with patch('core.updater.download_update', side_effect=fake_download) as download:
+                    app.push_screen(modal)
+                    await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+                    await _press_button(modal, '#update-apply')
+                    self.assertTrue(await wait_until(pilot, started.is_set))
+                    self.assertTrue(await wait_until(
+                        pilot,
+                        lambda: str(modal.query_one('#update-later', Button).label) == '取消下载'))
+                    self.assertTrue(modal._downloading)
+                    await _press_button(modal, '#update-later')
+                    self.assertTrue(await wait_until(pilot, cancel_seen.is_set))
+                    self.assertTrue(await wait_until(pilot, lambda: not modal._downloading))
+                    self.assertIsInstance(app.screen, UpdateModal, '取消下载后弹窗应保留')
+                    status = str(modal.query_one('#update-package', Static).content)
+                    self.assertIn('已取消', status)
+                    self.assertEqual(
+                        str(modal.query_one('#update-later', Button).label), '下次再说')
+                    cancel_event = download.call_args.kwargs.get('cancel')
+                    self.assertIsNotNone(cancel_event, 'download_update 必须收到 cancel 事件')
+                await pilot.press('escape')
+                await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
+
+    async def test_escape_while_downloading_cancels_and_closes(self):
+        """下载中按 Esc 关闭弹窗：取消事件置位，下载线程停止写 tmp/updates（P1 TUI #5）"""
+        settings = _settings(self.tmp, auto_check=False, auto_download=True)
+        started = threading.Event()
+        cancel_seen = threading.Event()
+
+        def fake_download(asset, dest_dir=None, timeout=90.0, progress=None, cancel=None,
+                          assets=None, expected_sha256=None):
+            started.set()
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                if cancel is not None and cancel.is_set():
+                    cancel_seen.set()
+                    raise updater.UpdateCancelled()
+                time.sleep(0.01)
+            raise AssertionError('download was not cancelled')
+
+        with windows_platform():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(_update_result(), settings, _portable_build(self.tmp))
+                with patch('core.updater.download_update', side_effect=fake_download), \
+                        patch.object(app, 'exit') as quit_mock, \
+                        patch('core.updater.file_sha256') as sha_mock:
+                    app.push_screen(modal)
+                    await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+                    self.assertTrue(await wait_until(pilot, started.is_set))
+                    await pilot.press('escape')
+                    await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
+                    self.assertTrue(await wait_until(pilot, cancel_seen.is_set))
+                    self.assertTrue(await wait_until(pilot, lambda: not modal._downloading))
+                self.assertFalse(quit_mock.called, '关闭弹窗不应退出 App')
+                self.assertFalse(sha_mock.called, '已取消的下载不应计算哈希')
+                self.assertEqual(settings.downloaded_version, '')
+
+    async def test_check_exception_error_text_not_empty(self):
+        """检查更新异常不能显示光秃秃的「检查失败：」（P2 TUI #14）"""
+        settings = _settings(self.tmp, auto_check=False)
+        async with _app(settings) as (app, pilot):
+            await _open_about(pilot, app)
+            modal = app.screen
+            with patch('core.updater.check_for_update', side_effect=RuntimeError('boom')):
+                clicked = await _click_check(pilot, modal)
+                ready = await wait_until(pilot, lambda: '检查失败' in _about_status(modal))
+            self.assertTrue(clicked)
+            self.assertTrue(ready)
+            status = _about_status(modal)
+            self.assertNotEqual(status.strip(), '检查失败：')
+            self.assertIn('异常', status)
+            self.assertTrue(modal._result is not None and modal._result.error)
+
+    async def test_check_failure_with_empty_error_uses_fallback(self):
+        """历史/异常结果 error 为空时回退到「未知错误」而不是空白"""
+        settings = _settings(self.tmp, auto_check=False)
+        async with _app(settings) as (app, pilot):
+            await _open_about(pilot, app)
+            modal = app.screen
+            modal._result = updater.UpdateCheckResult(False, APP_VERSION, error='')
+            modal._refresh_update_status()
+            await settle(pilot)
+            status = _about_status(modal)
+            self.assertIn('检查失败', status)
+            self.assertIn('未知错误', status)
+
+    async def test_release_notes_with_markup_brackets_render_literally(self):
+        """Release notes 里的 [FIX]/[#123]/[bold] 不能当 Textual markup 解析（P1 TUI #1）"""
+        settings = _settings(self.tmp, auto_check=False)
+        notes = '## v9.9.9\n- [FIX] 修复问题\n- [#123] 合并请求\n- [bold]不是粗体[/bold]'
+        release = updater.parse_release({
+            'tag_name': 'v9.9.9',
+            'name': 'MediaConverter v9.9.9',
+            'body': notes,
+            'html_url': 'https://github.com/Yuyuano/MediaConverter/releases/tag/v9.9.9',
+            'published_at': '2026-12-06T10:00:00Z',
+            'assets': [],
+        })
+        result = updater.UpdateCheckResult(True, APP_VERSION, latest=release)
+        async with _app(settings) as (app, pilot):
+            modal = UpdateModal(result, settings, _source_build(self.tmp))
+            app.push_screen(modal)
+            await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+            content = str(modal.query_one('#update-notes', Static).content)
+            self.assertIn('[FIX]', content)
+            self.assertIn('[#123]', content)
+            self.assertIn('[bold]', content)
+            await pilot.press('escape')
+            await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
+
+
+class TestManualChecksumHint(_UpdateCase):
+    """手动下载路径展示成对 SHA256 锚点（P2 更新器 #23 TUI 侧）"""
+
+    @staticmethod
+    def _asset(name: str, digest: str = '') -> dict:
+        payload = {
+            'name': name,
+            'browser_download_url': (
+                f'https://github.com/Yuyuano/MediaConverter/releases/download/'
+                f'v9.9.9/{name}'),
+            'size': 2048,
+        }
+        if digest:
+            payload['digest'] = digest
+        return payload
+
+    @staticmethod
+    def _result_with_assets(assets) -> updater.UpdateCheckResult:
+        release = updater.parse_release({
+            'tag_name': 'v9.9.9',
+            'name': 'MediaConverter v9.9.9',
+            'body': 'notes',
+            'html_url': 'https://github.com/Yuyuano/MediaConverter/releases/tag/v9.9.9',
+            'published_at': '2026-12-06T10:00:00Z',
+            'assets': list(assets),
+        })
+        return updater.UpdateCheckResult(True, APP_VERSION, latest=release)
+
+    def test_checksum_hint_lists_asset_digests(self):
+        digest = 'a' * 64
+        result = self._result_with_assets([
+            self._asset('MediaConverterTUI-v9.9.9-full.zip', f'sha256:{digest}'),
+            self._asset('MediaConverterTUI-v9.9.9-slim.zip'),
+        ])
+        text = modals_update._manual_download_checksum_text(result)
+        self.assertIn('手动下载后请核对 SHA256', text)
+        self.assertIn('MediaConverterTUI-v9.9.9-full.zip', text)
+        self.assertIn(digest, text)
+        self.assertNotIn('sha256:', text, '摘要应规范化为 64 位小写 hex')
+        self.assertNotIn('slim.zip', text, '没有 digest 的资产不列出伪造摘要')
+
+    def test_checksum_hint_falls_back_to_sums_asset(self):
+        result = self._result_with_assets([
+            self._asset('MediaConverterTUI-v9.9.9-full.zip'),
+            self._asset('SHA256SUMS.txt'),
+        ])
+        text = modals_update._manual_download_checksum_text(result)
+        self.assertIn('SHA256SUMS.txt', text)
+        self.assertIn(
+            'https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/'
+            'SHA256SUMS.txt', text)
+        self.assertIn('核对 SHA256', text)
+
+    def test_checksum_hint_when_no_digest_or_sums(self):
+        result = self._result_with_assets([
+            self._asset('MediaConverterTUI-v9.9.9-full.zip'),
+        ])
+        text = modals_update._manual_download_checksum_text(result)
+        self.assertIn('未提供 SHA256 校验文件', text)
+        self.assertIn('官方 Release 页面', text)
+
+    def test_checksum_hint_localized_in_english(self):
+        """英文界面使用成对英文文案，不出现中文；三套分支都覆盖"""
+        configure_language('en')
+        digest = 'b' * 64
+        cases = [
+            self._result_with_assets([
+                self._asset('MediaConverterTUI-v9.9.9-full.zip', f'sha256:{digest}'),
+            ]),
+            self._result_with_assets([
+                self._asset('MediaConverterTUI-v9.9.9-full.zip'),
+                self._asset('SHA256SUMS.txt'),
+            ]),
+            self._result_with_assets([self._asset('MediaConverterTUI-v9.9.9-full.zip')]),
+        ]
+        texts = [modals_update._manual_download_checksum_text(item) for item in cases]
+        self.assertIn('Verify the SHA256 after downloading', texts[0])
+        self.assertIn(digest, texts[0])
+        self.assertIn('SHA256SUMS.txt', texts[1])
+        self.assertIn('no SHA256 file', texts[2])
+        for text in texts:
+            self.assertFalse(
+                any('\u4e00' <= ch <= '\u9fff' for ch in text),
+                f'英文界面出现中文: {text!r}',
+            )
+
+    def test_checksum_hint_only_shown_on_manual_paths(self):
+        """自动更新路径不展示手动核对提示；手动路径（非 Windows / 源码 / 浏览器）展示"""
+        settings = _settings(self.tmp, auto_check=False)
+        auto_modal = UpdateModal(
+            _update_result(), settings, _portable_build(self.tmp))
+        with windows_platform():
+            self.assertEqual(auto_modal._manual_checksum_text(), '')
+        with _posix():
+            self.assertNotEqual(auto_modal._manual_checksum_text(), '')
+        browser_modal = UpdateModal(
+            _update_result(),
+            _settings(self.tmp, auto_check=False, browser_on_update=True),
+            _portable_build(self.tmp),
+        )
+        with windows_platform():
+            self.assertNotEqual(browser_modal._manual_checksum_text(), '')
+        source_modal = UpdateModal(
+            _update_result(), settings, _source_build(self.tmp))
+        with windows_platform():
+            self.assertNotEqual(source_modal._manual_checksum_text(), '')
+
+    async def test_posix_modal_renders_checksum_hint_literally(self):
+        """非 Windows 更新窗渲染 SHA256 提示；带 [ ] 的资产名按纯文本显示"""
+        digest = 'c' * 64
+        result = self._result_with_assets([
+            self._asset('MediaConverterTUI-v9.9.9-full[1].zip', f'sha256:{digest}'),
+        ])
+        settings = _settings(self.tmp, auto_check=False)
+        with _posix():
+            async with _app(settings) as (app, pilot):
+                modal = UpdateModal(result, settings, _portable_build(self.tmp))
+                app.push_screen(modal)
+                await _wait_modal(pilot, app, UpdateModal, '#update-apply')
+                ready = await wait_until(
+                    pilot,
+                    lambda: 'SHA256' in str(
+                        modal.query_one('#update-checksum', Static).content),
+                )
+                self.assertTrue(ready, '手动下载路径应展示 SHA256 提示')
+                text = str(modal.query_one('#update-checksum', Static).content)
+                self.assertIn('手动下载后请核对 SHA256', text)
+                self.assertIn('MediaConverterTUI-v9.9.9-full[1].zip', text)
+                self.assertIn(digest, text)
+                # 状态行仍是纯文本（markup=False）：更新包文案不被 [ ] 破坏
+                self.assertIn(
+                    '下载页', str(modal.query_one('#update-package', Static).content))
+                await pilot.press('escape')
+                await wait_until(pilot, lambda: not isinstance(app.screen, UpdateModal))
 
 
 if __name__ == '__main__':

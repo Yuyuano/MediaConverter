@@ -85,9 +85,19 @@ class TestBatchWorker(unittest.TestCase):
         worker = BatchWorker(self.converter, [('a.mp4', 'b.mp4', ConvertOptions())])
         all_done_calls = []
         worker.all_done.connect(lambda sc, t: all_done_calls.append((sc, t)))
-        self.converter.reset_cancellation.side_effect = KeyError('boom')
+        self.converter.set_callbacks.side_effect = KeyError('boom')
         worker.run()
         self.assertEqual(all_done_calls, [(0, 1)])
+
+    def test_workers_do_not_reset_cancellation_in_worker_thread(self):
+        """取消授权由 UI 线程在派发前完成：worker 里 reset 会吞掉用户取消。"""
+        convert_worker = ConvertWorker(
+            self.converter, 'in.mp4', 'out.mp4', ConvertOptions())
+        convert_worker.run()
+        batch_worker = BatchWorker(
+            self.converter, [('a.mp4', 'b.mp4', ConvertOptions())])
+        batch_worker.run()
+        self.converter.reset_cancellation.assert_not_called()
 
 
 class TestCropWorker(unittest.TestCase):

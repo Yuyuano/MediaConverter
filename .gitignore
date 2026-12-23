@@ -60,3 +60,7 @@ Thumbs.db
 
 # WorkBuddy 项目数据（记忆/日志，非源码）
 .workbuddy/
+
+# 工具残留（undefined/.pi 下含本机绝对路径日志，不得提交）
+undefined/
+.pi/

@@ -38,7 +38,8 @@ class OverwriteModal(ModalScreen[str]):
     def compose(self) -> ComposeResult:
         with Vertical(id='overwrite-box'):
             yield Static(t('输出文件已存在', 'Output file already exists'), classes='title')
-            yield Static(self._target, id='overwrite-path')
+            # 路径可能包含 [ ] 等用户字符：禁止 markup，避免 MarkupError 或被吞字
+            yield Static(self._target, id='overwrite-path', markup=False)
             with Horizontal(classes='button-row'):
                 yield Button(t('覆盖', 'Overwrite'), variant='warning', id='overwrite')
                 yield Button(t('自动改名', 'Auto rename'), variant='primary', id='rename')
@@ -68,18 +69,21 @@ class TextPromptModal(ModalScreen[Optional[str]]):
     BINDINGS = [('escape', 'cancel', t('取消', 'Cancel'))]
 
     def __init__(self, title: str, label: str = '',
-                 placeholder: str = '', value: str = ''):
+                 placeholder: str = '', value: str = '',
+                 strip: bool = True):
         super().__init__()
         self._title = title
         self._label = label
         self._placeholder = placeholder
         self._value = value
+        # 预设名去空白；路径保留首尾空格（合法路径可能以空格开头/结尾）
+        self._strip = strip
 
     def compose(self) -> ComposeResult:
         with Vertical(id='prompt-box'):
-            yield Static(self._title, classes='title')
+            yield Static(self._title, classes='title', markup=False)
             if self._label:
-                yield Static(self._label, id='prompt-label')
+                yield Static(self._label, id='prompt-label', markup=False)
             yield Input(value=self._value, placeholder=self._placeholder,
                         id='prompt-input')
             with Horizontal(classes='button-row'):
@@ -90,7 +94,9 @@ class TextPromptModal(ModalScreen[Optional[str]]):
         self.query_one('#prompt-input', Input).focus()
 
     def _submit(self) -> None:
-        text = self.query_one('#prompt-input', Input).value.strip()
+        text = self.query_one('#prompt-input', Input).value
+        if self._strip:
+            text = text.strip()
         self.dismiss(text or None)
 
     def action_cancel(self) -> None:
@@ -193,7 +199,8 @@ class CommandModal(ModalScreen[None]):
         with Vertical(id='cmd-box'):
             yield Static(t('FFmpeg 命令预览', 'FFmpeg command preview'), classes='title')
             with VerticalScroll(id='cmd-scroll'):
-                yield Static(self._command_text, id='cmd-text')
+                # 命令里含用户路径 / filter 参数（如 [hevc @ 0x…]）：禁止 markup
+                yield Static(self._command_text, id='cmd-text', markup=False)
             with Horizontal(classes='button-row'):
                 yield Button(t('关闭', 'Close'), id='close')
 
@@ -204,3 +211,43 @@ class CommandModal(ModalScreen[None]):
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """任意按钮关闭"""
         self.dismiss(None)
+
+
+class ConfirmModal(ModalScreen[bool]):
+    """通用确认弹窗（覆盖已有文件等破坏性操作前确认）"""
+
+    CSS = """
+    ConfirmModal { align: center middle; }
+    #confirm-box { width: 72; height: auto; padding: 1 2;
+                   border: round $warning; background: $surface; }
+    #confirm-box .title { text-style: bold; }
+    #confirm-message { color: $text-muted; margin: 1 0; }
+    .button-row { height: auto; align-horizontal: center; margin-top: 1; }
+    .button-row Button { margin: 0 1; }
+    """
+    BINDINGS = [('escape', 'cancel', t('取消', 'Cancel'))]
+
+    def __init__(self, title: str, message: str, confirm_label: str = ''):
+        super().__init__()
+        self._title = title
+        self._message = message
+        self._confirm_label = confirm_label
+
+    def compose(self) -> ComposeResult:
+        with Vertical(id='confirm-box'):
+            yield Static(self._title, classes='title', markup=False)
+            yield Static(self._message, id='confirm-message', markup=False)
+            with Horizontal(classes='button-row'):
+                yield Button(
+                    self._confirm_label or t('确认', 'Confirm'),
+                    variant='warning', id='confirm-ok',
+                )
+                yield Button(t('取消', 'Cancel'), id='confirm-cancel')
+
+    def action_cancel(self) -> None:
+        """Esc 视为取消"""
+        self.dismiss(False)
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        """确认 → True；取消 → False"""
+        self.dismiss(event.button.id == 'confirm-ok')

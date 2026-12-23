@@ -3,11 +3,12 @@ from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QFileDialog, QMessageBox, QFrame, QFormLayout
 )
-from PyQt6.QtCore import Qt
-from PyQt6.QtGui import QPixmap
+from PyQt6.QtCore import QSize, Qt
+from PyQt6.QtGui import QImageReader, QPixmap
 from pathlib import Path
 
 from gui import design as D
+from gui.helpers import escape_rich_text
 from gui.workers.thumbnail_worker import ThumbnailWorker
 from gui.workers.info_worker import InfoWorker
 
@@ -84,6 +85,8 @@ class InfoDialog(QDialog):
         lbl.setObjectName("dialogHint")
         val = QLabel(value)
         val.setObjectName("dialogValue")
+        # 文件名等来自文件的文本按纯文本显示，避免 AutoText 解析 <...>
+        val.setTextFormat(Qt.TextFormat.PlainText)
         self.form_layout.addRow(lbl, val)
 
     def _load_info(self):
@@ -136,7 +139,7 @@ class InfoDialog(QDialog):
             worker = getattr(self, attr, None)
             self._shutdown_worker(worker, attr.lstrip('_'))
             setattr(self, attr, None)
-        event.accept()
+        super().closeEvent(event)
 
     def _shutdown_worker(self, worker, name: str):
         if worker is None:
@@ -160,7 +163,23 @@ class InfoDialog(QDialog):
             pass
 
     def _on_thumb_ready(self, thumb_path: str):
-        pixmap = QPixmap(thumb_path)
+        # 解码即缩放：缩略图源文件是全分辨率截帧，直接 QPixmap(path) 会把整张
+        # 4K/8K 图解码进内存再缩到 210×130（P2 GUI #6）。QImageReader 在解码
+        # 阶段按 2× 显示尺寸缩小，内存与耗时都随之下降。
+        pixmap = QPixmap()
+        reader = QImageReader(thumb_path)
+        size = reader.size()
+        if size.isValid() and size.width() > 0 and size.height() > 0:
+            scale = min(420.0 / size.width(), 260.0 / size.height(), 1.0)
+            if scale < 1.0:
+                reader.setScaledSize(QSize(
+                    max(1, int(round(size.width() * scale))),
+                    max(1, int(round(size.height() * scale)))))
+        image = reader.read()
+        # 释放 QImageReader 持有的文件句柄：Windows 下句柄未关时 unlink 会失败
+        reader = None
+        if not image.isNull():
+            pixmap = QPixmap.fromImage(image)
         if not pixmap.isNull():
             self.thumb_label.setPixmap(pixmap.scaled(
                 210, 130, Qt.AspectRatioMode.KeepAspectRatio,
@@ -180,6 +199,7 @@ class InfoDialog(QDialog):
         )
         if path:
             if self._converter.export_file_info(self._filepath, path, fmt):
-                QMessageBox.information(self, "完成", f"信息已导出到:\n{path}")
+                QMessageBox.information(
+                    self, "完成", escape_rich_text(f"信息已导出到:\n{path}"))
             else:
                 QMessageBox.warning(self, "失败", "导出失败")

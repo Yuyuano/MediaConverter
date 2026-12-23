@@ -16,12 +16,15 @@
 尺寸按规格固定（``gui/design.py`` 本轮不在改动范围）。
 """
 import logging
+import shutil
+from pathlib import Path
 from typing import Optional, Tuple
 
 from PyQt6.QtGui import QPixmap
 from PyQt6.QtWidgets import QDialog, QMessageBox, QVBoxLayout
 
 from gui import design as D
+from core.paths import tmp_dir
 from gui.widgets.crop_overlay import CropOverlay
 from gui.workers.edit_workers import FrameGrabWorker
 
@@ -71,6 +74,9 @@ class CropDialog(QDialog):
         self._crop = _normalize_crop(crop)
         self._position = float(position or 0.0)
         self._worker = None
+        self._frame_path = ''
+        #: 本对话框独占的截帧临时目录（关闭 / 取消时整目录清理）
+        self._frame_dir = tmp_dir() / 'crop' / f'dialog-{id(self):x}'
         self._result: Optional[CropBox] = None
         self._init_ui()
         self._load_frame()
@@ -103,6 +109,9 @@ class CropDialog(QDialog):
         self.overlay.set_busy("正在截取当前画面…")
         self.overlay.btn_apply.setEnabled(False)
         worker = FrameGrabWorker(self._converter, self._source, self._position)
+        setter = getattr(worker, 'set_output_dir', None)
+        if callable(setter):
+            setter(self._frame_dir)
         worker.frame_ready.connect(self._on_frame_ready)
         worker.finished.connect(worker.deleteLater)
         worker.finished.connect(lambda w=worker: self._forget_worker(w))
@@ -111,14 +120,37 @@ class CropDialog(QDialog):
 
     def _on_frame_ready(self, source: str, path: str):
         """截帧结果 → 覆盖层；失败（空路径 / 与当前源不符）走中文提示。"""
-        if source != self._source:
-            return
-        pixmap = QPixmap(path) if path else QPixmap()
-        if pixmap.isNull():
-            self._frame_failed("截取视频画面失败，框选裁剪不可用")
-            return
-        self.overlay.set_frame(pixmap, self._crop)
-        self.overlay.btn_apply.setEnabled(True)
+        self._frame_path = path or ''
+        try:
+            if source != self._source:
+                return
+            pixmap = QPixmap(path) if path else QPixmap()
+            if pixmap.isNull():
+                self._frame_failed("截取视频画面失败，框选裁剪不可用")
+                return
+            self.overlay.set_frame(pixmap, self._crop)
+            self.overlay.btn_apply.setEnabled(True)
+        finally:
+            # 截帧是 tmp/crop/ 下的唯一临时文件：已加载进像素图后立即删除
+            self._cleanup_frame()
+
+    def _cleanup_frame(self):
+        """删除本对话框的截帧临时文件（关闭 / 加载后 / 截帧失败都清理）。"""
+        path = self._frame_path
+        self._frame_path = ''
+        if path:
+            try:
+                Path(path).unlink(missing_ok=True)
+            except OSError as exc:
+                logger.debug("删除框选截帧临时文件失败（%s）: %s", path, exc)
+
+    def _cleanup_frame_dir(self):
+        """删除本对话框的截帧临时目录（含未送达的截帧文件）。"""
+        self._cleanup_frame()
+        try:
+            shutil.rmtree(self._frame_dir, ignore_errors=True)
+        except OSError as exc:
+            logger.debug("清理框选截帧目录失败（%s）: %s", self._frame_dir, exc)
 
     def _frame_failed(self, message: str):
         logger.warning("框选裁剪取帧失败（%s）: %s", self._source, message)
@@ -133,6 +165,7 @@ class CropDialog(QDialog):
 
     def _shutdown_worker(self):
         """断开信号并请求取消截帧；超时未退出转后台等待（绝不 terminate）。"""
+        self._cleanup_frame_dir()
         worker = self._worker
         self._worker = None
         if worker is None:

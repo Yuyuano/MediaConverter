@@ -27,8 +27,12 @@ usage() {
 环境变量:
   APPIMAGETOOL          appimagetool 可执行文件路径（默认在 PATH 中查找）
   APPIMAGETOOL_EXTRACT  设为 1 时给 appimagetool 加 --appimage-extract-and-run
-  APP_VERSION           包名里的版本号（默认从 core/constants.py 读取）
+  APPIMAGETOOL_RUNTIME  固定版本的 type2-runtime 文件路径；传入后 appimagetool
+                        使用 --runtime-file 内嵌指定 runtime，不再联网下载 latest
   ARCH                  目标架构（默认 uname -m，如 x86_64 / aarch64）
+
+版本号唯一来源是 core/constants.py，不支持环境变量覆盖
+（避免产出与 tag 不一致的资产名）。
 EOF
 }
 
@@ -145,9 +149,21 @@ OUT_NAME="${PRODUCT}-v${VERSION}-${ARCH}.AppImage"
 OUT_PATH="$OUT_DIR/$OUT_NAME"
 
 echo "[*] 运行 appimagetool（ARCH=${ARCH}）"
-ARCH="$ARCH" "$APPIMAGETOOL" \
-    ${APPIMAGETOOL_EXTRACT:+--appimage-extract-and-run} \
-    "$APPDIR" "$OUT_PATH"
+# appimagetool 1.9.x 默认会在构建时从 type2-runtime 的 latest release 下载 runtime
+# （与工具本体一样属于可变上游）。CI 通过 APPIMAGETOOL_RUNTIME 传入已校验 SHA256
+# 的固定 runtime，并用 --runtime-file 内嵌，避免构建期再拉取未校验的 latest。
+APPIMAGETOOL_ARGS=()
+if [ -n "${APPIMAGETOOL_EXTRACT:-}" ]; then
+    APPIMAGETOOL_ARGS+=(--appimage-extract-and-run)
+fi
+if [ -n "${APPIMAGETOOL_RUNTIME:-}" ]; then
+    if [ ! -f "$APPIMAGETOOL_RUNTIME" ]; then
+        echo "[!] APPIMAGETOOL_RUNTIME 指向的文件不存在: $APPIMAGETOOL_RUNTIME" >&2
+        exit 1
+    fi
+    APPIMAGETOOL_ARGS+=(--runtime-file "$APPIMAGETOOL_RUNTIME")
+fi
+ARCH="$ARCH" "$APPIMAGETOOL" "${APPIMAGETOOL_ARGS[@]}" "$APPDIR" "$OUT_PATH"
 
 if [ ! -f "$OUT_PATH" ]; then
     echo "[!] appimagetool 未生成 $OUT_PATH" >&2

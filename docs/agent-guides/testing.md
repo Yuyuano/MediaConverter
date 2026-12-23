@@ -21,12 +21,13 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 | `test_updater.py` | 版本比较、资产选择、下载、**SHA256 校验（fail-closed / 缓存复核 / zip-slip）**、更新器脚本、非 Windows 降级 |
 | `test_paths.py` / `test_platform_compat.py` | 只读安装回落、兼容层 API 与三平台分支 |
 | `test_gui_platform.py` / `test_param_panel.py` / `test_form_helpers.py` / `test_options_builder.py` / `test_gui_no_flash_windows.py` / `test_gui_update_dialogs.py` / `test_workers.py` / `test_anim.py` / `test_winui_spec.py` / `test_gui_menu_style.py` / `test_app_settings.py` / `test_gui_install_worker.py` | GUI 控件、通用表单件、格式基线合并、平台行为、闪窗回归、更新对话框、worker、动效规范、菜单样式、托盘偏好 |
-| `test_gui_main_window.py` / `test_gui_convert_page.py` | 主窗口装配（折叠 / 响应式 / GPU 徽章 / 更新与安装流程 / 快捷键 / 回放 / 关闭清理 / 设置页入口与偏好应用）与转换页行为（格式联动 / 参数合并 / 预览 / 开始与取消 / 批量入口 / 默认输出目录），全部 offscreen + 替身化外部依赖 |
-| `test_gui_edit_page.py` / `test_edit_model.py` / `test_export_plan.py` / `test_analysis.py` / `test_preview_pipeline.py` / `test_preview_quality.py` / `test_preview_stage.py` / `test_proxy.py` / `test_sprites.py` / `test_timeline.py` / `test_edit_workers_extra.py` / `test_responsive.py` / `test_settings_page.py` | 视频剪辑：EditModel / 高级导出编排 / 分析解析 / libmpv 降级 + 画质档位 / 预览舞台比例（黑边回归）/ 720p 代理命令与缓存 + `ProxyWorker` / 雪碧图（关键帧采样 `TestKeyframeSampling`、`SpriteIndex.times`）/ 时间轴 Filmstrip（`TestTimelineFilmstrip` / `TestTimelineSequence`）/ 响应式布局（`TestResponsiveLayout`）/ 多段页面行为（`TestMultiClip`）/ 智能代理选择与裁剪坐标换算（`TestPreviewQualityProxy`）；预览与 libmpv 全部 mock 或走降级，不需要真实运行库 |
+| `test_gui_main_window.py` / `test_gui_convert_page.py` | 主窗口装配（折叠 / 响应式 / GPU 徽章 / 更新与安装流程 / 快捷键 / 回放 / 关闭清理与退出确认 / 启动清理 / 设置页入口与偏好应用）与转换页行为（格式联动 / 参数合并 / 预览 / 开始与取消 / 批量入口 / 默认输出目录 / 压缩异步续跑），全部 offscreen + 替身化外部依赖 |
+| `test_gui_edit_page.py` / `test_edit_model.py` / `test_export_plan.py` / `test_analysis.py` / `test_preview_pipeline.py` / `test_preview_quality.py` / `test_preview_stage.py` / `test_proxy.py` / `test_sprites.py` / `test_timeline.py` / `test_edit_workers_extra.py` / `test_responsive.py` / `test_settings_page.py` | 视频剪辑：EditModel / 高级导出编排 / 分析解析 / libmpv 降级 + 画质档位 / 预览舞台比例（黑边回归）/ 720p 代理命令与缓存 + `ProxyWorker` / 雪碧图（关键帧采样 `TestKeyframeSampling`、`SpriteIndex.times`）/ 时间轴 Filmstrip（`TestTimelineFilmstrip` / `TestTimelineSequence`）/ 响应式布局（`TestResponsiveLayout`）/ 多段页面行为（`TestMultiClip`）/ 智能代理选择与裁剪坐标换算（`TestPreviewQualityProxy`）；预览与 libmpv 全部 mock 或走降级，不需要真实运行库。**注意**：`edit_page` 的 5 个控制器在 `gui/pages/edit_controllers*.py`，页面级 patch 目标（`QMessageBox` / builder / worker / `QFileDialog` / `pc`）仍保留在 `edit_page` 经 `_page_module()` 命中；`settings_page` 背景滑条需先 `_flush_background_change()` 再断言落盘；`test_gui_main_window` 的批量和运行态用例需在结束前复位运行态（避免 tearDown 关窗弹出确认） |
 | `test_media_pool.py` / `test_sequence.py` / `test_sequence_export.py` | 视频池（去重 / 两行条目 / MIME 拖拽 / 空状态 / 宽度约束）、多段序列模型（`locate` 段边界归后一段、增删移、校验）、多段导出命令形状（逐段 `-ss`/`-t`、`concat`、无音轨补 `anullsrc`、元数据 / 分段、高级参数忽略、VAAPI 上传） |
 | `test_mpv_smoke_script.py` / `test_review_2026_12_12.py` | `scripts/mpv_smoke.py` 的「无运行库 → SKIP 返回 0」契约；2026-12-12 剪辑实测回归（帧精确导出、滤镜同源等） |
-| `test_tui_app.py` / `test_tui_worker.py` / `test_tui_layers.py` / `test_tui_i18n.py` / `test_tui_update.py` / `test_tui_log_bridge.py` | TUI 分层、线程约束、布局回归、双语文案、更新降级、日志闸门引用计数 |
+| `test_tui_app.py` / `test_tui_worker.py` / `test_tui_layers.py` / `test_tui_i18n.py` / `test_tui_update.py` / `test_tui_log_bridge.py` | TUI 分层、线程约束、布局回归、双语文案、更新降级、日志闸门引用计数；`test_tui_log_bridge.py::TestLogLevel` 锁定默认 INFO / `MEDIACONVERTER_DEBUG=1`，`test_tui_update.py::TestManualChecksumHint` 锁定手动下载 SHA256 锚点；`FakeConverter.reset_callbacks(owner=)` 等共享会话约定见下 |
 | `test_build_ui.py` / `test_fetch_libmpv.py` / `test_pack_release.py` / `test_build_installer.py` | 打包参数（GUI Slim/Full 都内置 libmpv、TUI 不内置、许可证随包）、libmpv 下载脚本（固定 URL/SHA256、7z 解压、失败清理，不联网）、归档命名、Inno 参数、shell 脚本静态契约（AppImage / dmg 的 shebang、`set -euo pipefail`、LF、`${VAR}`、版本号来源）、`.iss`/`.isl` 的 BOM / AppId / 权限 / 语言文件契约 |
+| `test_review_converter.py` / `test_review_data.py` / `test_review_editor.py` / `test_review_updater.py` / `test_review_gui.py` / `test_review_tui.py` / `test_review_build.py` | 2026-12-21 审查报告修复回归（按域拆分，替代把一次性用例塞进既有大文件）：转换执行/探测/队列、数据层/路径、编辑/导出/滤镜转义、更新器/代理/抓取、GUI（55 项）、TUI、构建发布。新增审查修复优先追加到对应 `test_review_<域>.py` |
 | `test_imports.py` | 全模块导入冒烟（结构改动的第一道闸） |
 | `test_e2e_smoke.py` | `scripts/e2e_smoke.py` 的可导入性与"无 FFmpeg 时优雅退出"（真实转换不在 CI 跑） |
 | `test_agents_docs.py` / `test_release_notes.py` | 根 AGENTS.md 行数/章节/链接、Release 说明生成规则（由 `.github/workflows/docs.yml` 在文档变更时必跑） |
@@ -60,10 +61,10 @@ CI 没有 ffmpeg，所以它不进流水线；发版前或换 FFmpeg 大版本�
 | 脚本 | 用途 |
 |---|---|
 | `python scripts/capture_screenshot.py` | 重新生成 README 的 `docs/screenshots/gui-edit.png`；抓**窗口客户区**（不含标题栏 / 边框 / 阴影），避免 Win11 圆角窗口左侧黑边 |
-| `python scripts/verify_features.py` | 设置页截图、2.39:1 预览比例、智能代理「播放中立即切源」真实窗口验证 |
+| `python scripts/verify_features.py` | 设置页截图、2.39:1 预览比例、智能代理「播放中立即切源」真实窗口验证；数据根隔离到 `tmp/inspect/data` |
 | `python scripts/check_flash.py` | 启动闪窗审计：构造 `MainWindow` 时 hook `QWidget.show/setVisible`，列出无父控件被显示的次数（应为 0） |
-| `python scripts/check_convert.py` / `python scripts/check_edit_export.py` | 转换页「编码细节」/ 剪辑页导出设置（码率控制 / lookahead）UI 截图检查 |
-| `python scripts/probe_edit.py` / `python scripts/probe_pool_layout.py` | 参数栏最小宽度 / 视频池省略号布局探针（offscreen） |
+| `python scripts/check_convert.py` / `python scripts/check_edit_export.py` | 转换页「编码细节」/ 剪辑页导出设置（码率控制 / lookahead）UI 截图检查；入口把数据根隔离到 `tmp/inspect/data`，不污染仓库 `history/`、`tmp/` |
+| `python scripts/probe_edit.py --video <样片>` / `python scripts/probe_pool_layout.py` | 参数栏最小宽度 / 视频池省略号布局探针（offscreen）；`probe_edit.py` 用 `--video` 指定素材、字体经 `QFontDatabase.families()` 探测、输出目录自动创建 |
 
 ## 平台夹具（tests/platform_fixtures.py）
 
@@ -148,7 +149,7 @@ TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施
 - 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
   把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
 
-**耗时预算**：全量 `unittest discover tests` 当前 **1700+ 个用例**，Windows 本机约 4–10 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
+**耗时预算**：全量 `unittest discover tests` 当前 **2400+ 个用例**（2026-12-21 审查修复后），Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
 
 ## 跨平台验证（已删除 POSIX 模拟层）
 

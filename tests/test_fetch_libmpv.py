@@ -12,8 +12,10 @@
 
 import contextlib
 import hashlib
+import http.client
 import importlib.util
 import io
+import os
 import re
 import subprocess
 import sys
@@ -106,6 +108,14 @@ class TestConstants(unittest.TestCase):
             with self.assertRaises(fetch.FetchError):
                 fetch._validate_constants()
 
+    def test_validate_constants_rejects_plain_http_url(self):
+        """主包 URL 也必须 HTTPS（与许可证 URL 一致，不给未来改成 http 留门）"""
+        with patch.object(fetch, 'LIBMPV_URL',
+                          'http://sourceforge.net/mpv-dev-x86_64.7z'):
+            with self.assertRaises(fetch.FetchError) as ctx:
+                fetch._validate_constants()
+        self.assertIn('HTTPS', str(ctx.exception))
+
 
 class TestAssetFiltering(unittest.TestCase):
     """只安装 libmpv-2.dll / LICENSE* / README*，README.md 不覆盖项目文档"""
@@ -160,18 +170,54 @@ class TestAssetFiltering(unittest.TestCase):
                 fetch.copy_assets(extract, root / 'libmpv')
             self.assertIn('libmpv-2.dll', str(ctx.exception))
 
+    def test_copy_assets_skips_symlinks(self):
+        """归档里的符号链接（文件 / 目录）不能被跟随复制进发布包"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            extract = self._build_extract_tree(root)
+            outside_file = root / 'outside-secret.txt'
+            outside_file.write_text('secret-outside-content', encoding='utf-8')
+            readme = extract / 'README.md'
+            readme.unlink()
+            try:
+                os.symlink(outside_file, readme)
+            except (OSError, NotImplementedError):
+                self.skipTest('当前环境无法创建符号链接')
+            outside_dir = root / 'outside-dir'
+            outside_dir.mkdir()
+            (outside_dir / 'LICENSE.EXTRA').write_text('secret', encoding='utf-8')
+            try:
+                os.symlink(outside_dir, extract / 'linked', target_is_directory=True)
+            except (OSError, NotImplementedError):
+                pass
+
+            dest = root / 'libmpv'
+            dest.mkdir()
+            copied = fetch.copy_assets(extract, dest)
+
+            self.assertIn('libmpv-2.dll', copied)
+            self.assertNotIn('README.upstream.md', copied, '符号链接文件不能被复制')
+            self.assertFalse((dest / 'README.upstream.md').exists())
+            self.assertNotIn('LICENSE.EXTRA', copied, '符号链接目录不能被遍历')
+            self.assertFalse((dest / 'LICENSE.EXTRA').exists())
+
 
 class TestExtraction(unittest.TestCase):
     """7z / py7zr 依次尝试；错误信息要能指导安装 7-Zip"""
 
     def test_find_7z_uses_shutil_which(self):
-        with patch.object(fetch.shutil, 'which',
-                          side_effect=lambda name: 'C:/tools/7z.exe' if name == '7z' else None):
+        with patch.dict(fetch.os.environ, {
+                'ProgramFiles': '', 'ProgramFiles(x86)': '', 'ProgramW6432': ''},
+                clear=False), \
+                patch.object(fetch.shutil, 'which',
+                             side_effect=lambda name: 'C:/tools/7z.exe' if name == '7z' else None):
             self.assertEqual(fetch.find_7z(), 'C:/tools/7z.exe')
 
     def test_find_7z_returns_none_without_tool(self):
-        with patch.object(fetch.shutil, 'which', return_value=None), \
-                patch.object(fetch.os, 'name', 'posix'):
+        with patch.dict(fetch.os.environ, {
+                'ProgramFiles': '', 'ProgramFiles(x86)': '', 'ProgramW6432': ''},
+                clear=False), \
+                patch.object(fetch.shutil, 'which', return_value=None):
             self.assertIsNone(fetch.find_7z())
 
     def test_find_7z_falls_back_to_program_files(self):
@@ -180,8 +226,20 @@ class TestExtraction(unittest.TestCase):
             candidate.parent.mkdir(parents=True)
             candidate.write_bytes(b'')
             with patch.object(fetch.shutil, 'which', return_value=None), \
-                    patch.object(fetch.os, 'name', 'nt'), \
                     patch.dict(fetch.os.environ, {'ProgramFiles': tmp}, clear=False):
+                self.assertEqual(fetch.find_7z(), str(candidate))
+
+    def test_find_7z_prefers_program_files_over_path(self):
+        """绝对路径优先于 PATH：被污染的 PATH 不能抢在系统 7-Zip 前被执行"""
+        with tempfile.TemporaryDirectory() as tmp:
+            candidate = Path(tmp) / '7-Zip' / '7z.exe'
+            candidate.parent.mkdir(parents=True)
+            candidate.write_bytes(b'')
+            with patch.object(fetch.shutil, 'which',
+                              return_value='C:/evil/7z.exe'), \
+                    patch.dict(fetch.os.environ, {
+                        'ProgramFiles': tmp, 'ProgramFiles(x86)': '',
+                        'ProgramW6432': ''}, clear=False):
                 self.assertEqual(fetch.find_7z(), str(candidate))
 
     def test_extract_archive_uses_fake_7z_output(self):
@@ -195,6 +253,17 @@ class TestExtraction(unittest.TestCase):
 
             def fake_run(command, **_kwargs):
                 calls.append(command)
+                if command[1] == 'l':
+                    listing = (
+                        'Path = mpv-dev-x86_64.7z\n'
+                        'Type = 7z\n'
+                        'Physical Size = 12\n'
+                        '\n'
+                        '----------\n'
+                        'Path = libmpv-2.dll\n'
+                        'Size = 3\n'
+                        'Attributes = A\n')
+                    return subprocess.CompletedProcess(command, 0, listing, '')
                 output_dir = Path(command[3][2:])  # '-o<dir>'
                 output_dir.mkdir(parents=True, exist_ok=True)
                 (output_dir / 'libmpv-2.dll').write_bytes(b'dll')
@@ -205,11 +274,46 @@ class TestExtraction(unittest.TestCase):
                 fetch.extract_archive(archive, target)
 
             self.assertTrue((target / 'libmpv-2.dll').is_file())
-            self.assertEqual(len(calls), 1)
-            self.assertEqual(calls[0][1], 'x')
-            self.assertEqual(calls[0][2], str(archive))
-            self.assertEqual(calls[0][3], f'-o{target}')
-            self.assertIn('-y', calls[0])
+            self.assertEqual(len(calls), 2)
+            # 先列条目做路径校验，再解压
+            self.assertEqual(calls[0][1], 'l')
+            self.assertIn('-slt', calls[0])
+            self.assertEqual(calls[1][1], 'x')
+            self.assertEqual(calls[1][2], str(archive))
+            self.assertEqual(calls[1][3], f'-o{target}')
+            self.assertIn('-y', calls[1])
+
+    def test_extract_archive_rejects_unsafe_member_names(self):
+        """7z 列表里出现 ../ 或绝对路径条目时解压前就拒绝（不依赖 7z 内部策略）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            archive = root / 'evil.7z'
+            archive.write_bytes(b'fake')
+
+            def fake_run(command, **_kwargs):
+                if command[1] == 'l':
+                    listing = (
+                        'Path = evil.7z\nType = 7z\n\n'
+                        'Path = ../outside.dll\nSize = 3\nAttributes = A\n')
+                    return subprocess.CompletedProcess(command, 0, listing, '')
+                raise AssertionError('校验失败后不应再执行解压')
+
+            with patch.object(fetch, 'find_7z', return_value='C:/fake/7z.exe'), \
+                    patch.object(fetch.subprocess, 'run', side_effect=fake_run), \
+                    patch.object(fetch, '_extract_with_py7zr',
+                                 side_effect=fetch.FetchError('未安装 py7zr')):
+                with self.assertRaises(fetch.FetchError) as ctx:
+                    fetch.extract_archive(archive, root / 'extract')
+            self.assertIn('越界', str(ctx.exception))
+
+    def test_validate_member_names(self):
+        fetch.validate_member_names(['libmpv-2.dll', 'include/mpv/client.h',
+                                     'LICENSE.GPL'])
+        for bad in ('/abs/file', 'C:/win/file', 'C:\\win\\file', '../evil',
+                    'sub/../../evil', 'a\x00b', ''):
+            with self.subTest(bad=bad):
+                with self.assertRaises(fetch.FetchError):
+                    fetch.validate_member_names([bad])
 
     def test_extract_archive_falls_back_to_py7zr(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -233,6 +337,8 @@ class TestExtraction(unittest.TestCase):
             archive.write_bytes(b'fake')
 
             def fake_run(command, **_kwargs):
+                if command[1] == 'l':
+                    return subprocess.CompletedProcess(command, 0, 'Path = bad.7z\nType = 7z\n\nPath = a.dll\n', '')
                 return subprocess.CompletedProcess(command, 2, '', 'Unsupported method')
 
             with patch.object(fetch, 'find_7z', return_value='7z'), \
@@ -292,14 +398,72 @@ class TestDownload(unittest.TestCase):
                 fetch.download_file('https://example.com/a.7z', target, show_progress=True)
         self.assertIn('下载进度', out.getvalue())
 
+    def test_download_rejects_oversize_early(self):
+        """超过上限立即中止并删除半成品（Content-Length 或累计字节）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'archive.7z'
+            with patch.object(fetch.urllib.request, 'urlopen',
+                              side_effect=lambda *_a, **_k: _FakeResponse(b'x' * 11)):
+                with self.assertRaises(fetch.FetchError) as ctx:
+                    fetch.download_file(
+                        'https://example.com/a.7z', target, max_bytes=10)
+            self.assertIn('上限', str(ctx.exception))
+            self.assertFalse(target.exists())
+
+    def test_download_rejects_oversize_content_length(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'archive.7z'
+
+            class _HugeHeaders(_FakeResponse):
+                def __init__(self):
+                    super().__init__(b'x')
+                    self.headers = {'Content-Length': '999999999'}
+
+            with patch.object(fetch.urllib.request, 'urlopen',
+                              return_value=_HugeHeaders()):
+                with self.assertRaises(fetch.FetchError) as ctx:
+                    fetch.download_file(
+                        'https://example.com/a.7z', target, max_bytes=10)
+            self.assertIn('超过上限', str(ctx.exception))
+            self.assertFalse(target.exists())
+
+    def test_download_maps_http_exception_to_fetch_error(self):
+        """IncompleteRead（HTTPException 子类）不能逃出 download_file"""
+        class _BrokenResponse:
+            headers = {}
+
+            def read(self, _size=-1):
+                raise http.client.IncompleteRead(b'ab', 10)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / 'archive.7z'
+            with patch.object(fetch.urllib.request, 'urlopen',
+                              return_value=_BrokenResponse()):
+                with self.assertRaises(fetch.FetchError) as ctx:
+                    fetch.download_file('https://example.com/a.7z', target)
+            self.assertIn('下载失败', str(ctx.exception))
+            self.assertFalse(target.exists(), '失败后必须删除半成品')
+
 
 class TestInstallPipeline(unittest.TestCase):
     """install_libmpv：成功安装 + 临时目录清理；失败不留下半成品"""
+
+    def _patch_project_root(self, root: Path) -> None:
+        patcher = patch.object(fetch, 'PROJECT_ROOT', root)
+        patcher.start()
+        self.addCleanup(patcher.stop)
 
     def test_install_success_and_cleanup(self):
         out = io.StringIO()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            self._patch_project_root(root)
             dest = root / 'libmpv'
             dest.mkdir()
             stale = dest / '.libmpv-fetch-stale'
@@ -325,7 +489,10 @@ class TestInstallPipeline(unittest.TestCase):
                 (target / 'libmpv-2.dll').write_bytes(b'dll' * 8)
                 (target / 'include' / 'mpv' / 'client.h').write_bytes(b'header')
 
-            def fake_licenses(dest_dir):
+            license_calls = []
+
+            def fake_licenses(dest_dir, temp_dir=None):
+                license_calls.append(temp_dir)
                 paths = []
                 for name in ('LICENSE.GPL', 'Copyright'):
                     path = Path(dest_dir) / name
@@ -343,6 +510,8 @@ class TestInstallPipeline(unittest.TestCase):
 
             self.assertEqual(mkdtemp_calls[0].get('dir'), str(dest),
                              '临时下载/解压目录必须在 --dest 下（不写用户临时目录）')
+            self.assertEqual(license_calls, [temp_root],
+                             '许可证必须下载到 0700 临时目录，而不是直接写 dest')
             self.assertFalse(temp_root.exists(), '下载压缩包与解压目录必须清理')
             self.assertFalse(stale.exists(), '上次异常退出的临时目录应被清理')
             self.assertTrue((dest / 'libmpv-2.dll').is_file())
@@ -357,6 +526,7 @@ class TestInstallPipeline(unittest.TestCase):
     def test_install_sha256_mismatch_fails_and_cleans_temp(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            self._patch_project_root(root)
             dest = root / 'libmpv'
             temp_root = root / 'fetch-temp'
             temp_root.mkdir()
@@ -377,6 +547,7 @@ class TestInstallPipeline(unittest.TestCase):
     def test_install_without_dll_in_archive_fails(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            self._patch_project_root(root)
             dest = root / 'libmpv'
             temp_root = root / 'fetch-temp'
             temp_root.mkdir()
@@ -401,6 +572,7 @@ class TestInstallPipeline(unittest.TestCase):
     def test_install_rejects_suspiciously_small_dll(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            self._patch_project_root(root)
             dest = root / 'libmpv'
             temp_root = root / 'fetch-temp'
             temp_root.mkdir()
@@ -421,6 +593,60 @@ class TestInstallPipeline(unittest.TestCase):
                     fetch.install_libmpv(dest)
             self.assertIn('大小异常', str(ctx.exception))
             self.assertFalse(temp_root.exists())
+
+    def test_install_rejects_dest_outside_project(self):
+        """--dest 必须位于项目目录内（防脚本被指向任意目录写文件）"""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            project = root / 'project'
+            project.mkdir()
+            self._patch_project_root(project)
+            outside = root / 'outside' / 'libmpv'
+            with self.assertRaises(fetch.FetchError) as ctx:
+                fetch.install_libmpv(outside)
+            self.assertIn('项目目录内', str(ctx.exception))
+            self.assertFalse(outside.exists())
+
+
+class TestLicenseFetching(unittest.TestCase):
+    """fetch_licenses：临时目录下载 + 重读文件校验 + 原子发布"""
+
+    def test_fetch_licenses_verifies_reread_and_publishes(self):
+        payload = b'GPLv2 full text'
+        digest = hashlib.sha256(payload).hexdigest()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / 'libmpv'
+            work = root / 'work'
+            work.mkdir()
+            with patch.object(fetch, 'LICENSE_FILES', (
+                    ('LICENSE.GPL', 'https://raw.githubusercontent.com/x/LICENSE.GPL', digest),)), \
+                    patch.object(fetch.urllib.request, 'urlopen',
+                                 return_value=_FakeResponse(payload)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                fetched = fetch.fetch_licenses(dest, work)
+            self.assertEqual(fetched, [dest / 'LICENSE.GPL'])
+            self.assertEqual((dest / 'LICENSE.GPL').read_bytes(), payload)
+            self.assertEqual(list(dest.glob('*.part')), [], 'dest 里不应留下 .part')
+            self.assertEqual(list(work.glob('*.part')), [], '临时目录应清理 .part')
+
+    def test_fetch_licenses_rejects_hash_mismatch(self):
+        payload = b'GPLv2 full text'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / 'libmpv'
+            work = root / 'work'
+            work.mkdir()
+            with patch.object(fetch, 'LICENSE_FILES', (
+                    ('LICENSE.GPL', 'https://raw.githubusercontent.com/x/LICENSE.GPL', 'f' * 64),)), \
+                    patch.object(fetch.urllib.request, 'urlopen',
+                                 return_value=_FakeResponse(payload)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(fetch.FetchError) as ctx:
+                    fetch.fetch_licenses(dest, work)
+            self.assertIn('SHA256 不匹配', str(ctx.exception))
+            self.assertFalse((dest / 'LICENSE.GPL').exists())
+            self.assertEqual(list(work.glob('*.part')), [])
 
 
 class TestCheckMode(unittest.TestCase):

@@ -29,6 +29,7 @@ import ctypes
 import ctypes.util
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -41,6 +42,11 @@ from .preview_quality import (
 )
 
 logger = logging.getLogger('MediaConverter')
+
+#: 保护 ``ctypes.util.find_library`` 的临时替换。它是**进程级全局状态**：
+#: 多个线程同时走「临时 patch → import mpv → 还原」会互相看到被替换版本，
+#: 甚至提前还原导致另一个线程加载失败，因此必须串行（模块级锁）。
+_MPV_IMPORT_LOCK = threading.Lock()
 
 #: 运行库缺失时给用户的中文说明（GUI 直接展示）
 MISSING_LIBRARY_HINT = (
@@ -74,8 +80,12 @@ def local_libmpv_path() -> Optional[str]:
     """查找程序目录下的 ``libmpv/`` 运行库（源码运行 / 便携版）
 
     查找顺序：环境变量 ``MEDIACONVERTER_MPV_LIB``（文件或目录）→
-    ``program_dir()/libmpv/`` → ``libmpv/``（当前工作目录）。找到返回绝对路径，
-    否则 None。该函数只读文件系统，不改环境变量。
+    ``program_dir()/libmpv/``。找到返回绝对路径，否则 None。该函数只读文件
+    系统，不改环境变量。
+
+    **不搜索当前工作目录（CWD）**：从「下载目录 / 拖拽文件到 exe」启动或
+    在任意目录执行脚本时，CWD 里恰好存在的 ``libmpv*.so*`` / ``libmpv-2.dll``
+    会被直接加载执行，属于不可信路径加载。程序目录与显式环境变量是受控来源。
     """
     candidates = []
     override = os.environ.get('MEDIACONVERTER_MPV_LIB', '').strip()
@@ -85,7 +95,6 @@ def local_libmpv_path() -> Optional[str]:
             return str(path.resolve())
         candidates.append(path)
     candidates.append(program_dir() / 'libmpv')
-    candidates.append(Path.cwd() / 'libmpv')
     names = _libmpv_names()
     for directory in candidates:
         try:
@@ -111,20 +120,24 @@ def _import_mpv_with_dir(library_path: str):
 
     python-mpv 在 import 期用 ``ctypes.util.find_library`` 找 DLL；把程序目录的
     ``libmpv/`` 交给它，避免修改用户 PATH（进程内、import 完成后立即还原）。
+
+    整个 patch → import → 还原过程由模块级 ``_MPV_IMPORT_LOCK`` 串行保护，
+    且 ``finally`` 保证 import 抛异常时也一定还原 ``find_library``。
     """
-    original = ctypes.util.find_library
+    with _MPV_IMPORT_LOCK:
+        original = ctypes.util.find_library
 
-    def _patched(name: str):
-        if 'mpv' in (name or '').lower():
-            return library_path
-        return original(name)
+        def _patched(name: str):
+            if 'mpv' in (name or '').lower():
+                return library_path
+            return original(name)
 
-    ctypes.util.find_library = _patched
-    try:
-        import mpv
-        return mpv
-    finally:
-        ctypes.util.find_library = original
+        ctypes.util.find_library = _patched
+        try:
+            import mpv
+            return mpv
+        finally:
+            ctypes.util.find_library = original
 
 
 def mpv_available() -> bool:
@@ -165,6 +178,10 @@ class PreviewPipeline:
     """把 EditModel 应用到 libmpv 的薄封装（player 可注入，便于单测）"""
 
     def __init__(self, player=None):
+        #: 保护 ``_player`` / 状态字段：mpv 的 ``terminate`` 不可与属性调用并发，
+        #: 而 UI 线程的 ``apply_*`` / 轮询 ``time_pos`` 与切换素材、关闭可能来自
+        #: 不同线程；用可重入锁把「读 _player → 调用 → 写状态」串行化。
+        self._lock = threading.RLock()
         self._player = player
         self._closed = False
         self._vf = ''
@@ -214,12 +231,14 @@ class PreviewPipeline:
 
     @property
     def closed(self) -> bool:
-        return self._closed
+        with self._lock:
+            return self._closed
 
     @property
     def player(self):
         """底层 mpv 对象（测试 / 诊断用；业务代码不要直接操作）"""
-        return self._player
+        with self._lock:
+            return self._player
 
     # ── 播放控制 ────────────────────────────────────────
     def open(self, path: str, start: Optional[float] = None) -> bool:
@@ -242,16 +261,17 @@ class PreviewPipeline:
 
     def close(self):
         """终止 mpv（窗口销毁 / 页面清理时调用，幂等）"""
-        if self._closed:
-            return
-        self._closed = True
-        player, self._player = self._player, None
-        if player is None:
-            return
-        try:
-            player.terminate()
-        except _MPV_ERRORS as exc:
-            logger.debug("关闭 mpv 时出错（忽略）: %s", exc)
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            player, self._player = self._player, None
+            if player is None:
+                return
+            try:
+                player.terminate()
+            except _MPV_ERRORS as exc:
+                logger.debug("关闭 mpv 时出错（忽略）: %s", exc)
 
     def set_paused(self, paused: bool) -> bool:
         def _set():
@@ -260,7 +280,8 @@ class PreviewPipeline:
         return bool(self._call(_set, default=False))
 
     def toggle_pause(self) -> bool:
-        return self.set_paused(not self.paused)
+        with self._lock:
+            return self.set_paused(not self.paused)
 
     @property
     def paused(self) -> bool:
@@ -299,31 +320,32 @@ class PreviewPipeline:
             尚未创建 / 已关闭或 mpv 拒绝写入某属性时返回 ``False``（只写
             debug 日志，不影响预览继续以旧设置播放）
         """
-        if self._player is None or self._closed:
-            return False
         normalized = normalize_quality(quality)
-        if normalized == self._quality:
-            return True
-        options = mpv_render_options(normalized)
+        with self._lock:
+            if self._player is None or self._closed:
+                return False
+            if normalized == self._quality:
+                return True
+            options = mpv_render_options(normalized)
 
-        def _apply():
-            # python-mpv 的 __setattr__ 会把下划线转成 mpv 的连字符属性名
-            for name, value in options.items():
-                setattr(self._player, name.replace('-', '_'), value)
-            return True
+            def _apply():
+                # python-mpv 的 __setattr__ 会把下划线转成 mpv 的连字符属性名
+                for name, value in options.items():
+                    setattr(self._player, name.replace('-', '_'), value)
+                return True
 
-        try:
-            applied = bool(self._call(_apply, default=False))
-        except _MPV_ERRORS as exc:
-            # _call 已兜底；这里再防御自定义 player（单测替身）抛出的异常
-            logger.debug("应用预览画质失败（%s）: %s", normalized, exc)
-            return False
-        if not applied:
-            logger.debug("应用预览画质失败（%s）：mpv 属性不可写，保持原设置",
-                         normalized)
-            return False
-        self._quality = normalized
-        return True
+            try:
+                applied = bool(self._call(_apply, default=False))
+            except _MPV_ERRORS as exc:
+                # _call 已兜底；这里再防御自定义 player（单测替身）抛出的异常
+                logger.debug("应用预览画质失败（%s）: %s", normalized, exc)
+                return False
+            if not applied:
+                logger.debug("应用预览画质失败（%s）：mpv 属性不可写，保持原设置",
+                             normalized)
+                return False
+            self._quality = normalized
+            return True
 
     def apply_model(self, model: EditModel, preview_width: int = 1280,
                     preview_height: int = 720, *,
@@ -351,18 +373,19 @@ class PreviewPipeline:
             downscale = preview_downscale_filter()
             if downscale not in vf:
                 vf = f'{vf},{downscale}' if vf else downscale
-        if vf == self._vf and normalized == self._vf_quality:
-            return True
+        with self._lock:
+            if vf == self._vf and normalized == self._vf_quality:
+                return True
 
-        def _apply():
-            self._player.vf = vf or ''
-            return True
+            def _apply():
+                self._player.vf = vf or ''
+                return True
 
-        if not bool(self._call(_apply, default=False)):
-            return False
-        self._vf = vf
-        self._vf_quality = normalized
-        return True
+            if not bool(self._call(_apply, default=False)):
+                return False
+            self._vf = vf
+            self._vf_quality = normalized
+            return True
 
     def set_ab_loop(self, start: Optional[float],
                     end: Optional[float]) -> bool:
@@ -401,10 +424,11 @@ class PreviewPipeline:
 
     def _call(self, func, default=None):
         """执行 mpv 调用；未创建 / 已关闭 / 属性不可用一律返回 ``default``"""
-        if self._player is None or self._closed:
-            return default
-        try:
-            return func()
-        except _MPV_ERRORS as exc:
-            logger.debug("mpv 调用失败（降级）: %s", exc)
-            return default
+        with self._lock:
+            if self._player is None or self._closed:
+                return default
+            try:
+                return func()
+            except _MPV_ERRORS as exc:
+                logger.debug("mpv 调用失败（降级）: %s", exc)
+                return default

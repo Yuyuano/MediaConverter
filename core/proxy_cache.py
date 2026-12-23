@@ -15,12 +15,16 @@
 由调用方决定是否提示，但绝不让异常冒到界面线程。
 """
 
+import contextlib
 import hashlib
 import logging
 import os
+import uuid
 from pathlib import Path
-from typing import List, Tuple
+from typing import Iterator, List, Tuple
 
+from . import platform_compat as pc
+from .atomic import FILE_LOCK_TIMEOUT, file_lock
 from .paths import tmp_dir
 
 logger = logging.getLogger('MediaConverter')
@@ -54,7 +58,14 @@ def proxy_dir() -> Path:
     """
     directory = Path(tmp_dir()) / PROXY_SUBDIR
     try:
-        directory.mkdir(parents=True, exist_ok=True)
+        existed = directory.exists()
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
+        if not existed and not pc.IS_WINDOWS:
+            # mkdir(mode=0o700) 仍受 umask 影响（只会更严不会更松）；再显式收紧一次
+            try:
+                os.chmod(directory, 0o700)
+            except OSError:
+                pass
     except OSError as exc:
         logger.warning("创建预览代理目录失败: %s (%s)", directory, exc)
     return directory
@@ -98,6 +109,59 @@ def proxy_path(source: str) -> Path:
         Path: 代理文件路径
     """
     return proxy_dir() / f'{cache_key(source)}.mp4'
+
+
+def new_partial_path(output) -> Path:
+    """为代理输出生成不可预测的同目录临时文件名（FFmpeg 先写这里）。
+
+    正式文件只通过 :func:`publish_output` 原子发布，因此 ``is_cached`` 永远不会
+    把写了一半的文件当成可用代理；随机名也避免预置符号链接被跟随写。
+
+    Args:
+        output: 正式代理文件路径（``proxy_dir()/<key>.mp4``）
+
+    Returns:
+        Path: 形如 ``.<key>.mp4.<随机>.part`` 的临时路径
+    """
+    target = Path(output)
+    return target.with_name(f'.{target.name}.{uuid.uuid4().hex}.part')
+
+
+def publish_output(part, output) -> Path:
+    """把写完的临时文件原子发布为正式代理；正式路径是符号链接时拒绝。
+
+    Raises:
+        OSError: 正式路径是符号链接 / 目录，或 ``os.replace`` 失败
+    """
+    target = Path(output)
+    if target.is_symlink():
+        raise OSError(f'代理输出路径是符号链接，拒绝发布: {target}')
+    if target.is_dir():
+        raise OSError(f'代理输出路径是目录，拒绝发布: {target}')
+    os.replace(Path(part), target)
+    return target
+
+
+def discard_partial(path) -> None:
+    """删除未发布的临时代理（失败忽略；只删普通文件 / 符号链接本身）"""
+    target = Path(path)
+    try:
+        if target.is_symlink() or target.is_file():
+            target.unlink()
+    except OSError as exc:
+        logger.debug("清理预览代理临时文件失败: %s (%s)", target, exc)
+
+
+@contextlib.contextmanager
+def cache_lock(source: str, timeout: float = FILE_LOCK_TIMEOUT) -> Iterator[Path]:
+    """按缓存 key 的跨线程 + 跨进程排他锁（同一代理同时只允许一个生成者）。
+
+    GUI / TUI 双开或两个页面同时请求同一 key 时，后来者等待前一个生成完成，
+    避免互相覆盖半成品。获取超时抛 ``TimeoutError``（``OSError`` 子类）。
+    """
+    target = proxy_path(source)
+    with file_lock(target, timeout=timeout) as lock_file:
+        yield lock_file
 
 
 def _absolute_source(source) -> str:
@@ -164,6 +228,9 @@ def list_entries() -> List[Tuple[Path, int, float]]:
     for path in children:
         try:
             if path.is_symlink() or not path.is_file():
+                continue
+            # 只统计正式代理（<key>.mp4）：锁文件、未发布的 .part 临时文件不参与 LRU
+            if path.name.startswith('.') or path.suffix.lower() != '.mp4':
                 continue
             stat = path.stat()
         except (OSError, ValueError):

@@ -7,8 +7,10 @@
 不 import ``tui.app``（避免循环导入），辅助函数取自 :mod:`tui.ui_helpers`。
 """
 
+import asyncio
 import logging
 import os
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -32,6 +34,49 @@ from .i18n import t
 from .ui_helpers import _auto_update_supported, _build_kind_text
 
 logger = logging.getLogger('MediaConverter')
+
+
+def _manual_download_checksum_text(result: object) -> str:
+    """
+    手动下载更新包时的成对 SHA256 核对提示（不直接使用 core 的中文单语文案）
+
+    与 GUI ``update_dialog.py::manual_checksum_hint`` 对齐，覆盖三种情况：
+
+    1. Release 资产带 ``digest``（GitHub API 返回）→ 逐个列出「文件名 + SHA256」；
+    2. 只有 ``SHA256SUMS*`` 附件 → 提示下载该附件并给出地址；
+    3. 两者都没有 → 提示只从官方 Release 页面下载。
+
+    Args:
+        result: :class:`core.updater.UpdateCheckResult`（或其等价对象）
+
+    Returns:
+        str: 当前界面语言的核对提示（文件名 / URL / 摘要是数据，不翻译）
+    """
+    latest = getattr(result, 'latest', None)
+    assets = tuple(getattr(latest, 'assets', ()) or ())
+    digest_lines: list[str] = []
+    for asset in assets:
+        digest = updater.normalize_sha256(getattr(asset, 'digest', ''))
+        if not digest:
+            continue
+        name = str(getattr(asset, 'name', '') or '')
+        digest_lines.append(f'{name}  SHA256 {digest}' if name else f'SHA256 {digest}')
+    if digest_lines:
+        header = t('手动下载后请核对 SHA256：', 'Verify the SHA256 after downloading:')
+        return header + '\n' + '\n'.join(digest_lines)
+    sums_asset = updater.find_sums_asset(assets)
+    if sums_asset is not None:
+        return t(
+            '请从 Release 页面下载 {name} 核对 SHA256（{url}），确认一致后再安装。',
+            'Download {name} from the release page to verify the SHA256 ({url}); '
+            'install only if it matches.',
+            name=sums_asset.name, url=sums_asset.url,
+        )
+    return t(
+        '该版本未提供 SHA256 校验文件；请只从官方 Release 页面下载。',
+        'This release provides no SHA256 file; download only from the official '
+        'release page.',
+    )
 
 
 class AboutModal(ModalScreen[None]):
@@ -87,14 +132,15 @@ class AboutModal(ModalScreen[None]):
                 t('关于 MediaConverter v{version}', 'About MediaConverter v{version}',
                   version=APP_VERSION),
                 classes='title',
+                markup=False,
             )
-            yield Static('\n'.join(info_lines), id='about-info')
+            yield Static('\n'.join(info_lines), id='about-info', markup=False)
             with Horizontal(id='about-update-row'):
-                yield Static('', id='about-update')
+                yield Static('', id='about-update', markup=False)
                 yield Button(t('查看更新', 'View update'), variant='primary', id='about-view')
-            yield Static('', id='about-last-check')
+            yield Static('', id='about-last-check', markup=False)
             with Horizontal(id='about-ignored-row'):
-                yield Static('', id='about-ignored')
+                yield Static('', id='about-ignored', markup=False)
                 yield Button(t('恢复提醒', 'Restore reminders'), id='about-restore')
             with Horizontal(id='about-actions'):
                 yield Button(t('打开仓库', 'Open repository'), id='about-repo')
@@ -114,7 +160,9 @@ class AboutModal(ModalScreen[None]):
         if result is None:
             status = t('检查 GitHub 上的最新版本。', 'Check the latest release on GitHub.')
         elif not result.ok:
-            status = t('检查失败：{error}', 'Check failed: {error}', error=result.error)
+            # 历史/异常路径可能给出空 error：不能显示成光秃秃的「检查失败：」
+            error_text = str(result.error or '').strip() or t('未知错误', 'unknown error')
+            status = t('检查失败：{error}', 'Check failed: {error}', error=error_text)
         elif result.update_available:
             version = result.latest_version
             if self._settings.is_ignored(version):
@@ -195,7 +243,11 @@ class AboutModal(ModalScreen[None]):
             result = updater.check_for_update(current_version=APP_VERSION)
         except Exception:  # noqa: BLE001 - 后台检查失败不能拖垮 TUI
             logger.error('检查更新异常', exc_info=True)
-            result = updater.UpdateCheckResult(False, APP_VERSION, error='')
+            result = updater.UpdateCheckResult(
+                False, APP_VERSION,
+                error=t('检查更新时发生异常，请查看日志',
+                        'Update check failed unexpectedly; see the log'),
+            )
         self._deliver(self._on_checked, result)
 
     def _deliver(self, callback, *args) -> None:
@@ -208,8 +260,10 @@ class AboutModal(ModalScreen[None]):
         """
         try:
             self.app.call_from_thread(callback, *args)
-        except (RuntimeError, AttributeError):
+        except (RuntimeError, AttributeError, asyncio.CancelledError):
             logger.debug('更新检查结果投递失败（应用可能已退出）')
+        except Exception:  # noqa: BLE001 - 工作线程不能因 UI 回调异常崩溃
+            logger.error('更新检查结果投递异常', exc_info=True)
 
     def _on_checked(self, result: object) -> None:
         """手动检查完成（UI 线程）"""
@@ -333,6 +387,8 @@ class UpdateModal(ModalScreen[None]):
     #update-notes-scroll { height: 1fr; margin: 1 0; border: round $panel; padding: 0 1; }
     #update-notes { height: auto; }
     #update-package { color: $text-muted; margin-top: 1; }
+    #update-checksum-scroll { height: auto; max-height: 6; margin-top: 1; }
+    #update-checksum { color: $text-muted; }
     #update-progress { margin-top: 1; }
     .button-row { height: auto; align-horizontal: center; margin-top: 1; }
     .button-row Button { margin: 0 1; }
@@ -361,6 +417,8 @@ class UpdateModal(ModalScreen[None]):
         self._version = result.latest_version
         self._package_path: Optional[Path] = None
         self._downloading = False
+        self._checking_existing = False
+        self._cancel_event: Optional[threading.Event] = None
         self._apply_after_download = False
         self._applying = False
         self._decided = False
@@ -377,15 +435,23 @@ class UpdateModal(ModalScreen[None]):
         notes = (latest.notes if latest is not None else '').strip()
         if not notes:
             notes = t('该版本没有提供更新说明。', 'This release has no notes.')
+        checksum_text = self._manual_checksum_text()
         with Vertical(id='update-box'):
             yield Static(
                 t('发现新版本 v{version}', 'New version v{version} available', version=version),
                 classes='title',
+                markup=False,
             )
-            yield Static(subtitle, id='update-subtitle')
+            yield Static(subtitle, id='update-subtitle', markup=False)
             with VerticalScroll(id='update-notes-scroll'):
-                yield Static(notes, id='update-notes')
-            yield Static(self._package_hint(), id='update-package')
+                # Release notes 是远程文本（常含 [FIX] / [#123]）：禁止 markup
+                yield Static(notes, id='update-notes', markup=False)
+            yield Static(self._package_hint(), id='update-package', markup=False)
+            if checksum_text:
+                # 手动下载路径（非 Windows / 浏览器 / 源码 / 无匹配包）的 SHA256 锚点：
+                # 远程数据（文件名 / 摘要 / URL）只做纯文本展示，保持 markup=False
+                with VerticalScroll(id='update-checksum-scroll'):
+                    yield Static(checksum_text, id='update-checksum', markup=False)
             yield ProgressBar(total=100, show_eta=False, id='update-progress')
             with Horizontal(classes='button-row'):
                 yield Button(t('立即更新', 'Update now'), variant='primary', id='update-apply')
@@ -434,6 +500,14 @@ class UpdateModal(ModalScreen[None]):
         except NoMatches:
             logger.debug('更新窗更新按钮尚未挂载')
             return
+        try:
+            later = self.query_one('#update-later', Button)
+            later.label = (
+                t('取消下载', 'Cancel download') if self._downloading
+                else t('下次再说', 'Later')
+            )
+        except NoMatches:
+            logger.debug('更新窗「下次再说」按钮尚未挂载')
         if browser_mode:
             button.label = t('打开下载页', 'Open download page')
             button.disabled = False
@@ -455,6 +529,12 @@ class UpdateModal(ModalScreen[None]):
             or self._asset is None
             or not _auto_update_supported()
         )
+
+    def _manual_checksum_text(self) -> str:
+        """手动下载路径展示的成对 SHA256 核对提示；自动更新路径返回空串（不展示）"""
+        if not self._browser_mode():
+            return ''
+        return _manual_download_checksum_text(self._result)
 
     def _task_in_progress(self) -> bool:
         """App 是否正在转换 / 安装 FFmpeg
@@ -501,11 +581,39 @@ class UpdateModal(ModalScreen[None]):
                 'No package matches this build; download it manually from the release page.',
             ))
             return
-        existing = self._settings.existing_download(self._version)
+        # 复用已下载包要重算整文件 SHA256（包常上百 MB）：放到后台线程，
+        # 不能在 UI 线程的 on_mount 里直接调 existing_download()。
+        self._checking_existing = True
+        self._set_status(t('正在校验已下载的更新包…',
+                           'Verifying the cached update package…'))
+        self._check_existing_job()
+
+    @work(thread=True, exit_on_error=False)
+    def _check_existing_job(self) -> None:
+        """后台：校验已缓存更新包（整文件哈希）并回报结果"""
+        existing: Optional[Path] = None
+        try:
+            existing = self._settings.existing_download(self._version)
+        except Exception:  # noqa: BLE001 - 校验失败按「无缓存」处理，后台不能崩
+            logger.warning('校验已下载更新包异常', exc_info=True)
+            existing = None
+        self._deliver(self._on_existing_checked, existing)
+
+    def _on_existing_checked(self, existing: Optional[Path]) -> None:
+        """缓存校验结果（UI 线程）：有缓存直接复用，否则按设置自动下载"""
+        self._checking_existing = False
+        if self._applying or self._decided or not self.is_mounted:
+            return
+        # 校验期间用户已手动指定 / 已开始下载 / 已设好包：不要覆盖当前状态
+        if self._downloading or self._package_path is not None:
+            return
         if existing is not None:
             self._use_package(existing, already_saved=True)
+            if self._apply_after_download:
+                self._apply_after_download = False
+                self._apply_now()
             return
-        if self._settings.auto_download:
+        if self._apply_after_download or self._settings.auto_download:
             self._start_download()
             return
         self._set_status(t('点击「下载并更新」获取更新包。',
@@ -546,6 +654,9 @@ class UpdateModal(ModalScreen[None]):
         if self._asset is None or self._downloading:
             return
         self._downloading = True
+        # 每次下载用独立的取消事件：取消 / 关闭弹窗 / 强制退出都会置位它，
+        # core.updater.download_update 在分块循环里检查并抛 UpdateCancelled。
+        self._cancel_event = threading.Event()
         self._set_status(t('正在下载更新包…', 'Downloading the update package…'))
         try:
             progress = self.query_one('#update-progress', ProgressBar)
@@ -563,23 +674,35 @@ class UpdateModal(ModalScreen[None]):
         if asset is None:
             return
         try:
-            path = updater.download_update(
-                asset,
-                assets=getattr(self, '_assets', ()),
-                progress=lambda done, total: self._deliver(
-                    self._on_download_progress, done, total),
-            )
-        except updater.UpdateCancelled:
-            self._deliver(self._on_download_failed,
-                          t('已取消下载更新包。', 'Update download cancelled.'))
-        except updater.UpdateError as exc:
-            self._deliver(self._on_download_failed, str(exc))
-        except Exception:  # noqa: BLE001 - 后台下载失败必须回报
-            logger.error('更新包下载异常', exc_info=True)
-            self._deliver(self._on_download_failed,
-                          t('下载更新包失败', 'Failed to download the update package'))
-        else:
-            self._deliver(self._on_downloaded, path)
+            try:
+                path = updater.download_update(
+                    asset,
+                    assets=getattr(self, '_assets', ()),
+                    progress=lambda done, total: self._deliver(
+                        self._on_download_progress, done, total),
+                    cancel=self._cancel_event,
+                )
+            except updater.UpdateCancelled:
+                self._deliver(self._on_download_failed,
+                              t('已取消下载更新包。', 'Update download cancelled.'))
+            except updater.UpdateError as exc:
+                self._deliver(self._on_download_failed, str(exc))
+            except Exception:  # noqa: BLE001 - 后台下载失败必须回报
+                logger.error('更新包下载异常', exc_info=True)
+                self._deliver(self._on_download_failed,
+                              t('下载更新包失败', 'Failed to download the update package'))
+            else:
+                # 整文件 SHA256 必须留在后台线程计算（包常上百 MB），不能在 UI 线程
+                sha256 = ''
+                try:
+                    sha256 = updater.file_sha256(Path(path))
+                except OSError:
+                    logger.warning('计算更新包 SHA256 失败', exc_info=True)
+                self._deliver(self._on_downloaded, path, sha256)
+        finally:
+            # 弹窗关闭后 self.app 已不可用，_deliver 会投递失败；兜底复位下载标志，
+            # 避免后台线程状态永远停在「下载中」（正常路径 UI 回调里也会复位）
+            self._downloading = False
 
     def _deliver(self, callback, *args) -> None:
         """
@@ -591,8 +714,10 @@ class UpdateModal(ModalScreen[None]):
         """
         try:
             self.app.call_from_thread(callback, *args)
-        except (RuntimeError, AttributeError):
+        except (RuntimeError, AttributeError, asyncio.CancelledError):
             logger.debug('更新下载结果投递失败（应用可能已退出）')
+        except Exception:  # noqa: BLE001 - 工作线程不能因 UI 回调异常崩溃
+            logger.error('更新下载结果投递异常', exc_info=True)
 
     def _on_download_progress(self, done: int, total: int) -> None:
         """下载进度（UI 线程）"""
@@ -620,14 +745,14 @@ class UpdateModal(ModalScreen[None]):
             done=updater.format_bytes(done),
         ))
 
-    def _on_downloaded(self, path: Path) -> None:
+    def _on_downloaded(self, path: Path, sha256: str = '') -> None:
         """下载完成（UI 线程）：记录路径并启用「立即更新」"""
         self._downloading = False
         try:
-            self._settings.remember_download(self._version, path)
+            self._settings.remember_download(self._version, path, sha256)
         except OSError:
             logger.warning('记录更新包路径失败', exc_info=True)
-        if not self.is_mounted:
+        if not self.is_mounted or self._decided:
             return
         try:
             self.query_one('#update-progress', ProgressBar).display = False
@@ -641,6 +766,7 @@ class UpdateModal(ModalScreen[None]):
     def _on_download_failed(self, message: str) -> None:
         """下载失败 / 取消（UI 线程）"""
         self._downloading = False
+        self._apply_after_download = False
         if not self.is_mounted:
             return
         try:
@@ -649,6 +775,25 @@ class UpdateModal(ModalScreen[None]):
             pass
         self._set_status(str(message))
         self._refresh_actions()
+
+    def _request_download_cancel(self) -> None:
+        """置位当前下载的取消事件（没有下载时是空操作）"""
+        event = self._cancel_event
+        if event is not None:
+            event.set()
+
+    def _cancel_download(self) -> None:
+        """取消正在进行的下载但保留弹窗（用户可重试或关闭）"""
+        if not self._downloading or self._decided:
+            return
+        self._apply_after_download = False
+        self._request_download_cancel()
+        self._set_status(t('正在取消下载更新包…', 'Cancelling the update download…'))
+
+    def on_unmount(self) -> None:
+        """弹窗关闭（含 App 退出）时停止后台下载，避免继续写 tmp/updates"""
+        self._apply_after_download = False
+        self._request_download_cancel()
 
     # ---------------- 动作 ----------------
 
@@ -686,6 +831,9 @@ class UpdateModal(ModalScreen[None]):
             self._apply_now()
             return
         self._apply_after_download = True
+        if self._checking_existing:
+            # 缓存校验还在后台跑：等结果回来后再决定复用还是下载
+            return
         self._start_download()
 
     def _apply_now(self) -> None:
@@ -775,28 +923,39 @@ class UpdateModal(ModalScreen[None]):
         if callable(marker):
             marker(self._version)
 
+    def _on_later_pressed(self) -> None:
+        """「下次再说」按钮：下载中改为取消下载（保留弹窗），否则关闭弹窗"""
+        if self._downloading and not self._decided:
+            self._cancel_download()
+            return
+        self.action_later()
+
     def action_later(self) -> None:
-        """「下次再说」/ Esc：本次会话不再提醒，不退出 App"""
+        """「下次再说」/ Esc：本次会话不再提醒，不退出 App；同时停止下载"""
         if self._decided:
             return
         self._decided = True
         self._mark_session_skipped()
+        self._apply_after_download = False
+        self._request_download_cancel()
         self.dismiss(None)
 
     def action_never(self) -> None:
-        """「不再提醒」：永久忽略该版本"""
+        """「不再提醒」：永久忽略该版本；同时停止下载"""
         if self._decided:
             return
         self._decided = True
         self._settings.ignore_version(self._version)
         self._mark_session_skipped()
+        self._apply_after_download = False
+        self._request_download_cancel()
         self.dismiss(None)
 
     def on_button_pressed(self, event: Button.Pressed) -> None:
         """按钮 → 对应动作"""
         mapping = {
             'update-apply': self._on_apply,
-            'update-later': self.action_later,
+            'update-later': self._on_later_pressed,
             'update-never': self.action_never,
             'update-page': self._open_page,
         }

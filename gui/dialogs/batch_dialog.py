@@ -18,7 +18,10 @@ from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core.validators import validate_output_dir
 from core import platform_compat as pc
 from gui import design as D
+from gui.helpers import escape_rich_text, unique_path
+from gui.labels import RATE_CONTROL_LABELS
 from gui.theme import format_log_html
+from gui.widgets.rate_control import configure_rate_control
 from gui.workers.convert_worker import BatchWorker
 
 
@@ -27,13 +30,8 @@ _IMAGE_FORMATS = ["jpg", "png", "webp", "bmp"]
 _AUDIO_FORMATS = ["mp3", "wav", "aac", "flac", "ogg", "m4a"]
 _FORMATS_BY_TYPE = {'video': _VIDEO_FORMATS, 'image': _IMAGE_FORMATS, 'audio': _AUDIO_FORMATS}
 
-#: 码率控制模式 → 中文标签（仅硬件编码生效）
-_RATE_CONTROL_LABELS = {
-    'vbr': 'VBR（可变码率）',
-    'cbr': 'CBR（固定码率）',
-    'cq': 'CQ（恒定质量）',
-    'cqp': 'CQP（恒定 QP）',
-}
+#: 兼容旧引用：标签表已收敛到 gui.labels
+_RATE_CONTROL_LABELS = RATE_CONTROL_LABELS
 
 #: Windows 文件名非法字符（含 NUL）
 _WINDOWS_INVALID_FILENAME_RE = re.compile(r'[<>:"/\\|?*\x00]')
@@ -76,15 +74,8 @@ def _safe_name_part(s: str) -> str:
 
 
 def _unique_path(path: str) -> str:
-    p = Path(path)
-    if not p.exists():
-        return str(p)
-    stem, ext = p.stem, p.suffix
-    for i in range(1, 10000):
-        cand = p.with_name(f"{stem}_{i}{ext}")
-        if not cand.exists():
-            return str(cand)
-    return str(p)
+    """兼容旧引用：唯一路径生成器已收敛到 gui.helpers。"""
+    return unique_path(path)
 
 
 class BatchDialog(QDialog):
@@ -211,27 +202,18 @@ class BatchDialog(QDialog):
         row_encoder.setSpacing(D.SPACE_SM)
         row_encoder.addWidget(QLabel("码率控制:"))
         self.combo_rate_control = QComboBox()
-        self.combo_rate_control.addItem("自动（跟随质量 / 码率）", "")
-        for _value in RATE_CONTROLS:
-            self.combo_rate_control.addItem(
-                _RATE_CONTROL_LABELS.get(_value, _value.upper()), _value)
-        self.combo_rate_control.setToolTip(
-            "仅硬件编码生效；CBR / VBR 优先使用码率，其余使用质量值")
         D.apply_control_height(self.combo_rate_control, D.H_INPUT)
         self.combo_rate_control.setMinimumWidth(160)
         row_encoder.addWidget(self.combo_rate_control)
 
         self.check_lookahead = QCheckBox("启用 lookahead")
-        self.check_lookahead.setToolTip(
-            "硬件编码的前瞻帧数；软件 libx264 / libx265 同样支持")
         self.spin_lookahead = QSpinBox()
-        self.spin_lookahead.setRange(0, MAX_LOOKAHEAD)
-        self.spin_lookahead.setValue(16)
-        self.spin_lookahead.setSuffix(" 帧")
-        self.spin_lookahead.setEnabled(False)
-        D.apply_control_height(self.spin_lookahead, D.H_INPUT)
+        configure_rate_control(
+            self.combo_rate_control, self.check_lookahead,
+            self.spin_lookahead,
+            lookahead_tooltip="硬件编码的前瞻帧数；"
+                              "软件 libx264 / libx265 同样支持")
         self.spin_lookahead.setMinimumWidth(96)
-        self.check_lookahead.toggled.connect(self.spin_lookahead.setEnabled)
         row_encoder.addWidget(self.check_lookahead)
         row_encoder.addWidget(self.spin_lookahead)
         row_encoder.addStretch()
@@ -255,6 +237,8 @@ class BatchDialog(QDialog):
 
         self.label_batch_output = QLabel("与源文件同目录")
         self.label_batch_output.setObjectName("dialogHint")
+        # 输出目录是用户选择的路径：强制纯文本，避免 AutoText 解析 <...>
+        self.label_batch_output.setTextFormat(Qt.TextFormat.PlainText)
         row2.addWidget(self.label_batch_output, 1)
         settings_layout.addLayout(row2)
 
@@ -353,7 +337,9 @@ class BatchDialog(QDialog):
         except OSError as exc:
             # 选中无权限目录（System Volume Information、OneDrive 占位目录等）
             # 不能让异常从 Qt 槽里逃出去：PyQt6 会直接 abort 整个进程。
-            QMessageBox.warning(self, "无法读取文件夹", f"{folder}\n\n{exc}")
+            QMessageBox.warning(
+                self, "无法读取文件夹",
+                escape_rich_text(f"{folder}\n\n{exc}"))
             return
         paths = [str(f) for f in entries
                  if f.is_file() and f.suffix.lower() in ALL_MEDIA_EXTS]
@@ -493,13 +479,18 @@ class BatchDialog(QDialog):
             if output_dir_override:
                 validated = validate_output_dir(output_dir_override)
                 if validated is None:
-                    QMessageBox.warning(self, "提示", f"无效输出目录: {output_dir_override}")
+                    QMessageBox.warning(
+                        self, "提示",
+                        escape_rich_text(f"无效输出目录: {output_dir_override}"))
                     return
                 out_dir = Path(validated)
                 try:
                     out_dir.mkdir(parents=True, exist_ok=True)
                 except OSError as e:
-                    QMessageBox.warning(self, "提示", f"无法创建输出目录: {output_dir_override}\n{e}")
+                    QMessageBox.warning(
+                        self, "提示",
+                        escape_rich_text(
+                            f"无法创建输出目录: {output_dir_override}\n{e}"))
                     return
                 output = str(out_dir / f"{stem}.{fmt}")
             else:
@@ -508,6 +499,8 @@ class BatchDialog(QDialog):
                 output = str(Path(output).parent / f"{stem}_{i + 1}.{fmt}")
             output = _unique_path(output)
             seen_outputs.add(output)
+            # 对齐 core 的输出根约束：允许根取实际输出目录
+            base_opts.output_dir = str(Path(output).parent)
             tasks.append((f, output, copy.deepcopy(base_opts)))
             self._task_rows.append(i)
 
@@ -528,6 +521,9 @@ class BatchDialog(QDialog):
         self.log_view.clear()
         self._is_running = True
 
+        # 取消授权必须在 UI 线程、派发 worker 之前：worker 线程里清取消标志
+        # 会把用户刚点的取消吞掉（批量队列随后仍会提交任务并覆盖输出）。
+        self._converter.reset_cancellation()
         self._worker = BatchWorker(
             self._converter, tasks, self.spin_workers.value()
         )

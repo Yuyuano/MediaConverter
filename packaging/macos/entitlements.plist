@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <!-- PyInstaller 冻结程序启用 hardened runtime 时需要的例外（见 PyInstaller 官方
+         macOS code signing 文档）：bootloader 会执行未签名可执行内存、使用 dyld 环境变量
+         并加载随包 _internal/ 下的动态库。仅在配置 Developer ID 证书时由 make_dmg.sh
+         作为 codesign 的 entitlements 参数传入；ad-hoc 签名不使用本文件。 -->
+    <key>com.apple.security.cs.allow-unsigned-executable-memory</key>
+    <true/>
+    <key>com.apple.security.cs.allow-dyld-environment-variables</key>
+    <true/>
+    <key>com.apple.security.cs.disable-library-validation</key>
+    <true/>
+</dict>
+</plist>

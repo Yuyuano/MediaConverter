@@ -24,6 +24,7 @@ from typing import List, Optional
 from PyQt6.QtCore import QThread, pyqtSignal
 
 from core import platform_compat as pc
+from core import proxy_cache
 from core.proxy import build_proxy_command
 
 logger = logging.getLogger('MediaConverter')
@@ -113,10 +114,30 @@ class ProxyWorker(QThread):
             self.failed.emit(source, '未找到 FFmpeg，无法生成预览代理')
             return
 
+        # 按缓存 key 串行化：GUI / TUI 双开或两个页面同时请求同一代理时，
+        # 后来者等前一个生成完，避免互相覆盖半成品。
+        lock = proxy_cache.cache_lock(source)
+        try:
+            lock.__enter__()
+        except (OSError, ValueError) as exc:
+            logger.warning("获取预览代理缓存锁失败: %s", exc)
+            self.failed.emit(source, '另一个预览代理正在生成（缓存被占用），请稍后重试')
+            return
+        try:
+            self._generate_locked(ffmpeg_path, source, output)
+        finally:
+            try:
+                lock.__exit__(None, None, None)
+            except (OSError, ValueError):
+                pass
+
+    def _generate_locked(self, ffmpeg_path, source, output):
+        """持有缓存锁后生成代理：FFmpeg 先写随机临时文件，成功后原子发布。"""
         process = None
+        part_output = proxy_cache.new_partial_path(output)
         try:
             self.command = build_proxy_command(
-                ffmpeg_path, source, output,
+                ffmpeg_path, source, str(part_output),
                 source_width=self.source_width,
                 source_height=self.source_height,
                 has_audio=self.has_audio)
@@ -131,7 +152,7 @@ class ProxyWorker(QThread):
                     **pc.no_window_kwargs())
             except (OSError, ValueError) as exc:
                 logger.warning("启动预览代理 FFmpeg 失败: %s", exc)
-                self._remove_partial(output)
+                proxy_cache.discard_partial(part_output)
                 self.failed.emit(source, '无法启动 FFmpeg 生成预览代理（请检查 FFmpeg 路径与文件权限）')
                 return
 
@@ -140,7 +161,7 @@ class ProxyWorker(QThread):
             self._register(process)
             if self.isInterruptionRequested():
                 self._terminate(process)
-                self._remove_partial(output)
+                proxy_cache.discard_partial(part_output)
                 return
 
             if self.duration <= 0:
@@ -150,31 +171,40 @@ class ProxyWorker(QThread):
 
             if self.isInterruptionRequested():
                 self._terminate(process)
-                self._remove_partial(output)
+                proxy_cache.discard_partial(part_output)
                 return
             returncode = self._wait_return_code(process)
             if self.isInterruptionRequested():
                 self._terminate(process)
-                self._remove_partial(output)
+                proxy_cache.discard_partial(part_output)
                 return
 
             if returncode != 0:
-                self._remove_partial(output)
+                proxy_cache.discard_partial(part_output)
                 self.failed.emit(source, self._failure_reason(returncode, tail_lines))
                 logger.warning(
                     "预览代理生成失败（退出码 %s）: %s",
                     returncode, '\n'.join(tail_lines[-5:]) or '(无输出)')
                 return
-            if self._file_size(output) <= 0:
-                self._remove_partial(output)
+            if self._file_size(part_output) <= 0:
+                proxy_cache.discard_partial(part_output)
                 self.failed.emit(source, '生成预览代理失败：输出文件为空或未生成')
                 return
 
+            # 只有完整产物才发布为正式代理：is_cached 不会看到写了一半的文件，
+            # 正式路径若是符号链接也会在这里被拒绝（不跟随覆盖）。
+            try:
+                proxy_cache.publish_output(part_output, output)
+            except OSError as exc:
+                logger.warning("发布预览代理失败: %s", exc)
+                proxy_cache.discard_partial(part_output)
+                self.failed.emit(source, f'保存预览代理失败：{exc}')
+                return
             self._emit_progress(100)
             self.ready.emit(source, output)
         except (OSError, ValueError, RuntimeError, TypeError) as exc:
             logger.warning("生成预览代理异常: %s", exc)
-            self._remove_partial(output)
+            proxy_cache.discard_partial(part_output)
             self.failed.emit(source, f'生成预览代理失败：{exc}')
         finally:
             self._unregister(process)
@@ -183,6 +213,7 @@ class ProxyWorker(QThread):
                 self._terminate(process)
             with self._lock:
                 self._process = None
+            proxy_cache.discard_partial(part_output)
 
     # ── 取消 ────────────────────────────────────────────
     def cancel(self):

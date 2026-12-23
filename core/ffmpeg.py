@@ -1,5 +1,6 @@
 import json
 import os
+import csv
 import platform
 import re
 import shutil
@@ -7,6 +8,7 @@ import sys
 import hashlib
 import subprocess
 import logging
+import threading
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -213,6 +215,8 @@ def _default_status(message: str = '尚未检测显卡硬件编码') -> GPUStatu
 # 跨实例共享的 GPU 检测结果缓存（键 = ffmpeg 路径 + 文件指纹），
 # 避免每个 MediaConverter 实例 / 每个页面第一次转换都重复实测编码。
 _GPU_DETECT_CACHE: dict = {}
+#: 保护 _GPU_DETECT_CACHE 的读写与「检测 + 回填」过程（并发 init() 不重复实测）
+_GPU_CACHE_LOCK = threading.Lock()
 
 
 def _gpu_cache_key(ffmpeg_path: Optional[str]):
@@ -227,7 +231,51 @@ def _gpu_cache_key(ffmpeg_path: Optional[str]):
 
 def clear_gpu_cache():
     """清空共享 GPU 检测缓存（测试用）。"""
-    _GPU_DETECT_CACHE.clear()
+    with _GPU_CACHE_LOCK:
+        _GPU_DETECT_CACHE.clear()
+
+
+def _parse_wmic_csv(text: str) -> List[Tuple[str, str]]:
+    """解析 ``wmic ... /format:csv`` 兜底输出为 (型号, 驱动版本) 列表。
+
+    wmic 的 CSV 可能带表头（``Node,DriverVersion,Name``）且型号字段可能被引号
+    包裹并含逗号；直接 ``line.split(',')`` 会把含逗号的型号切错位。这里用
+    ``csv`` 模块按表头定位列，无表头时退回最后两列。
+    """
+    lines = [line for line in (text or '').splitlines() if line.strip()]
+    if not lines:
+        return []
+    try:
+        rows = list(csv.reader(lines))
+    except csv.Error:
+        return []
+    if not rows:
+        return []
+    header = [cell.strip().lower() for cell in rows[0]]
+    name_index = next(
+        (index for index, cell in enumerate(header) if cell == 'name'), None)
+    driver_index = next(
+        (index for index, cell in enumerate(header) if cell == 'driverversion'), None)
+    adapters: List[Tuple[str, str]] = []
+    if name_index is not None and driver_index is not None:
+        data_rows = rows[1:]
+        for row in data_rows:
+            if len(row) <= max(name_index, driver_index):
+                continue
+            name = row[name_index].strip()
+            driver = row[driver_index].strip()
+            if name and not _VIRTUAL_ADAPTER_RE.search(name):
+                adapters.append((name, driver))
+        return adapters
+    # 无表头（极旧 / 精简 wmic）：保留最后两列兜底
+    for row in rows:
+        if len(row) < 3:
+            continue
+        name = row[-2].strip()
+        driver = row[-1].strip()
+        if name and not _VIRTUAL_ADAPTER_RE.search(name):
+            adapters.append((name, driver))
+    return adapters
 
 
 class FFmpegManager:
@@ -245,6 +293,9 @@ class FFmpegManager:
         self.gpu_type: Optional[str] = None
         self._hwaccel: Optional[str] = None
         self._gpu_status: GPUStatus = _default_status()
+        #: 最近一次指纹校验发现的变更告警（空串 = 一致 / 尚未校验）；由
+        #: MediaConverter.init() 转成 UI 可读的 warning 日志行。
+        self.ffmpeg_hash_warning: str = ''
 
     # ── 路径查找 ──
 
@@ -289,6 +340,10 @@ class FFmpegManager:
 
         Linux/macOS 上程序可能安装在 ``/usr``、``/opt``、``/Applications`` 等
         只读前缀，不能往程序目录写文件；``history/`` 始终是运行期可写的。
+
+        指纹与首次记录不一致时除了写日志，还把完整告警保存在
+        :attr:`ffmpeg_hash_warning`，由 ``MediaConverter.init()`` 转发到 UI
+        日志面板（核心层不直接弹窗，但不能静默）。
         """
         if not self.ffmpeg_path:
             return
@@ -298,6 +353,7 @@ class FFmpegManager:
             hash_file = hash_dir / "ffmpeg.sha256"
             if not hash_file.exists():
                 hash_file.write_text(self._file_sha256(self.ffmpeg_path), encoding='utf-8')
+                self.ffmpeg_hash_warning = ''
                 return
             try:
                 st = os.stat(self.ffmpeg_path)
@@ -307,15 +363,22 @@ class FFmpegManager:
             lines = hash_file.read_text(encoding='utf-8').strip().splitlines()
             stored_hash = lines[0] if lines else ''
             if fast_fingerprint is not None and len(lines) == 2 and lines[1] == fast_fingerprint:
+                self.ffmpeg_hash_warning = ''
                 return
             current_hash = self._file_sha256(self.ffmpeg_path)
             if stored_hash != current_hash:
-                logger.warning(
-                    f"FFmpeg 二进制指纹已变更!\n"
+                warning = (
+                    "FFmpeg 二进制指纹与历史记录不一致（文件可能已被替换或更新）\n"
                     f"  文件: {self.ffmpeg_path}\n"
-                    f"  记录: {stored_hash}\n"
-                    f"  当前: {current_hash}"
+                    f"  历史 SHA256: {stored_hash or '(空)'}\n"
+                    f"  当前 SHA256: {current_hash}\n"
+                    "  如果这不是你本人更新过 FFmpeg，请立即检查该文件来源是否可信"
+                    "（可能被替换为恶意程序）。"
                 )
+                self.ffmpeg_hash_warning = warning
+                logger.warning(warning)
+            else:
+                self.ffmpeg_hash_warning = ''
             if fast_fingerprint is not None:
                 hash_file.write_text(f"{current_hash}\n{fast_fingerprint}", encoding='utf-8')
         except OSError as e:
@@ -347,7 +410,7 @@ class FFmpegManager:
     def _verify_ffprobe(self, path: str) -> bool:
         try:
             r = subprocess.run(
-                [path, '-version'], capture_output=True,
+                [path, '-version'], stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, encoding='utf-8', errors='replace',
                 timeout=5, **pc.no_window_kwargs()
             )
@@ -358,7 +421,7 @@ class FFmpegManager:
     def _verify(self, path: str) -> bool:
         try:
             r = subprocess.run(
-                [path, '-version'], capture_output=True,
+                [path, '-version'], stdin=subprocess.DEVNULL, capture_output=True,
                 text=True, encoding='utf-8', errors='replace',
                 timeout=5, **pc.no_window_kwargs()
             )
@@ -371,7 +434,8 @@ class FFmpegManager:
             return ""
         try:
             r = subprocess.run(
-                [self.ffmpeg_path, '-version'], capture_output=True, text=True,
+                [self.ffmpeg_path, '-version'], stdin=subprocess.DEVNULL,
+                capture_output=True, text=True,
                 encoding='utf-8', errors='replace',
                 timeout=5, **pc.no_window_kwargs()
             )
@@ -394,15 +458,19 @@ class FFmpegManager:
             return None, None
 
         cache_key = _gpu_cache_key(self.ffmpeg_path)
-        if cache_key in _GPU_DETECT_CACHE:
-            self._apply_status(_GPU_DETECT_CACHE[cache_key])
-            return self.gpu_type, self._hwaccel
+        # 锁内完成「查缓存 → 检测 → 回填」：并发 init() 不会重复实测，
+        # 也不会在 OrderedDict / dict 上竞态写。
+        with _GPU_CACHE_LOCK:
+            cached = _GPU_DETECT_CACHE.get(cache_key)
+            if cached is not None:
+                self._apply_status(cached)
+                return self.gpu_type, self._hwaccel
 
-        status = self._detect_gpu_status()
-        self._apply_status(status)
-        if cache_key is not None:
-            _GPU_DETECT_CACHE[cache_key] = status
-        return self.gpu_type, self._hwaccel
+            status = self._detect_gpu_status()
+            self._apply_status(status)
+            if cache_key is not None:
+                _GPU_DETECT_CACHE[cache_key] = status
+            return self.gpu_type, self._hwaccel
 
     def _apply_status(self, status: GPUStatus) -> None:
         """把检测结论同步到旧版 gpu_type / hwaccel 字段（仅可用时非空）"""
@@ -553,7 +621,8 @@ class FFmpegManager:
         """读取 ffmpeg -encoders 输出（失败返回空串）"""
         try:
             r = subprocess.run(
-                [self.ffmpeg_path, '-encoders'], capture_output=True,
+                [self.ffmpeg_path, '-encoders'], stdin=subprocess.DEVNULL,
+                capture_output=True,
                 text=True, encoding='utf-8', errors='replace',
                 timeout=10, **pc.no_window_kwargs()
             )
@@ -763,7 +832,8 @@ class FFmpegManager:
         try:
             r = subprocess.run(
                 [exe, '--query-gpu=name,driver_version', '--format=csv,noheader'],
-                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=8, **pc.no_window_kwargs()
             )
             if r.returncode != 0:
@@ -774,10 +844,11 @@ class FFmpegManager:
                 if not line:
                     continue
                 parts = [p.strip() for p in line.split(',')]
-                if len(parts) < 2 or not re.match(r'^\d', parts[1]):
+                if len(parts) < 2 or not re.match(r'^\d', parts[-1]):
                     # 格式不符（不是 nvidia-smi 的 csv 输出）→ 视为识别失败
                     continue
-                return parts[0], parts[1]
+                # 型号里若含逗号，驱动版本固定是最后一列，其余都归型号
+                return ', '.join(parts[:-1]), parts[-1]
         except (OSError, subprocess.SubprocessError):
             return '', ''
         return '', ''
@@ -803,31 +874,19 @@ class FFmpegManager:
             data = json.loads(text)
         except ValueError:
             data = None
-        if isinstance(data, dict):
-            data = [data]
-        if isinstance(data, list):
-            for item in data:
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get('Name') or '').strip()
-                driver = str(item.get('DriverVersion') or '').strip()
-                if name and not _VIRTUAL_ADAPTER_RE.search(name):
-                    adapters.append((name, driver))
-            if adapters:
-                return adapters
-        # 非 JSON（wmic 输出）时按行兜底解析
-        for line in text.splitlines():
-            line = line.strip()
-            if not line or ',' not in line:
-                continue
-            parts = [p.strip() for p in line.split(',')]
-            if len(parts) < 3:
-                continue
-            driver = parts[-1]
-            name = parts[-2]
-            if name and not _VIRTUAL_ADAPTER_RE.search(name):
-                adapters.append((name, driver))
-        return adapters
+        if data is not None:
+            items = [data] if isinstance(data, dict) else data
+            if isinstance(items, list):
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get('Name') or '').strip()
+                    driver = str(item.get('DriverVersion') or '').strip()
+                    if name and not _VIRTUAL_ADAPTER_RE.search(name):
+                        adapters.append((name, driver))
+            return adapters
+        # 非 JSON（wmic 输出）按 CSV 兜底解析：型号含逗号时不能直接 split(',')
+        return _parse_wmic_csv(text)
 
     def _probe_macos_adapters(self) -> List[Tuple[str, str]]:
         """macOS：用 ``system_profiler SPDisplaysDataType -json`` 解析显示芯片
@@ -847,7 +906,8 @@ class FFmpegManager:
         try:
             r = subprocess.run(
                 [exe, 'SPDisplaysDataType', '-json'],
-                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=15, **pc.no_window_kwargs()
             )
         except (OSError, subprocess.SubprocessError):
@@ -905,7 +965,8 @@ class FFmpegManager:
         try:
             r = subprocess.run(
                 [exe, '-nn'],
-                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=10, **pc.no_window_kwargs()
             )
         except (OSError, subprocess.SubprocessError):
@@ -938,7 +999,8 @@ class FFmpegManager:
             r = subprocess.run(
                 ['wmic', 'path', 'win32_VideoController', 'get',
                  'Name,DriverVersion', '/format:csv'],
-                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=10, **pc.no_window_kwargs()
             )
             return r.stdout or ''
@@ -953,7 +1015,8 @@ class FFmpegManager:
         try:
             r = subprocess.run(
                 [exe, '-NoProfile', '-NonInteractive', '-Command', command],
-                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=15, **pc.no_window_kwargs()
             )
             if r.returncode != 0:
@@ -987,7 +1050,8 @@ class FFmpegManager:
                 [self.ffmpeg_path, '-hide_banner', '-loglevel', 'error',
                  '-f', 'lavfi', '-i', 'color=size=256x256:rate=1:duration=1',
                  '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'],
-                capture_output=True, text=True, encoding='utf-8', errors='replace',
+                stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                encoding='utf-8', errors='replace',
                 timeout=10, **pc.no_window_kwargs()
             )
             if r.returncode == 0:
@@ -1024,7 +1088,8 @@ class FFmpegManager:
                      '-f', 'lavfi', '-i', 'color=size=256x256:rate=1:duration=1',
                      '-vf', 'format=nv12,hwupload',
                      '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'],
-                    capture_output=True, text=True, encoding='utf-8', errors='replace',
+                    stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                    encoding='utf-8', errors='replace',
                     timeout=10, **pc.no_window_kwargs()
                 )
             except (OSError, subprocess.SubprocessError) as e:

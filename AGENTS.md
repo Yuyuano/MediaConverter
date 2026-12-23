@@ -8,6 +8,7 @@ MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与
 # 依赖（Windows 用 .venv\Scripts\...，Linux / macOS 用 .venv/bin/...）
 .venv\Scripts\pip install -r requirements.txt        # 运行 GUI / TUI
 .venv\Scripts\pip install -r requirements-dev.txt    # 含 ruff / pyinstaller（打包与静态检查）
+.venv\Scripts\pip install --require-hashes -r requirements.lock   # CI 同款可复现安装（改 requirements 后跑 scripts/gen_requirements_lock.py --prefer-installed 重新生成）
 
 # 运行
 .venv\Scripts\python main.py          # GUI

@@ -1,6 +1,8 @@
 import os
 import json
+import math
 import re
+import time
 import subprocess
 import logging
 import threading
@@ -18,6 +20,11 @@ _CROP_DETECT_RE = re.compile(r'crop=(\d+):(\d+):(\d+):(\d+)')
 
 _INFO_CACHE_MAX = 200
 _KEYFRAME_CACHE_MAX = 50
+#: 失败探测负缓存 TTL（秒）：批处理里的坏文件不必每次重新等 ffprobe 超时
+_FAILED_CACHE_TTL = 30.0
+_FAILED_CACHE_MAX = 200
+#: 探测子进程超时后 kill 的二次回收等待；communicate 二次等待上限
+_CAPTURE_KILL_WAIT = 5
 
 # ffprobe JSON 里合法的 pts_time 行（解析失败时的兜底路径）
 _JSON_PTS_RE = re.compile(r'"pts_time"\s*:\s*"([\d.]+)"')
@@ -104,6 +111,7 @@ class MediaProbe:
         self._mgr = ffmpeg_mgr
         self._info_cache: OrderedDict[tuple, dict] = OrderedDict()
         self._keyframe_cache: OrderedDict[tuple, List[float]] = OrderedDict()
+        self._failed_cache: OrderedDict[tuple, float] = OrderedDict()
         # ConversionQueue 会在线程池里共享同一个 MediaConverter / MediaProbe，
         # OrderedDict 的 get + move_to_end + popitem 组合不是原子的（会抛 KeyError）。
         self._cache_lock = threading.Lock()
@@ -115,13 +123,21 @@ class MediaProbe:
         self._active_processes: set = set()
 
     def cancel_active(self) -> None:
-        """终止本探测实例正在运行的 ffprobe/ffmpeg（退出 / 切视频时收尸）"""
+        """终止本探测实例正在运行的 ffprobe/ffmpeg（退出 / 切视频时收尸）。
+
+        kill 后短暂 ``wait(timeout=1)`` 回收；持有线程的 ``_run_capture`` 仍会在
+        finally 中兜底回收，避免僵尸进程或线程卡住时不断积累。
+        """
         with self._active_lock:
             processes = list(self._active_processes)
         for process in processes:
             try:
                 process.kill()
-            except OSError:
+            except (OSError, ValueError):
+                continue
+            try:
+                process.wait(timeout=1)
+            except (OSError, subprocess.TimeoutExpired, ValueError):
                 pass
 
     @property
@@ -156,15 +172,47 @@ class MediaProbe:
             while len(self._info_cache) > _INFO_CACHE_MAX:
                 self._info_cache.popitem(last=False)
 
+    def _failed_cache_hit(self, key: tuple) -> bool:
+        """负缓存命中判断（过期即删）"""
+        with self._cache_lock:
+            stamp = self._failed_cache.get(key)
+            if stamp is None:
+                return False
+            if time.monotonic() - stamp >= _FAILED_CACHE_TTL:
+                self._failed_cache.pop(key, None)
+                return False
+            self._failed_cache.move_to_end(key)
+            return True
+
+    def _failed_cache_put(self, key: tuple) -> None:
+        with self._cache_lock:
+            self._failed_cache[key] = time.monotonic()
+            self._failed_cache.move_to_end(key)
+            while len(self._failed_cache) > _FAILED_CACHE_MAX:
+                self._failed_cache.popitem(last=False)
+
+    def _failed_cache_clear(self, key: tuple) -> None:
+        with self._cache_lock:
+            self._failed_cache.pop(key, None)
+
     def get_info(self, filepath: str) -> dict:
         key = self._cache_key(filepath)
         cached = self._cache_get(key)
         if cached is not None:
-            return cached
+            # 返回副本：调用方修改结果不能污染共享缓存（队列线程池共享同一实例）
+            return dict(cached)
+        if self._failed_cache_hit(key):
+            return {}
         info = self._probe_raw(filepath)
         if info:
-            self._cache_put(key, info)
-        return info
+            self._failed_cache_clear(key)
+            self._cache_put(key, dict(info))
+            return dict(info)
+        # 只有 ffprobe 真正可用时的失败才进入负缓存；初始化前（路径为空）
+        # 不能缓存失败，否则 ffprobe 就绪后 TTL 内仍拿不到信息。
+        if self._ffprobe_path:
+            self._failed_cache_put(key)
+        return {}
 
     def _probe_raw(self, filepath: str) -> dict:
         if not self._ffprobe_path:
@@ -179,38 +227,40 @@ class MediaProbe:
             filepath
         ]
         try:
-            r = subprocess.run(
-                cmd, capture_output=True, text=True,
-                encoding='utf-8', errors='replace',
-                **pc.no_window_kwargs(),
-                timeout=FFMPEG_SUBPROCESS_TIMEOUT
-            )
-            if r.returncode != 0 or not r.stdout.strip():
+            returncode, stdout, _stderr = self._run_capture(
+                cmd, FFMPEG_SUBPROCESS_TIMEOUT)
+            if returncode != 0 or not (stdout or '').strip():
                 return {}
-            data = json.loads(r.stdout)
+            data = json.loads(stdout)
             return self._flatten_info(data)
-        except (OSError, subprocess.SubprocessError, json.JSONDecodeError, ValueError):
+        except (OSError, subprocess.SubprocessError, json.JSONDecodeError,
+                ValueError, TypeError, AttributeError):
             return {}
 
     def _flatten_info(self, data: dict) -> dict:
+        """把 ffprobe JSON 压平为摘要字典；非对象/异常形状一律容错返回空结构"""
+        if not isinstance(data, dict):
+            return {}
         info = {}
         streams = data.get('streams') or []
-        if streams:
+        if isinstance(streams, list) and streams and isinstance(streams[0], dict):
             s = streams[0]
             for k in ('width', 'height', 'duration', 'r_frame_rate', 'codec_name', 'bit_rate'):
                 if k in s and s[k] is not None:
                     info[k] = str(s[k])
         fmt = data.get('format') or {}
-        for k in ('duration', 'size', 'bit_rate', 'format_name'):
-            if k in fmt and fmt[k] is not None:
-                info[k] = str(fmt[k])
+        if isinstance(fmt, dict):
+            for k in ('duration', 'size', 'bit_rate', 'format_name'):
+                if k in fmt and fmt[k] is not None:
+                    info[k] = str(fmt[k])
         return info
 
     def get_duration(self, filepath: str) -> float:
         info = self.get_info(filepath)
         if info:
             try:
-                return float(info.get('duration', 0) or 0)
+                value = float(info.get('duration', 0) or 0)
+                return value if math.isfinite(value) and value >= 0 else 0.0
             except (ValueError, TypeError):
                 return 0.0
         if not self._ffprobe_path:
@@ -223,13 +273,15 @@ class MediaProbe:
             filepath
         ]
         try:
-            r = subprocess.run(
-                cmd, capture_output=True, text=True,
-                encoding='utf-8', errors='replace',
-                **pc.no_window_kwargs(),
-                timeout=FFMPEG_SUBPROCESS_TIMEOUT
-            )
-            return float(r.stdout.strip()) if r.stdout.strip() else 0.0
+            returncode, stdout, _stderr = self._run_capture(
+                cmd, FFMPEG_SUBPROCESS_TIMEOUT)
+            if returncode != 0:
+                return 0.0
+            text = (stdout or '').strip()
+            if not text:
+                return 0.0
+            value = float(text)
+            return value if math.isfinite(value) and value >= 0 else 0.0
         except (OSError, subprocess.SubprocessError, ValueError):
             return 0.0
 
@@ -267,7 +319,7 @@ class MediaProbe:
         key = self._cache_key(filepath)
         cached = self._cache_get_cached(self._keyframe_cache, key)
         if cached is not None:
-            return cached
+            return list(cached)
         cmd = [
             self._ffprobe_path, '-v', 'error',
             '-select_streams', 'v:0',
@@ -284,7 +336,7 @@ class MediaProbe:
         frames = parse_keyframe_times(stdout)
         self._cache_put_cached(
             self._keyframe_cache, key, frames, _KEYFRAME_CACHE_MAX)
-        return frames
+        return list(frames)
 
     def get_streams(self, filepath: str) -> List[Dict]:
         """探测音轨 / 字幕轨列表（多轨选择 UI 用）
@@ -356,7 +408,7 @@ class MediaProbe:
             return None
         try:
             duration = float(info.get('duration', 0) or 0)
-            if duration == 0:
+            if not math.isfinite(duration) or duration <= 0:
                 return None
             if opts.bitrate:
                 bitrate_str = opts.bitrate.lower()
@@ -366,6 +418,8 @@ class MediaProbe:
                     bitrate = float(bitrate_str[:-1]) * 1000
                 else:
                     bitrate = float(bitrate_str)
+                if not math.isfinite(bitrate) or bitrate < 0:
+                    return None
                 total_bits = bitrate * duration
                 size_mb = (total_bits / 8) / (1024 * 1024)
                 audio_bitrate = 128000
@@ -375,42 +429,100 @@ class MediaProbe:
                         audio_bitrate = float(ab_str[:-1]) * 1000
                     elif ab_str.endswith('m'):
                         audio_bitrate = float(ab_str[:-1]) * 1000000
+                    else:
+                        audio_bitrate = float(ab_str)
+                if not math.isfinite(audio_bitrate) or audio_bitrate < 0:
+                    return None
                 audio_size_mb = (audio_bitrate * duration / 8) / (1024 * 1024)
-                return size_mb + audio_size_mb
+                total_mb = size_mb + audio_size_mb
+                return total_mb if math.isfinite(total_mb) and total_mb >= 0 else None
             if opts.quality is not None:
                 input_size_mb = int(info.get('size', 0) or 0) / (1024 * 1024)
-                quality_factor = (23 - opts.quality) / 6
-                return input_size_mb * (2 ** quality_factor)
-        except (ValueError, ZeroDivisionError, TypeError) as e:
+                quality = float(opts.quality)
+                if not math.isfinite(quality):
+                    return None
+                # 视频质量合法域 0-51；钳制后再算 2**factor，避免 OverflowError
+                quality = max(0.0, min(51.0, quality))
+                quality_factor = (23 - quality) / 6
+                estimated = input_size_mb * (2 ** quality_factor)
+                return estimated if math.isfinite(estimated) and estimated >= 0 else None
+        except (ValueError, ZeroDivisionError, TypeError, OverflowError,
+                ArithmeticError) as e:
             logger.debug(f"无法估算输出大小: {e}")
         return None
 
+    @staticmethod
+    def _kill_and_reap(process) -> None:
+        """kill 并等待回收子进程（超时 / 异常路径收尸用）"""
+        try:
+            process.kill()
+        except (OSError, ValueError, AttributeError):
+            pass
+        try:
+            process.wait(timeout=_CAPTURE_KILL_WAIT)
+        except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+            pass
+
+    @staticmethod
+    def _close_process_pipes(process) -> None:
+        for stream_name in ('stdout', 'stderr', 'stdin'):
+            stream = getattr(process, stream_name, None)
+            close = getattr(stream, 'close', None)
+            if callable(close):
+                try:
+                    close()
+                except (OSError, ValueError):
+                    pass
+
     def _run_capture(self, cmd: list, timeout: int):
         """运行 ffmpeg 并收集输出；子进程登记到 converter 的活跃进程表。
+
+        stdin 固定为 DEVNULL（不与父进程 / TUI 终端共享 stdin）；超时先 kill 再
+        ``communicate(timeout=5)``，若孙进程仍占着管道则关闭管道并 wait 收尸，
+        不会永久阻塞。登记与注销都在 try/finally 内，``process_start`` 抛错也
+        不会泄漏子进程。
 
         Returns:
             Tuple[int, str, str]: (returncode, stdout, stderr)
         """
         process = subprocess.Popen(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            cmd, stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             text=True, encoding='utf-8', errors='replace',
             **pc.no_window_kwargs())
-        with self._active_lock:
-            self._active_processes.add(process)
-        if self._process_start is not None:
-            self._process_start(process)
+        registered = False
         try:
+            with self._active_lock:
+                self._active_processes.add(process)
+            registered = True
+            if self._process_start is not None:
+                self._process_start(process)
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
             except subprocess.TimeoutExpired:
-                process.kill()
-                stdout, stderr = process.communicate()
+                self._kill_and_reap(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=5)
+                except (subprocess.TimeoutExpired, OSError, ValueError):
+                    stdout, stderr = '', ''
+                    self._close_process_pipes(process)
+                    try:
+                        process.wait(timeout=2)
+                    except (OSError, subprocess.TimeoutExpired):
+                        pass
             return process.returncode, stdout or '', stderr or ''
         finally:
-            with self._active_lock:
-                self._active_processes.discard(process)
-            if self._process_end is not None:
-                self._process_end(process)
+            try:
+                if process.poll() is None:
+                    self._kill_and_reap(process)
+            except (OSError, ValueError):
+                pass
+            self._close_process_pipes(process)
+            if registered:
+                with self._active_lock:
+                    self._active_processes.discard(process)
+                if self._process_end is not None:
+                    self._process_end(process)
 
     def detect_crop(self, filepath: str) -> Optional[Dict]:
         if not self._ffmpeg_path:

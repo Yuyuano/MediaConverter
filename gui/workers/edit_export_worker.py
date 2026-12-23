@@ -38,7 +38,6 @@ class EditExportWorker(MediaWorker):
                     self.log.emit('error', 'FFmpeg 未找到或初始化失败')
                     self.done.emit(False, '')
                     return
-            self.converter.reset_cancellation()
             self._bridge_callbacks()
             for note in self.plan.notes:
                 self.log.emit('info', f'[高级处理] {note}')

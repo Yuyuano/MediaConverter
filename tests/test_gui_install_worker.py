@@ -36,10 +36,29 @@ class TestInstallFFmpegWorker(unittest.TestCase):
         worker = InstallFFmpegWorker()
         from unittest.mock import patch
         with patch('core.ffmpeg_setup.install_ffmpeg_via_winget',
-                   side_effect=lambda on_log=None: (on_log and on_log('installed'), True)[1]):
+                   side_effect=lambda on_log=None, cancel=None:
+                   (on_log and on_log('installed'), True)[1]) as install:
             logs, results = self._run_worker(worker)
         self.assertEqual(results, [True])
         self.assertIn('installed', logs)
+        # 取消事件必须传给 core（P2 updater #19 UI 侧接线）
+        self.assertIsNotNone(install.call_args.kwargs.get('cancel'))
+
+    def test_cancel_marks_worker_cancelled(self):
+        """取消后 done(False) 且 was_cancelled=True，MainWindow 不弹「安装失败」。"""
+        worker = InstallFFmpegWorker()
+        from unittest.mock import patch
+
+        def fake_install(on_log=None, cancel=None):
+            self.assertIsNotNone(cancel)
+            worker.cancel()
+            return False
+
+        with patch('core.ffmpeg_setup.install_ffmpeg_via_winget',
+                   side_effect=fake_install):
+            _logs, results = self._run_worker(worker)
+        self.assertEqual(results, [False])
+        self.assertTrue(worker.was_cancelled)
 
     def test_failure_returncode(self):
         from unittest.mock import patch

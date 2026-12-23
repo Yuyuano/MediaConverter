@@ -14,6 +14,7 @@ import contextlib
 import io
 import os
 import plistlib
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -349,6 +350,71 @@ class TestFullVariantPerPlatform(unittest.TestCase):
                 self.assertFalse(build.download_ffmpeg(Path(tmp)))
             self.assertIn('仅支持 Windows', out.getvalue())
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+
+class TestFfmpegHashGate(unittest.TestCase):
+    """P0-3：官方发布包内置的 FFmpeg 必须可校验，默认拒绝未设哈希的下载。"""
+
+    def test_require_hash_defaults_to_true(self):
+        env = dict(os.environ)
+        env.pop('FFMPEG_REQUIRE_HASH', None)
+        project = Path(__file__).parent.parent
+        result = subprocess.run(
+            [sys.executable, '-c', 'import build; print(build.FFMPEG_REQUIRE_HASH)'],
+            cwd=str(project), env=env, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), 'True')
+
+    def test_download_refuses_missing_hash_before_network(self):
+        out = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp:
+            with fake_platform(windows=True), \
+                    patch.object(build, 'FFMPEG_REQUIRE_HASH', True), \
+                    patch.object(build, 'FFMPEG_SHA256', ''), \
+                    patch.object(build.urllib.request, 'urlopen',
+                                 side_effect=AssertionError('不应发起下载')) as urlopen, \
+                    contextlib.redirect_stdout(out):
+                self.assertFalse(build.download_ffmpeg(Path(tmp)))
+        self.assertIn('拒绝打包', out.getvalue())
+        urlopen.assert_not_called()
+
+    def test_download_rejects_hash_mismatch(self):
+        out = io.StringIO()
+
+        class _Response:
+            headers = {'Content-Length': '4'}
+
+            def __init__(self):
+                self._chunks = [b'abcd', b'']
+
+            def read(self, _size=-1):
+                return self._chunks.pop(0)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with fake_platform(windows=True), \
+                    patch.object(build, 'FFMPEG_REQUIRE_HASH', True), \
+                    patch.object(build, 'FFMPEG_SHA256', 'deadbeef'), \
+                    patch.object(build.urllib.request, 'urlopen',
+                                 return_value=_Response()), \
+                    contextlib.redirect_stdout(out):
+                self.assertFalse(build.download_ffmpeg(Path(tmp)))
+        self.assertIn('SHA256 不匹配', out.getvalue())
+
+    def test_release_workflow_pins_url_and_hash(self):
+        workflow = (Path(__file__).parent.parent / '.github' / 'workflows' /
+                    'release.yml').read_text(encoding='utf-8')
+        self.assertIn('FFMPEG_URL:', workflow)
+        # 必须是「具体 build 的固定包」，不能退回滚动 URL
+        self.assertIn('builds/packages/ffmpeg-', workflow)
+        self.assertNotIn('builds/ffmpeg-release-essentials.zip', workflow)
+        self.assertIn('FFMPEG_SHA256:', workflow)
+        self.assertIn('FFMPEG_REQUIRE_HASH: \'true\'', workflow)
 
 
 class TestCopyDist(unittest.TestCase):

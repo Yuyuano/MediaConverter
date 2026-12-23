@@ -18,6 +18,8 @@ UI 传入的原始值（``ConvertRequest.options``）键名见 :func:`build_opti
 
 import logging
 import os
+import re
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
@@ -295,19 +297,6 @@ def _gpu_display_pair(status: Dict) -> Tuple[str, str]:
     if family is not None:
         return (family[1], family[2])
     return (_GPU_GENERIC_NAME, _GPU_GENERIC_NAME)
-
-
-def _gpu_display_name(status: Dict) -> str:
-    """
-    显卡展示名（中文优先，保留旧调用语义）
-
-    Args:
-        status: GPU 状态字典
-
-    Returns:
-        str: 可用于界面的显卡名称
-    """
-    return _gpu_display_pair(status)[0]
 
 
 def gpu_display_label(status: Optional[Dict]) -> str:
@@ -650,13 +639,31 @@ def is_core_gpu_log(message: str) -> bool:
             or is_core_gpu_noise(message))
 
 
+_CHINESE_RE = re.compile(r'[\u4e00-\u9fff]')
+
+# (中文前缀, English 前缀, 尾部含中文时是否放弃翻译)
+# 路径类尾部（输出文件名）里的中文是用户数据，可以保留；原因类尾部若是中文
+# 说明无法翻译，整行返回 None，由英文界面丢弃（避免「Conversion failed: 中文原因」）。
 _CORE_LOG_EN_MAP = (
-    ('转换成功: ', 'Conversion complete: '),
-    ('转换失败: ', 'Conversion failed: '),
-    ('FFmpeg 返回码: ', 'FFmpeg exit code: '),
-    ('错误: ', 'Error: '),
-    ('已删除未完成的输出文件: ', 'Removed incomplete output: '),
+    ('转换成功: ', 'Conversion complete: ', False),
+    ('转换失败: ', 'Conversion failed: ', True),
+    ('FFmpeg 返回码: ', 'FFmpeg exit code: ', False),
+    ('错误: ', 'Error: ', True),
+    ('已删除未完成的输出文件: ', 'Removed incomplete output: ', False),
 )
+
+
+def _has_chinese(text: str) -> bool:
+    """文本是否含中文字符（英文界面判定「半中半英」用）"""
+    return bool(_CHINESE_RE.search(str(text or '')))
+
+
+def _error_detail(exc: object) -> str:
+    """异常详情：英文界面下中文原因直接丢弃（返回空串），避免半中半英"""
+    text = str(exc)
+    if get_language() == 'en' and _has_chinese(text):
+        return ''
+    return text
 
 
 def localize_core_log(message: str) -> Optional[str]:
@@ -670,11 +677,14 @@ def localize_core_log(message: str) -> Optional[str]:
     text = str(message or '')
     if get_language() != 'en':
         return text
-    if not any('\u4e00' <= ch <= '\u9fff' for ch in text):
+    if not _has_chinese(text):
         return text
-    for prefix, english in _CORE_LOG_EN_MAP:
+    for prefix, english, strict_tail in _CORE_LOG_EN_MAP:
         if text.startswith(prefix):
-            return english + text[len(prefix):]
+            tail = text[len(prefix):]
+            if strict_tail and _has_chinese(tail):
+                return None
+            return english + tail
     if text == '转换已取消':
         return 'Conversion cancelled'
     if text.startswith('转换超时'):
@@ -816,22 +826,6 @@ def output_dir_for(request: ConvertRequest) -> str:
         return str(source.parent)
     validated = validate_output_dir(text)
     return validated if validated else str(source.parent)
-
-
-def is_output_dir_valid(request: ConvertRequest) -> bool:
-    """
-    判断用户填写的输出目录是否合法（空值视为合法＝源目录）
-
-    Args:
-        request: 转换请求
-
-    Returns:
-        bool: True 表示无需回退
-    """
-    text = str(request.output_dir or '').strip()
-    if not text:
-        return True
-    return validate_output_dir(text) is not None
 
 
 def output_path(request: ConvertRequest) -> str:
@@ -1089,7 +1083,11 @@ def build_options(converter, request: ConvertRequest) -> ConvertOptions:
 
     directory = str(request.output_dir or '').strip()
     if directory:
-        opts.output_dir = directory
+        # 输出目录必须先校验：非法目录（`..` / UNC / 保留设备名）不写进选项，
+        # 让输出真正落回源文件目录（converter 也会再校验一次 allowed_root）。
+        validated_dir = validate_output_dir(directory)
+        if validated_dir:
+            opts.output_dir = validated_dir
 
     return opts
 
@@ -1105,12 +1103,14 @@ def _set_callbacks(converter, events: Optional[Events]) -> None:
         converter: MediaConverter 实例
         events: 事件集合；None 时接空回调
     """
+    owner = _callbacks_owner(events)
     if events is None:
         converter.set_callbacks(
             on_log=lambda level, message: None,
             on_progress=lambda line: None,
             on_progress_pct=lambda percent: None,
             on_eta=lambda text: None,
+            owner=owner,
         )
         return
     converter.set_callbacks(
@@ -1118,7 +1118,13 @@ def _set_callbacks(converter, events: Optional[Events]) -> None:
         on_progress=lambda line: events.emit_progress(line),
         on_progress_pct=lambda percent: events.emit_pct(percent),
         on_eta=lambda text: events.emit_eta(text),
+        owner=owner,
     )
+
+
+def _callbacks_owner(events: Optional[Events]) -> Optional[int]:
+    """回调代际 owner：以事件集合对象身份作为持有者标识（代际防护）"""
+    return id(events) if events is not None else None
 
 
 def _ensure_ffmpeg(converter, events: Optional[Events]) -> bool:
@@ -1249,21 +1255,28 @@ def bootstrap(converter, events: Optional[Events] = None) -> Dict:
     """
     if events is not None:
         events.emit_phase('init')
+    proxy = _BootstrapLogFilter(events) if events is not None else None
+    owner = _callbacks_owner(proxy)
+    error = ''
     try:
-        _set_callbacks(
-            converter,
-            _BootstrapLogFilter(events) if events is not None else None,
-        )
+        _set_callbacks(converter, proxy)
         ok = bool(converter.init())
-    except (OSError, RuntimeError, ValueError):
+    except (OSError, RuntimeError, ValueError) as exc:
         logger.error('TUI 初始化 FFmpeg 失败', exc_info=True)
         ok = False
+        error = str(exc) or 'init-failed'
+        if events is not None:
+            events.emit_log('error', t(
+                'FFmpeg 初始化异常，请查看日志',
+                'FFmpeg initialization failed; see the log',
+            ))
     finally:
-        converter.reset_callbacks()
+        converter.reset_callbacks(owner=owner)
 
     detected = detect_ffmpeg_info()
     return {
         'ok': ok,
+        'error': error,
         'ffmpeg': converter.ffmpeg_path or detected.get('path'),
         'source': detected.get('source'),
         'gpu_type': converter.gpu_type,
@@ -1309,8 +1322,13 @@ def run_conversion(
     """
     执行一次单文件转换（阻塞，需在工作线程调用）
 
-    内部流程：确保 FFmpeg → 构建参数 → 解冻取消状态 → ``converter.convert``。
+    内部流程：确保 FFmpeg → 构建参数 → ``converter.convert``。
     取消（``converter.cleanup()``）会让本次转换返回 False。
+
+    **不要在这里调用 ``reset_cancellation()``**：它在后台线程里 clear 取消
+    标志，会把「任务刚启动、线程还没跑到这行」期间用户按下的取消吞掉。
+    取消授权由 UI 线程在派发 worker **之前**完成（见 ``tui.app._start_convert``
+    / ``_on_batch_text``）。
 
     Args:
         converter: MediaConverter 实例
@@ -1327,7 +1345,6 @@ def run_conversion(
 
     try:
         _set_callbacks(converter, events)
-        converter.reset_cancellation()
         opts = build_options(converter, request)
         target = output_path(request)
         if events is not None:
@@ -1339,10 +1356,16 @@ def run_conversion(
     except (OSError, ValueError, RuntimeError) as exc:
         logger.error('转换异常: %s', exc, exc_info=True)
         if events is not None:
-            events.emit_log('error', t(f'转换异常: {exc}', f'Conversion failed: {exc}'))
+            detail = _error_detail(exc)
+            if detail:
+                events.emit_log('error', t(
+                    f'转换异常: {detail}', f'Conversion failed: {detail}'))
+            else:
+                events.emit_log('error', t(
+                    '转换异常，请查看日志', 'Conversion failed; see the log'))
         return False
     finally:
-        converter.reset_callbacks()
+        converter.reset_callbacks(owner=_callbacks_owner(events))
 
     if events is not None:
         if success:
@@ -1361,6 +1384,12 @@ def run_batch(
 ) -> Tuple[int, int]:
     """
     执行批量转换（阻塞，需在工作线程调用）
+
+    批量默认 2 个 worker（与 GUI ``BatchWorker`` 对齐）共用同一个
+    ``MediaConverter``：core 侧已用锁保护在途输出登记 / 进程登记 / GPU 提示，
+    取消通过 ``ConversionQueue`` 的 owner 作用域（只终止本批的 ffmpeg）隔离。
+    TUI 侧只把进度汇总到批量进度条，不在批量期间显示单任务的原始
+    ``#ffmpeg-line`` / ``#eta``（多个任务会互相穿插）。
 
     Args:
         converter: MediaConverter 实例
@@ -1403,16 +1432,22 @@ def run_batch(
                            build_options(converter, request))
         if on_queue is not None:
             on_queue(queue)
-        converter.reset_cancellation()
         results = queue.process()
     except (OSError, ValueError, RuntimeError) as exc:
         logger.error('批量转换异常: %s', exc, exc_info=True)
         if events is not None:
-            events.emit_log('error', t(f'批量转换异常: {exc}',
-                                       f'Batch conversion failed: {exc}'))
+            detail = _error_detail(exc)
+            if detail:
+                events.emit_log('error', t(
+                    f'批量转换异常: {detail}',
+                    f'Batch conversion failed: {detail}'))
+            else:
+                events.emit_log('error', t(
+                    '批量转换异常，请查看日志',
+                    'Batch conversion failed; see the log'))
         return (0, len(tasks))
     finally:
-        converter.reset_callbacks()
+        converter.reset_callbacks(owner=_callbacks_owner(events))
 
     success_count = sum(1 for result in results if result)
     return (success_count, len(results))
@@ -1498,16 +1533,20 @@ def batch_requests_from_text(
     seen = set()
     for raw_line in str(text or '').splitlines():
         line = raw_line.strip().strip('"').strip("'")
-        if not line or line in seen:
+        if not line:
             continue
-        seen.add(line)
+        # 去重按平台路径规则（Windows 大小写不敏感）归一，避免同一文件写两遍
+        key = os.path.normcase(os.path.abspath(line))
+        if key in seen:
+            continue
+        seen.add(key)
         if not os.path.isfile(line):
             invalid.append(line)
             continue
         actual_type = media_type_of(line)
-        if actual_type and actual_type != media_type:
+        if not actual_type or actual_type != media_type:
             # 与 GUI 批量对话框一致：输入类型与当前转换页不匹配时跳过，
-            # 不能拿「视频页的 mp4」去硬转一张图片。
+            # 不能拿「视频页的 mp4」去硬转一张图片；未知扩展名同样不能放行。
             invalid.append(line)
             continue
         requests.append(ConvertRequest(
@@ -1534,6 +1573,7 @@ def _install_failure_payload(converter) -> Dict:
     return {
         'ok': False,
         'installed': False,
+        'cancelled': False,
         'ffmpeg': converter.ffmpeg_path,
         'source': None,
         'gpu_type': converter.gpu_type,
@@ -1543,7 +1583,8 @@ def _install_failure_payload(converter) -> Dict:
     }
 
 
-def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
+def install_ffmpeg(converter, events: Optional[Events] = None,
+                   cancel: Optional[threading.Event] = None) -> Dict:
     """
     应用内自动安装 FFmpeg（Windows：winget）并重新初始化转换器（阻塞，需在工作线程调用）
 
@@ -1558,9 +1599,11 @@ def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
     Args:
         converter: MediaConverter 实例
         events: 事件集合（用于日志/阶段提示）
+        cancel: 取消事件；置位后 core.ffmpeg_setup 终止 winget 进程树
 
     Returns:
-        Dict: 与 :func:`bootstrap` 相同结构，另含 ``installed`` 表示安装是否成功
+        Dict: 与 :func:`bootstrap` 相同结构，另含 ``installed``（安装是否成功）
+        与 ``cancelled``（是否被用户取消）
     """
     if not auto_install_supported():
         if events is not None:
@@ -1588,20 +1631,28 @@ def install_ffmpeg(converter, events: Optional[Events] = None) -> Dict:
 
     installed = False
     try:
-        installed = ffmpeg_setup.install_ffmpeg_via_winget(on_log=_log)
+        installed = ffmpeg_setup.install_ffmpeg_via_winget(
+            on_log=_log, cancel=cancel)
     except (OSError, RuntimeError, ValueError):
         logger.error('winget 安装 FFmpeg 异常', exc_info=True)
         installed = False
 
     if not installed:
+        cancelled = bool(cancel is not None and cancel.is_set())
         if events is not None:
-            events.emit_log('error', t(
-                '自动安装 FFmpeg 失败，请手动安装或把 {exe} 放到程序目录',
-                'Automatic FFmpeg installation failed; install manually or put '
-                '{exe} next to the program',
-                exe=pc.FFMPEG_EXE,
-            ))
-        return _install_failure_payload(converter)
+            if cancelled:
+                events.emit_log('warning', t(
+                    '已取消 FFmpeg 安装', 'FFmpeg installation cancelled'))
+            else:
+                events.emit_log('error', t(
+                    '自动安装 FFmpeg 失败，请手动安装或把 {exe} 放到程序目录',
+                    'Automatic FFmpeg installation failed; install manually or put '
+                    '{exe} next to the program',
+                    exe=pc.FFMPEG_EXE,
+                ))
+        payload = _install_failure_payload(converter)
+        payload['cancelled'] = cancelled
+        return payload
 
     # 安装成功后重新探测并初始化（本机优先、内置兜底）
     result = bootstrap(converter, events)

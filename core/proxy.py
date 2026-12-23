@@ -17,6 +17,7 @@
 * ``-fps_mode vfr``：保持源时间戳，不按帧率复制 / 丢帧（预览音画同步依赖它）。
 """
 
+from pathlib import Path
 from typing import Tuple
 
 from .preview_quality import smart_needs_proxy as _smart_needs_proxy
@@ -25,6 +26,10 @@ from .preview_quality import smart_needs_proxy as _smart_needs_proxy
 PROXY_HEIGHT = 720
 #: 代理目标宽度（px）：只用于源分辨率未知时的兜底 scale 上限
 PROXY_WIDTH = 1280
+#: 精确缩放允许的最大目标宽度（px）：极宽源算出的宽度超过它时改用兜底
+#: ``force_original_aspect_ratio=decrease``（宽高都被 1280×720 框住），
+#: 避免生成超大 ``scale=`` 让 x264 失败。
+MAX_PROXY_WIDTH = 4096
 #: 代理视频质量（CRF 越大越糊、文件越小；28 是预览常用的「够看」档）
 PROXY_CRF = 28
 #: x264 编码预设（veryfast 在速度 / 体积间折中）
@@ -79,7 +84,9 @@ def target_size(width, height, max_height: int = PROXY_HEIGHT) -> Tuple[int, int
 
     Returns:
         Tuple[int, int]: ``(宽, 高)``，宽高均为偶数且不小于 2；宽高异常（≤0 /
-        非数字）时返回 ``(0, 0)``，表示无法计算（调用方改用兜底 scale 表达式）
+        非数字）、偶数化后小于 2，或极宽源算出的宽度超过
+        :data:`MAX_PROXY_WIDTH` 时返回 ``(0, 0)``，表示无法安全计算
+        （调用方改用有界的兜底 ``force_original_aspect_ratio=decrease`` 表达式）
     """
     source_width = _as_int(width)
     source_height = _as_int(height)
@@ -90,9 +97,19 @@ def target_size(width, height, max_height: int = PROXY_HEIGHT) -> Tuple[int, int
         return (0, 0)
     if source_height <= limit:
         # 已经不比 720p 高：不放大，只把奇数修正成偶数（x264 4:2:0 要求）
-        return (_make_even(source_width), _make_even(source_height))
+        even_width = _make_even(source_width)
+        even_height = _make_even(source_height)
+        if (even_width <= 0 or even_height <= 0
+                or even_width > MAX_PROXY_WIDTH):
+            return (0, 0)
+        return (even_width, even_height)
     scaled_width = int(round(source_width * limit / source_height))
-    return (_make_even(scaled_width), _make_even(limit))
+    even_width = _make_even(scaled_width)
+    even_height = _make_even(limit)
+    if even_width <= 0 or even_height <= 0 or even_width > MAX_PROXY_WIDTH:
+        # 极宽 / 极窄源：让调用方走 force_original_aspect_ratio=decrease 兜底
+        return (0, 0)
+    return (even_width, even_height)
 
 
 def build_proxy_command(ffmpeg_path, source, output, *,
@@ -118,7 +135,12 @@ def build_proxy_command(ffmpeg_path, source, output, *,
 
     Returns:
         list: 完整命令参数列表（首项为 ``ffmpeg_path``，末项为 ``output``）
+
+    Raises:
+        ValueError: ``output`` 是符号链接或已存在的目录（拒绝让 FFmpeg 的
+            ``-y`` 跟随预置链接覆盖任意文件）
     """
+    _ensure_safe_output(output)
     command = [
         str(ffmpeg_path),
         '-hide_banner', '-nostdin', '-y',
@@ -173,11 +195,23 @@ def _as_int(value, default: int = 0) -> int:
 
 
 def _make_even(value) -> int:
-    """向下取偶数（x264 的 yuv420p 要求宽高为偶数），最小 2"""
+    """向下取偶数（x264 的 yuv420p 要求宽高为偶数）；小于 2 返回 0（交给兜底）"""
     number = _as_int(value)
     if number < 2:
-        return 2
+        return 0
     return number - (number % 2)
+
+
+def _ensure_safe_output(output) -> None:
+    """写前检查：输出路径不能是符号链接或目录（防预置链接被 ``-y`` 跟随覆盖）"""
+    path = Path(output)
+    try:
+        if path.is_symlink():
+            raise ValueError(f'预览代理输出路径是符号链接，已拒绝写入: {path}')
+        if path.is_dir():
+            raise ValueError(f'预览代理输出路径是目录，已拒绝写入: {path}')
+    except OSError as exc:
+        raise ValueError(f'无法检查预览代理输出路径: {path} ({exc})') from exc
 
 
 def _thread_count(value) -> int:

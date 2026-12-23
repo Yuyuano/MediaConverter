@@ -24,6 +24,12 @@ VersionInfoProductName={#APP_NAME}
 VersionInfoProductVersion={#APP_VERSION}
 VersionInfoVersion={#APP_VERSION}.0
 VersionInfoCopyright=Copyright © 2026 遇缘 · GPLv3
+; 可选代码签名：由 build_installer.py 在检测到证书环境变量时传入 /DSIGNTOOL_NAME 与
+; /S<name>=<signtool 命令>；未配置时本段不生效（本地构建照常，产物未签名）。
+; 注意：Inno 在设置 SignTool 时默认 SignedUninstaller=yes，卸载程序也会一并签名。
+#ifdef SIGNTOOL_NAME
+SignTool={#SIGNTOOL_NAME}
+#endif
 DefaultDirName={autopf}\{#APP_DIR}
 DefaultGroupName=MediaConverter
 DisableProgramGroupPage=yes
@@ -62,6 +68,11 @@ Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 ; 程序把历史 / 临时文件写在安装目录内；所有用户安装时授权普通用户可写
 Name: "{app}\history"; Permissions: users-modify
 Name: "{app}\tmp"; Permissions: users-modify
+
+[UninstallDelete]
+; 卸载时清理运行期临时目录（代理缓存 / sprites / 更新下载包等）；history/ 有意保留
+; （用户历史记录，不属于临时数据；如需彻底清除由用户手动删除）。
+Type: filesandordirs; Name: "{app}\tmp"
 
 [Icons]
 Name: "{group}\{#APP_SHORTCUT}"; Filename: "{app}\{#APP_EXE}"; WorkingDir: "{app}"

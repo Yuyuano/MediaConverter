@@ -9,6 +9,7 @@ v2 变化
 """
 import os
 import logging
+import threading
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
@@ -27,6 +28,8 @@ from core import updater
 from core.app_settings import AppSettings
 from gui import anim
 from gui import design as D
+from gui.helpers import escape_rich_text
+from gui.labels import GPU_VENDOR_LABELS
 from gui.theme import find_app_icon
 from gui.widgets.sidebar import Sidebar
 from gui.widgets.history_table import HistoryTable
@@ -59,14 +62,8 @@ _GPU_REASON_SHORT = {
     'verify_failed': '实测失败',
 }
 
-# 识别不到具体型号时的厂商展示名（macOS VideoToolbox / Linux VAAPI 也要认识）
-_GPU_VENDOR_LABELS = {
-    'nvidia': 'NVIDIA',
-    'amd': 'AMD',
-    'intel': 'Intel',
-    'apple': 'Apple (VideoToolbox)',
-    'vaapi': 'Intel/AMD (VAAPI)',
-}
+# 兼容旧引用：厂商展示名已收敛到 gui.labels
+_GPU_VENDOR_LABELS = GPU_VENDOR_LABELS
 
 
 def _as_text(value) -> str:
@@ -126,6 +123,7 @@ class MainWindow(QMainWindow):
         self._install_shortcuts()
         self._setup_tray()
         self._start_gpu_detect()
+        self._startup_cleanup_done = False
         # 启动后稍等主界面稳定再静默检查更新（默认开启：每天第一次启动检查一次，
         # 之后 6 小时内不再重复请求）。用带父对象的 QTimer：窗口关闭后定时器随
         # 窗口销毁，不会回调已析构的窗口。
@@ -189,6 +187,8 @@ class MainWindow(QMainWindow):
         # ── 状态栏：状态文本 | 硬件徽标 | 版本 ──
         self._status_label = QLabel("就绪")
         self._status_label.setObjectName("statusText")
+        # 状态栏会显示含文件名的状态消息：强制纯文本，避免 <...> 被当富文本
+        self._status_label.setTextFormat(Qt.TextFormat.PlainText)
         self.statusBar().addWidget(self._status_label, 1)
 
         self._gpu_badge = QLabel("硬件检测中…")
@@ -303,6 +303,39 @@ class MainWindow(QMainWindow):
     # ══════════════════════════════════════════════════════
     #  设置页 / 全局偏好
     # ══════════════════════════════════════════════════════
+    def showEvent(self, event):          # noqa: N802 (Qt 接口)
+        """窗口首次显示后异步清理过期临时文件（不阻塞启动）。"""
+        super().showEvent(event)
+        if not getattr(self, '_startup_cleanup_done', False):
+            self._startup_cleanup_done = True
+            # 纯文件系统清理放到守护线程：既不阻塞启动，也不依赖 QTimer
+            # （主窗口的 QTimer 被自动更新检查占用，测试也以单个替身替换）。
+            threading.Thread(
+                target=self._run_startup_cleanup,
+                name='mc-startup-cleanup', daemon=True).start()
+
+    def _run_startup_cleanup(self):
+        """启动后台清理过期临时文件（editor 域 ``cleanup_stale``；失败只写日志）。
+
+        接线点：``MainWindow.showEvent`` 首次显示时启动守护线程异步调用，
+        窗口先显示再清理，不阻塞启动；只清理 ``tmp/subs`` / ``tmp/sprites``
+        中超过保留期的内容，不碰用户输出目录。
+        """
+        for module_name, label in (('core.export_plan', 'export_plan'),
+                                   ('core.sprites', 'sprites')):
+            try:
+                module = __import__(module_name, fromlist=['cleanup_stale'])
+                cleaner = getattr(module, 'cleanup_stale', None)
+            except (ImportError, AttributeError) as exc:
+                logger.debug("启动清理 %s 不可用: %s", label, exc)
+                continue
+            if not callable(cleaner):
+                continue
+            try:
+                cleaner()
+            except (OSError, ValueError, RuntimeError, TypeError) as exc:
+                logger.warning("启动清理 %s 失败: %s", label, exc)
+
     def _apply_startup_settings(self):
         """启动时把 history/settings.json 的偏好应用到各页面。"""
         settings = self._app_settings
@@ -547,6 +580,18 @@ class MainWindow(QMainWindow):
         self._install_worker = worker
         worker.start()
 
+    def _cancel_install_worker(self):
+        """退出 / 关闭时取消 FFmpeg 自动安装（终止 winget 子进程，不静默留后台）。"""
+        worker = self._install_worker
+        if worker is None:
+            return
+        cancel = getattr(worker, 'cancel', None)
+        if callable(cancel):
+            try:
+                cancel()
+            except RuntimeError:
+                pass
+
     def _on_install_log(self, line: str):
         """安装器输出 → 状态栏 + 当前页面日志面板（不写死包管理器名）"""
         self._set_status(f"安装 FFmpeg: {line[:60]}")
@@ -557,8 +602,13 @@ class MainWindow(QMainWindow):
 
     def _on_install_done(self, success: bool):
         """安装结束：成功则重新初始化所有转换器"""
+        worker = self._install_worker
         self._install_worker = None
         if not success:
+            # 严格判断 bool：测试替身 / MagicMock 的任意属性都是 truthy
+            if getattr(worker, 'was_cancelled', False) is True:
+                self._set_status("已取消 FFmpeg 自动安装")
+                return
             self._set_status("FFmpeg 安装失败")
             QMessageBox.warning(
                 self, "安装失败",
@@ -681,10 +731,15 @@ class MainWindow(QMainWindow):
         box.setDefaultButton(tray_button)
         box.exec()
         clicked = box.clickedButton()
+        remember_checked = bool(remember.isChecked())
+        try:
+            box.deleteLater()
+        except RuntimeError:
+            pass
         if clicked is None or clicked is cancel_button:
             return 'cancel', False
         action = 'quit' if clicked is quit_button else 'tray'
-        return action, bool(remember.isChecked())
+        return action, remember_checked
 
     def _resolve_close_action(self) -> str:
         """决定这次关闭窗口的行为：``'tray'`` / ``'quit'`` / ``'cancel'``。"""
@@ -815,6 +870,33 @@ class MainWindow(QMainWindow):
                 continue
         return False
 
+    def _edit_has_unsaved_sequence(self) -> bool:
+        """剪辑页是否有未导出的序列改动。"""
+        checker = getattr(self.edit_page, 'has_unsaved_sequence', None)
+        if not callable(checker):
+            return False
+        try:
+            return bool(checker())
+        except (RuntimeError, TypeError):
+            return False
+
+    def _confirm_quit_with_pending_work(self) -> bool:
+        """退出前确认：转换 / 导出进行中，或剪辑页有未导出的序列。"""
+        reasons = []
+        if self._any_conversion_running():
+            reasons.append("还有转换 / 导出任务正在进行，退出会中断它们。")
+        if self._edit_has_unsaved_sequence():
+            reasons.append("剪辑页还有未导出的序列，退出后会丢失。")
+        if not reasons:
+            return True
+        answer = QMessageBox.question(
+            self, "确认退出",
+            '\n'.join(reasons) + "\n确定要退出程序吗？",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
     def _confirm_quit_while_converting(self) -> bool:
         """转换进行中点「退出」时确认一次；返回 True 表示可以退出。"""
         answer = QMessageBox.question(
@@ -827,7 +909,7 @@ class MainWindow(QMainWindow):
 
     def _quit_from_tray(self):
         """托盘菜单「退出」：绕过「关闭到托盘」，走正常清理后退出程序。"""
-        if self._any_conversion_running() and not self._confirm_quit_while_converting():
+        if not self._confirm_quit_with_pending_work():
             self._restore_from_tray()      # 取消退出：把窗口还给用户，别留在托盘里
             return
         self._force_quit = True
@@ -995,6 +1077,16 @@ class MainWindow(QMainWindow):
             )
             self._set_status("当前平台需手动更新，请从 Release 页下载")
             return
+        # 应用更新会重启程序：先确认没有会丢失的任务 / 未导出序列
+        if not self._confirm_quit_with_pending_work():
+            if self._update_dialog is not None:
+                try:
+                    self._update_dialog.reset_after_apply_failure(
+                        "已取消更新：还有任务正在运行或有未导出的剪辑序列")
+                except RuntimeError:
+                    pass
+            self._set_status("已取消更新（有任务正在运行）")
+            return
         try:
             # 安装前再复核一次 SHA256（纵深防御：缓存文件可能在下载与安装之间被替换）
             settings = getattr(self, '_update_settings', None)
@@ -1008,7 +1100,8 @@ class MainWindow(QMainWindow):
                     self._update_dialog.reset_after_apply_failure(str(exc))
                 except RuntimeError:
                     pass
-            QMessageBox.warning(self, "更新失败", str(exc))
+            # 更新器异常文本可能含路径 / 服务端返回内容：按纯文本提示
+            QMessageBox.warning(self, "更新失败", escape_rich_text(str(exc)))
             return
         self._set_status("正在更新，程序即将重启…")
         QTimer.singleShot(400, self._quit_for_update)
@@ -1088,7 +1181,9 @@ class MainWindow(QMainWindow):
     def _on_replay(self, record: dict):
         filepath = record.get('file', '')
         if not filepath or not os.path.isfile(filepath):
-            QMessageBox.warning(self, "提示", f"原文件已不存在:\n{filepath}")
+            QMessageBox.warning(
+                self, "提示",
+                escape_rich_text(f"原文件已不存在:\n{filepath}"))
             return
         fmt = record.get('format', '')
         mt = _fmt_to_media_type(fmt) if fmt else 'video'
@@ -1121,8 +1216,16 @@ class MainWindow(QMainWindow):
         if action == 'tray' and self._hide_to_tray():
             event.ignore()
             return
+        # 真正退出（无托盘 / 用户选「直接关闭」/ 记住直接关闭）：有任务或
+        # 未导出剪辑序列时先确认，不能无提示打断转换（P1 GUI #6）。
+        # 托盘「退出」与更新重启已各自确认（_force_quit=True）。
+        if action == 'quit' and not self._force_quit:
+            if not self._confirm_quit_with_pending_work():
+                event.ignore()
+                return
         self._teardown_tray()
         self._cleanup_update_ui()
+        self._cancel_install_worker()
         for conv in self._converters.values():
             conv.cleanup()
         try:
@@ -1145,4 +1248,20 @@ class MainWindow(QMainWindow):
             page.cleanup()
         self.edit_page.cleanup()
         self.batch_page.cleanup()
+        self.settings_page.cleanup()
+        self._wait_pending_workers()
         event.accept()
+
+    def _wait_pending_workers(self, budget_ms: int = 2000):
+        """关闭时对各页仍挂起的 worker（超时未退出的）做有界等待（P2 GUI #9）。"""
+        pages = list(self.pages.values()) + [self.edit_page, self.batch_page]
+        for page in pages:
+            waiter = getattr(page, 'wait_pending_workers', None)
+            if not callable(waiter):
+                continue
+            try:
+                remaining = waiter(budget_ms)
+            except (RuntimeError, TypeError):
+                continue
+            if remaining:
+                logger.warning("关闭时仍有 %s 个后台 worker 未退出", remaining)

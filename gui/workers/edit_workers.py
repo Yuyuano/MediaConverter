@@ -4,7 +4,10 @@
 所以 ``run()`` 内部把异常收敛成空结果，绝不把异常抛回 Qt。
 """
 import logging
+import os
 import subprocess
+import tempfile
+from pathlib import Path
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -22,6 +25,7 @@ class SpriteWorker(QThread):
         sprites_ready: ``SpriteIndex`` 或 ``None``（失败 / 取消）
     """
     sprites_ready = pyqtSignal(object)
+    failed = pyqtSignal(str, str)
 
     def __init__(self, converter, video: str, duration: float = 0.0):
         super().__init__()
@@ -50,7 +54,11 @@ class SpriteWorker(QThread):
                 return
             self.sprites_ready.emit(index)
         except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("生成时间轴缩略图失败: %s", exc)
+            logger.exception("生成时间轴缩略图失败: %s", exc)
+            self.failed.emit(self.video, str(exc))
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.exception("生成时间轴缩略图异常: %s", exc)
+            self.failed.emit(self.video, str(exc))
         finally:
             self._generator = None
 
@@ -81,8 +89,14 @@ class FrameGrabWorker(QThread):
         self.video = video
         self.position = float(position or 0.0)
         self._process = None
+        self._out_dir = None
+
+    def set_output_dir(self, directory):
+        """把截帧输出落到指定子目录（裁剪对话框用独立子目录，关闭时整目录清理）。"""
+        self._out_dir = Path(directory) if directory else None
 
     def run(self):
+        out = None
         try:
             if self.isInterruptionRequested():
                 self.frame_ready.emit(self.video, '')
@@ -91,9 +105,17 @@ class FrameGrabWorker(QThread):
             if not ffmpeg:
                 self.frame_ready.emit(self.video, '')
                 return
-            out_dir = tmp_dir() / 'crop'
+            out_dir = self._out_dir or (tmp_dir() / 'crop')
             out_dir.mkdir(parents=True, exist_ok=True)
-            out = out_dir / 'frame.png'
+            # 唯一文件名：剪辑页框选与转换页裁剪对话框可能同时截帧（旧实现共用
+            # 固定 frame.png 会互相覆盖）；调用方加载后负责删除。
+            fd, temp_name = tempfile.mkstemp(
+                prefix='frame_', suffix='.png', dir=str(out_dir))
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            out = Path(temp_name)
             cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
                    '-ss', f'{max(0.0, self.position):.3f}',
                    '-i', self.video, '-frames:v', '1', str(out)]
@@ -111,6 +133,7 @@ class FrameGrabWorker(QThread):
                 process.kill()
                 process.communicate()
                 logger.warning("框选截帧超时: %s", self.video)
+                self._remove(out)
                 self.frame_ready.emit(self.video, '')
                 return
             finally:
@@ -123,10 +146,25 @@ class FrameGrabWorker(QThread):
             else:
                 logger.warning("框选截帧失败（退出码 %s）: %s",
                                process.returncode, (stderr or '').strip()[-300:])
+                self._remove(out)
                 self.frame_ready.emit(self.video, '')
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-            logger.warning("框选截帧异常: %s", exc)
+            logger.exception("框选截帧异常: %s", exc)
+            self._remove(out)
             self.frame_ready.emit(self.video, '')
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.exception("框选截帧未预期异常: %s", exc)
+            self._remove(out)
+            self.frame_ready.emit(self.video, '')
+
+    @staticmethod
+    def _remove(path):
+        if path is None:
+            return
+        try:
+            Path(path).unlink(missing_ok=True)
+        except OSError:
+            pass
 
     def cancel(self):
         """请求取消并终止正在运行的 ffmpeg"""
@@ -146,6 +184,7 @@ class KeyframeWorker(QThread):
         keyframes_ready: ``(视频路径, List[float])``
     """
     keyframes_ready = pyqtSignal(str, object)
+    failed = pyqtSignal(str, str)
 
     def __init__(self, converter, video: str):
         super().__init__()
@@ -162,7 +201,15 @@ class KeyframeWorker(QThread):
                 return
             self.keyframes_ready.emit(self.video, list(frames or []))
         except (OSError, ValueError, RuntimeError) as exc:
-            logger.warning("探测关键帧失败: %s", exc)
+            logger.exception("探测关键帧失败（%s）: %s", self.video, exc)
+            self.failed.emit(self.video, str(exc))
+            if not self.isInterruptionRequested():
+                self.keyframes_ready.emit(self.video, [])
+        except Exception as exc:  # noqa: BLE001 - QThread.run 里逃出的异常会让进程 abort
+            logger.exception("探测关键帧异常（%s）: %s", self.video, exc)
+            self.failed.emit(self.video, str(exc))
+            if not self.isInterruptionRequested():
+                self.keyframes_ready.emit(self.video, [])
 
     def cancel(self):
         """请求取消并终止正在运行的 ffprobe"""

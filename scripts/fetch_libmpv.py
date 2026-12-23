@@ -40,6 +40,7 @@ FFmpeg 那样容易自行获取运行库，因此发布流水线（``.github/wor
 
 import argparse
 import hashlib
+import http.client
 import os
 import re
 import shutil
@@ -91,6 +92,11 @@ LICENSE_FILES: Tuple[Tuple[str, str, str], ...] = (
     ),
 )
 
+#: 单次下载的硬大小上限（256 MiB）：防止 URL 被篡改 / 镜像异常时无限写盘
+LIBMPV_MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+#: 许可证文件大小上限（1 MiB；GPL 全文约 35 KiB）
+LICENSE_MAX_DOWNLOAD_BYTES = 1 * 1024 * 1024
+
 #: 仓库根目录（本脚本在 ``<repo>/scripts/`` 下）与默认输出目录
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DEST = PROJECT_ROOT / 'libmpv'
@@ -136,8 +142,9 @@ def _validate_constants() -> None:
     """
     if not str(LIBMPV_VERSION).strip():
         raise FetchError('LIBMPV_VERSION 为空：必须写明固定的 mpv 版本')
-    if not LIBMPV_URL.startswith(('https://', 'http://')):
-        raise FetchError(f'LIBMPV_URL 不是 HTTP(S) 地址: {LIBMPV_URL}')
+    if not LIBMPV_URL.startswith('https://'):
+        # 与许可证 URL 的校验保持一致：只允许 HTTPS（防未来改成 http 留后门）
+        raise FetchError(f'LIBMPV_URL 必须是 HTTPS 地址: {LIBMPV_URL}')
     if 'latest' in LIBMPV_URL.lower():
         raise FetchError('LIBMPV_URL 不能指向 latest：必须固定到具体版本')
     if not LIBMPV_URL.lower().endswith(('.7z', '/download')):
@@ -170,6 +177,29 @@ def _verify_sha256(actual: str, expected: str, label: str) -> None:
         raise FetchError(f'{label} SHA256 不匹配：期望 {expected}，实际 {actual}')
 
 
+def _safe_unlink(path: Path) -> None:
+    """删除文件；失败只记日志，绝不掩盖原始错误（例如下载失败原因）。"""
+    try:
+        Path(path).unlink(missing_ok=True)
+    except OSError as exc:
+        print(f'[!] 清理临时文件失败: {path} ({exc})', file=sys.stderr)
+
+
+def _content_length(response) -> int:
+    """安全解析 Content-Length；缺失 / 非数字 / 非正数按 0（未知）处理。"""
+    try:
+        raw = response.headers.get('Content-Length')
+    except (AttributeError, TypeError):
+        return 0
+    if raw is None:
+        return 0
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return 0
+    return value if value > 0 else 0
+
+
 def download_file(
     url: str,
     target: Path,
@@ -177,6 +207,7 @@ def download_file(
     label: str = '文件',
     expected_size: Optional[int] = None,
     show_progress: bool = False,
+    max_bytes: Optional[int] = None,
 ) -> str:
     """下载 URL 到 target 并返回其 SHA256（不负责比对期望值）
 
@@ -186,6 +217,8 @@ def download_file(
         label: 日志 / 报错里使用的名称
         expected_size: 期望字节数（Content-Length 与实际写入都要等于它）
         show_progress: 是否打印下载进度（大文件用）
+        max_bytes: 大小上限（默认 :data:`LIBMPV_MAX_DOWNLOAD_BYTES`；给了
+            ``expected_size`` 时取二者较小值，超限立即中止并删除半成品）
 
     Returns:
         str: 下载内容的 SHA256（小写十六进制）
@@ -197,11 +230,17 @@ def download_file(
     target.parent.mkdir(parents=True, exist_ok=True)
     digest = hashlib.sha256()
     downloaded = 0
+    limit = LIBMPV_MAX_DOWNLOAD_BYTES if max_bytes is None else int(max_bytes)
+    if expected_size is not None:
+        limit = min(limit, int(expected_size))
     try:
         with urllib.request.urlopen(
                 urllib.request.Request(url, headers={'User-Agent': USER_AGENT}),
                 timeout=180) as response, open(target, 'wb') as out:
-            total = int(response.headers.get('Content-Length') or 0)
+            total = _content_length(response)
+            if total > limit:
+                raise FetchError(
+                    f'{label}大小超过上限（Content-Length {total} > {limit} 字节），已拒绝下载')
             while True:
                 chunk = response.read(1024 * 1024)
                 if not chunk:
@@ -209,6 +248,9 @@ def download_file(
                 out.write(chunk)
                 digest.update(chunk)
                 downloaded += len(chunk)
+                if downloaded > limit:
+                    raise FetchError(
+                        f'{label}超过大小上限（{limit} 字节），已中止下载')
                 if show_progress:
                     percent = min(100, int(downloaded * 100 / total)) if total > 0 else 0
                     total_text = f'{total / 1024 / 1024:.1f} MiB' if total > 0 else '未知大小'
@@ -216,14 +258,17 @@ def download_file(
                         f'\r[*] 下载进度: {percent:>3}% '
                         f'({downloaded / 1024 / 1024:.1f}/{total_text})')
                     sys.stdout.flush()
-    except (OSError, urllib.error.URLError, ValueError) as exc:
-        target.unlink(missing_ok=True)
+    except FetchError:
+        _safe_unlink(target)
+        raise
+    except (OSError, urllib.error.URLError, ValueError, http.client.HTTPException) as exc:
+        _safe_unlink(target)
         raise FetchError(f'{label}下载失败: {url} -> {exc}') from exc
     if show_progress:
         sys.stdout.write('\n')
         sys.stdout.flush()
     if expected_size is not None and downloaded != int(expected_size):
-        target.unlink(missing_ok=True)
+        _safe_unlink(target)
         raise FetchError(
             f'{label}大小不符：期望 {expected_size} 字节，实际 {downloaded} 字节'
             f'（可能拿错版本 / 下载被截断）')
@@ -236,25 +281,114 @@ def download_file(
 def find_7z() -> Optional[str]:
     """查找可用的 7z / 7zr / 7za 可执行文件
 
-    Windows runner 自带 7-Zip 但通常不在 PATH，因此同时探测
-    ``%ProgramFiles%\\7-Zip\\7z.exe`` 与 ``%ProgramFiles(x86)%\\7-Zip\\7z.exe``。
+    先探测系统管理的安装目录（``%ProgramFiles%\\7-Zip\\7z.exe`` 等绝对路径），
+    找不到才回退 PATH。绝对路径优先可避免被污染的 PATH 把任意同名程序当解压器
+    执行；脚本层不做平台判断（``os.name``），仅按环境变量是否存在探测。
 
     Returns:
         Optional[str]: 可执行文件路径；找不到返回 None
     """
+    for env_name in ('ProgramFiles', 'ProgramFiles(x86)', 'ProgramW6432'):
+        root = os.environ.get(env_name, '').strip()
+        if not root:
+            continue
+        for name in ('7z.exe', '7zr.exe'):
+            candidate = os.path.join(root, '7-Zip', name)
+            if os.path.isfile(candidate):
+                return candidate
     for name in ('7z', '7zr', '7za'):
         executable = shutil.which(name)
         if executable:
             return executable
-    if os.name == 'nt':
-        for root in (os.environ.get('ProgramFiles'), os.environ.get('ProgramFiles(x86)')):
-            if not root:
-                continue
-            for name in ('7z.exe', '7zr.exe'):
-                candidate = os.path.join(root, '7-Zip', name)
-                if os.path.isfile(candidate):
-                    return candidate
     return None
+
+
+def validate_member_names(names: Sequence[str]) -> None:
+    """校验压缩包条目名：拒绝绝对路径、盘符、``..`` 段、NUL 与空名。
+
+    解压前 fail-closed：只要有一个条目可疑就整体拒绝，而不是依赖解压器的
+    内部策略。
+
+    Raises:
+        FetchError: 存在可疑条目
+    """
+    for raw in names:
+        name = str(raw or '')
+        if not name or '\x00' in name:
+            raise FetchError(f'压缩包包含非法条目名: {raw!r}')
+        normalized = name.replace('\\', '/')
+        if normalized.startswith('/') or re.match(r'^[A-Za-z]:', normalized):
+            raise FetchError(f'压缩包包含绝对路径条目，已拒绝解压: {raw!r}')
+        segments = [part for part in normalized.split('/') if part not in ('', '.')]
+        if any(part == '..' for part in segments):
+            raise FetchError(f'压缩包包含越界条目（..），已拒绝解压: {raw!r}')
+
+
+def _is_within_directory(path: Path, root: Path) -> bool:
+    """``path`` 解析后是否仍在 ``root`` 内（防符号链接 / 路径穿越）"""
+    try:
+        Path(path).resolve().relative_to(Path(root).resolve())
+        return True
+    except (OSError, ValueError, RuntimeError):
+        return False
+
+
+def assert_safe_extract_tree(root: Path) -> None:
+    """解压后兜底校验：拒绝符号链接 / 重解析点与任何越界文件。
+
+    Raises:
+        FetchError: 解压结果含符号链接或越界路径
+    """
+    root = Path(root)
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+        for name in list(dirnames) + list(filenames):
+            path = Path(dirpath) / name
+            try:
+                if path.is_symlink():
+                    raise FetchError(f'解压结果包含符号链接，已拒绝: {path}')
+            except OSError as exc:
+                raise FetchError(f'校验解压结果失败: {path} ({exc})') from exc
+            if not _is_within_directory(path, root):
+                raise FetchError(f'解压结果越出目标目录，已拒绝: {path}')
+
+
+def _list_7z_members(executable: str, archive: Path) -> List[str]:
+    """用 ``7z l -slt`` 列出压缩包条目名（解压前做路径校验用）。
+
+    Raises:
+        FetchError: 7z 无法列出条目（fail-closed，不盲目解压）
+    """
+    command = [executable, 'l', '-slt', str(archive)]
+    try:
+        process = subprocess.run(
+            command, capture_output=True, text=True,
+            encoding='utf-8', errors='replace', timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise FetchError(f'列出 7z 条目失败（{executable}）: {exc}') from exc
+    if process.returncode != 0:
+        output = (process.stderr or process.stdout or '').strip().splitlines()
+        detail = ' / '.join(output[-5:]) if output else '（无输出）'
+        raise FetchError(f'列出 7z 条目失败（退出码 {process.returncode}）: {detail}')
+    members: List[str] = []
+    current_path: Optional[str] = None
+    current_is_archive = False
+    for line in (process.stdout or '').splitlines():
+        stripped = line.strip()
+        if not stripped:
+            if current_path is not None and not current_is_archive:
+                members.append(current_path)
+            current_path = None
+            current_is_archive = False
+            continue
+        if stripped.startswith('Path = '):
+            current_path = stripped[len('Path = '):].strip()
+        elif stripped.startswith('Type = '):
+            value = stripped[len('Type = '):].strip().lower()
+            if value in ('7z', 'zip', 'rar', 'tar', 'gzip', 'bzip2', 'xz', 'cab'):
+                current_is_archive = True
+    if current_path is not None and not current_is_archive:
+        members.append(current_path)
+    return members
 
 
 def _run_7z(executable: str, archive: Path, target: Path) -> None:
@@ -265,6 +399,7 @@ def _run_7z(executable: str, archive: Path, target: Path) -> None:
         archive: 压缩包路径
         target: 解压目标目录
     """
+    validate_member_names(_list_7z_members(executable, archive))
     command = [executable, 'x', str(archive), f'-o{target}', '-y']
     try:
         process = subprocess.run(
@@ -298,11 +433,27 @@ def _extract_with_py7zr(archive: Path, target: Path) -> None:
     target.mkdir(parents=True, exist_ok=True)
     try:
         with py7zr.SevenZipFile(archive, 'r') as handle:
+            getnames = getattr(handle, 'getnames', None)
+            if callable(getnames):
+                validate_member_names(getnames())
+            list_fn = getattr(handle, 'list', None)
+            if callable(list_fn):
+                try:
+                    infos = list(list_fn())
+                except (ArchiveError, OSError, ValueError, AttributeError, TypeError):
+                    infos = []
+                for info in infos:
+                    if getattr(info, 'is_symlink', False):
+                        raise FetchError(
+                            f'压缩包包含符号链接条目，已拒绝解压: {getattr(info, "filename", info)}')
             handle.extractall(path=target)
+    except FetchError:
+        raise
     except (ArchiveError, OSError, ValueError) as exc:
         raise FetchError(
             'py7zr 解压失败（shinchiro 的 mpv-dev 7z 含 BCJ2 过滤器，py7zr 不支持；'
             f'请改用 7-Zip 的 7z.exe）: {exc}') from exc
+    assert_safe_extract_tree(target)
 
 
 def extract_archive(archive: Path, target: Path) -> None:
@@ -322,11 +473,13 @@ def extract_archive(archive: Path, target: Path) -> None:
     if executable:
         try:
             _run_7z(executable, archive, target)
+            assert_safe_extract_tree(target)
             return
         except FetchError as exc:
             problems.append(str(exc))
     try:
         _extract_with_py7zr(archive, target)
+        assert_safe_extract_tree(target)
         return
     except FetchError as exc:
         problems.append(str(exc))
@@ -388,12 +541,36 @@ def copy_assets(extract_dir: Path, dest: Path) -> List[str]:
         raise FetchError(f'解压目录不存在: {extract_dir}')
     dest.mkdir(parents=True, exist_ok=True)
     copied: List[str] = []
-    for path in sorted(extract_dir.rglob('*')):
-        if not path.is_file() or not is_wanted_asset(path.name):
-            continue
-        target = dest / _target_name(path.name)
-        shutil.copy2(path, target)
-        copied.append(target.name)
+    # 不跟随符号链接（文件与目录都跳过）：防止归档里的符号链接把外部文件内容
+    # 复制进发布包；遍历用 os.walk(followlinks=False)。
+    for dirpath, dirnames, filenames in os.walk(extract_dir, followlinks=False):
+        safe_dirs = []
+        for name in sorted(dirnames):
+            directory = Path(dirpath) / name
+            try:
+                if directory.is_symlink():
+                    continue
+            except OSError:
+                continue
+            safe_dirs.append(name)
+        dirnames[:] = safe_dirs
+        for filename in sorted(filenames):
+            path = Path(dirpath) / filename
+            try:
+                if path.is_symlink() or not path.is_file():
+                    continue
+            except OSError:
+                continue
+            if not is_wanted_asset(path.name):
+                continue
+            target = dest / _target_name(path.name)
+            try:
+                if target.is_symlink():
+                    raise FetchError(f'安装目标路径是符号链接，已拒绝写入: {target}')
+            except OSError as exc:
+                raise FetchError(f'检查安装目标失败: {target} ({exc})') from exc
+            shutil.copy2(path, target)
+            copied.append(target.name)
     if not (dest / LIBMPV_DLL_NAME).is_file():
         raise FetchError(
             f'压缩包内未找到 {LIBMPV_DLL_NAME}（可能不是 mpv-dev 构建包），'
@@ -401,15 +578,18 @@ def copy_assets(extract_dir: Path, dest: Path) -> List[str]:
     return sorted(set(copied))
 
 
-def fetch_licenses(dest: Path) -> List[Path]:
+def fetch_licenses(dest: Path, temp_dir: Optional[Path] = None) -> List[Path]:
     """下载并按 SHA256 校验 libmpv 许可证文件到 dest
 
     上游 mpv-dev 7z 不含许可证文本（只有 DLL / 导入库 / 头文件），所以按
     ``LICENSE_FILES`` 的固定 URL 单独获取，保证 GUI 发布包能随附 GPLv2 全文与
-    Copyright 声明。
+    Copyright 声明。许可证先下载到 0700 临时目录、**重读文件**校验 SHA256 后
+    才 ``os.replace`` 到 dest（不在 dest 留可预测的 ``.part``）。
 
     Args:
         dest: 目标目录（``libmpv/``）
+        temp_dir: 临时下载目录（通常是 ``--dest`` 下的 0700 临时目录）；
+            缺省时临时创建并清理
 
     Returns:
         List[Path]: 已写入的许可证文件
@@ -419,18 +599,34 @@ def fetch_licenses(dest: Path) -> List[Path]:
     """
     dest = Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
+    own_temp = temp_dir is None
+    work_dir = (Path(temp_dir) if temp_dir is not None
+                else Path(tempfile.mkdtemp(prefix='.libmpv-license-', dir=str(dest))))
     fetched: List[Path] = []
-    for filename, url, expected_sha256 in LICENSE_FILES:
-        target = dest / filename
-        partial = dest / f'.{filename}.part'
-        try:
-            actual = download_file(url, partial, label=f'libmpv 许可证 {filename}')
-            _verify_sha256(actual, expected_sha256, f'libmpv 许可证 {filename}')
-            partial.replace(target)
-        finally:
-            partial.unlink(missing_ok=True)
-        fetched.append(target)
-        print(f'[+] 许可证 {filename}: SHA256 校验通过')
+    try:
+        for filename, url, expected_sha256 in LICENSE_FILES:
+            target = dest / filename
+            partial = work_dir / f'.{filename}.part'
+            try:
+                download_file(
+                    url, partial, label=f'libmpv 许可证 {filename}',
+                    max_bytes=LICENSE_MAX_DOWNLOAD_BYTES)
+                # 重读已落盘文件计算摘要（不信任流式摘要 / 传输层）
+                actual = sha256_file(partial)
+                _verify_sha256(actual, expected_sha256, f'libmpv 许可证 {filename}')
+                try:
+                    if target.is_symlink():
+                        raise FetchError(f'许可证目标路径是符号链接，已拒绝写入: {target}')
+                except OSError as exc:
+                    raise FetchError(f'检查许可证目标失败: {target} ({exc})') from exc
+                os.replace(partial, target)
+            finally:
+                _safe_unlink(partial)
+            fetched.append(target)
+            print(f'[+] 许可证 {filename}: SHA256 校验通过')
+    finally:
+        if own_temp:
+            shutil.rmtree(work_dir, ignore_errors=True)
     return fetched
 
 
@@ -451,10 +647,21 @@ def install_libmpv(dest: Path = DEFAULT_DEST) -> List[Path]:
     """
     _validate_constants()
     dest = Path(dest)
+    project_root = Path(PROJECT_ROOT).resolve()
+    try:
+        dest_resolved = dest.resolve()
+    except OSError as exc:
+        raise FetchError(f'无法解析输出目录: {dest} ({exc})') from exc
+    try:
+        dest_resolved.relative_to(project_root)
+    except ValueError as exc:
+        raise FetchError(
+            f'--dest 必须位于项目目录内（{project_root}），已拒绝: {dest_resolved}') from exc
+    dest = dest_resolved
     dest.mkdir(parents=True, exist_ok=True)
     # 清理上次异常退出可能残留的临时目录（都在 libmpv/ 内，不涉及用户数据）
     for stale in dest.glob('.libmpv-fetch-*'):
-        if stale.is_dir():
+        if stale.is_dir() and not stale.is_symlink():
             shutil.rmtree(stale, ignore_errors=True)
     temp_root = Path(tempfile.mkdtemp(prefix='.libmpv-fetch-', dir=str(dest)))
     try:
@@ -483,7 +690,7 @@ def install_libmpv(dest: Path = DEFAULT_DEST) -> List[Path]:
                 f'应至少 {LIBMPV_DLL_MIN_SIZE} 字节）：解压不完整或拿错包')
         print(f'[+] {LIBMPV_DLL_NAME} 大小正常（{dll_size / 1024 / 1024:.1f} MiB）')
 
-        licenses = fetch_licenses(dest)
+        licenses = fetch_licenses(dest, temp_root)
         print(f'[+] libmpv 安装完成: {dest.resolve()}')
         return [dest / name for name in names] + licenses
     finally:
@@ -513,7 +720,7 @@ def _probe_url(url: str) -> None:
     except urllib.error.HTTPError as exc:
         if exc.code not in (403, 405, 501):
             raise FetchError(f'URL 不可达（HTTP {exc.code}）: {url}') from exc
-    except (OSError, urllib.error.URLError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         raise FetchError(f'URL 不可达: {url} -> {exc}') from exc
 
     range_request = urllib.request.Request(
@@ -521,7 +728,7 @@ def _probe_url(url: str) -> None:
     try:
         with urllib.request.urlopen(range_request, timeout=60) as response:
             response.read(1)
-    except (OSError, urllib.error.URLError) as exc:
+    except (OSError, urllib.error.URLError, http.client.HTTPException) as exc:
         raise FetchError(f'URL 不可达（HEAD 与 Range GET 均失败）: {url} -> {exc}') from exc
 
 

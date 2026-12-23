@@ -7,6 +7,8 @@
 """
 
 import os
+import shutil
+import stat
 import tempfile
 import unittest
 from pathlib import Path
@@ -62,21 +64,100 @@ class DataRootTest(unittest.TestCase):
                 # 结果被缓存，不会再探针一次
                 self.assertEqual(paths.data_root(), user)
 
-    def test_last_resort_temp_dir(self):
-        """程序目录与用户目录都不可写时退到系统临时目录下的应用子目录"""
+    def _blocked_roots(self, tmp: str):
+        """用「同名文件占位」让程序目录 / 用户目录都不可写（不依赖 chmod 权限）。"""
+        root = Path(tmp) / 'ro' / 'app'
+        user = Path(tmp) / 'ro-user'
+        root.parent.mkdir(parents=True, exist_ok=True)
+        root.write_text('x', encoding='utf-8')
+        user.write_text('x', encoding='utf-8')
+        return root, user
+
+    def test_last_resort_private_temp_dir(self):
+        """程序目录与用户目录都不可写时：在系统临时目录下创建独占私有目录，不直接用共享临时根"""
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp) / 'ro' / 'app'
-            user = Path(tmp) / 'ro-user'
-            temp_fallback = Path(tempfile.gettempdir()) / 'MediaConverter'
-
-            def fake_writable(directory: Path) -> bool:
-                return Path(directory) == temp_fallback
-
+            temp_root = Path(tmp) / 'systmp'
+            temp_root.mkdir()
+            root, user = self._blocked_roots(tmp)
             with patch.object(paths, 'program_dir', return_value=root), \
                     patch.object(paths, 'user_data_dir', return_value=user), \
-                    patch.object(paths, '_ensure_writable', side_effect=fake_writable):
+                    patch.object(paths.tempfile, 'gettempdir', return_value=str(temp_root)):
                 paths.reset_cache()
-                self.assertEqual(paths.data_root(), temp_fallback)
+                self.addCleanup(paths.reset_cache)
+                first = paths.data_root()
+                self.addCleanup(shutil.rmtree, first, True)
+                self.assertNotEqual(first, temp_root)
+                self.assertEqual(first.parent, temp_root)
+                self.assertTrue(first.name.startswith(paths.APP_DIR_NAME))
+                self.assertTrue(first.is_dir())
+                if not pc.IS_WINDOWS:
+                    self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o700)
+                # 进程内稳定：再次调用返回同一目录，不会每次新建
+                self.assertEqual(paths.data_root(), first)
+                self.assertEqual(
+                    [p for p in temp_root.iterdir() if p.is_dir()], [first])
+
+    def test_reuses_safe_legacy_temp_dir(self):
+        """旧版固定目录存在且属主 / 权限安全时复用，保留已有数据。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp) / 'systmp'
+            temp_root.mkdir()
+            legacy = temp_root / paths.APP_DIR_NAME
+            legacy.mkdir(mode=0o700)
+            root, user = self._blocked_roots(tmp)
+            with patch.object(paths, 'program_dir', return_value=root), \
+                    patch.object(paths, 'user_data_dir', return_value=user), \
+                    patch.object(paths.tempfile, 'gettempdir', return_value=str(temp_root)):
+                paths.reset_cache()
+                self.addCleanup(paths.reset_cache)
+                self.assertEqual(paths.data_root(), legacy)
+
+    def test_ignores_unsafe_legacy_temp_dir_without_deleting(self):
+        """既有固定目录是符号链接时只告警忽略：改落 mkdtemp，且不删除既有目录内容。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp) / 'systmp'
+            temp_root.mkdir()
+            outside = Path(tmp) / 'outside'
+            outside.mkdir()
+            marker = outside / 'keep.txt'
+            marker.write_text('keep', encoding='utf-8')
+            legacy = temp_root / paths.APP_DIR_NAME
+            try:
+                legacy.symlink_to(outside, target_is_directory=True)
+            except (OSError, NotImplementedError):
+                self.skipTest('当前环境无法创建目录符号链接')
+            root, user = self._blocked_roots(tmp)
+            with patch.object(paths, 'program_dir', return_value=root), \
+                    patch.object(paths, 'user_data_dir', return_value=user), \
+                    patch.object(paths.tempfile, 'gettempdir', return_value=str(temp_root)):
+                paths.reset_cache()
+                self.addCleanup(paths.reset_cache)
+                chosen = paths.data_root()
+                self.addCleanup(shutil.rmtree, chosen, True)
+                self.assertNotEqual(chosen, legacy)
+                self.assertEqual(chosen.parent, temp_root)
+                self.assertTrue(chosen.name.startswith(paths.APP_DIR_NAME))
+                self.assertTrue(marker.is_file(), '不得删除既有不安全目录指向的内容')
+
+    @unittest.skipIf(pc.IS_WINDOWS, 'POSIX 权限位语义')
+    def test_ignores_world_writable_legacy_temp_dir(self):
+        """POSIX 下组 / 其他人可写的既有目录不可信：只告警忽略，不删除。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            temp_root = Path(tmp) / 'systmp'
+            temp_root.mkdir()
+            legacy = temp_root / paths.APP_DIR_NAME
+            legacy.mkdir()
+            os.chmod(legacy, 0o777)
+            root, user = self._blocked_roots(tmp)
+            with patch.object(paths, 'program_dir', return_value=root), \
+                    patch.object(paths, 'user_data_dir', return_value=user), \
+                    patch.object(paths.tempfile, 'gettempdir', return_value=str(temp_root)):
+                paths.reset_cache()
+                self.addCleanup(paths.reset_cache)
+                chosen = paths.data_root()
+                self.addCleanup(shutil.rmtree, chosen, True)
+                self.assertNotEqual(chosen, legacy)
+                self.assertTrue(legacy.is_dir(), '既有目录只告警忽略，不得删除')
 
 
 class UserDataDirTest(unittest.TestCase):
@@ -147,6 +228,21 @@ class RuntimeDirsTest(unittest.TestCase):
 
         with patch.object(Path, 'mkdir', fake_mkdir):
             self.assertEqual(paths.tmp_dir(), paths.history_dir())
+
+    def test_tmp_dir_final_fallback_is_private(self):
+        """data_root 下建不了 tmp 且 history 不可写时：落到应用私有临时目录，不返回共享临时根"""
+        temp_root = self.root / 'systmp'
+        temp_root.mkdir()
+        blocker = self.root / 'blocked-root'
+        blocker.write_text('x', encoding='utf-8')
+        with patch.object(paths, 'data_root', return_value=blocker), \
+                patch.object(paths.tempfile, 'gettempdir', return_value=str(temp_root)):
+            result = paths.tmp_dir()
+        self.assertTrue(result.is_dir())
+        self.assertNotEqual(result, temp_root)
+        self.assertEqual(result.name, 'tmp')
+        self.assertNotEqual(result.parent, temp_root)   # 位于独占私有子目录下
+        self.assertTrue(paths.is_within_directory(result, temp_root))
 
 
 if __name__ == '__main__':

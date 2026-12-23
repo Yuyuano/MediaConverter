@@ -51,13 +51,17 @@ def _release_payload(version='9.9.9', assets=None):
         'assets': assets if assets is not None else [
             {
                 'name': f'MediaConverter-v{version}-full.zip',
-                'browser_download_url': f'https://example.com/MediaConverter-v{version}-full.zip',
+                'browser_download_url': (
+                    f'https://github.com/Yuyuano/MediaConverter/releases/download/'
+                    f'v{version}/MediaConverter-v{version}-full.zip'),
                 'size': 1234,
                 'content_type': 'application/zip',
             },
             {
                 'name': f'MediaConverter-v{version}-full-setup.exe',
-                'browser_download_url': f'https://example.com/MediaConverter-v{version}-full-setup.exe',
+                'browser_download_url': (
+                    f'https://github.com/Yuyuano/MediaConverter/releases/download/'
+                    f'v{version}/MediaConverter-v{version}-full-setup.exe'),
                 'size': 4321,
                 'content_type': 'application/octet-stream',
             },
@@ -102,7 +106,9 @@ def _feed_xml(entries=None) -> str:
 
 def _asset(name, size=100, digest=''):
     return updater.ReleaseAsset(
-        name=name, url=f'https://example.com/{name}', size=size, digest=digest)
+        name=name,
+        url=f'https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/{name}',
+        size=size, digest=digest)
 
 
 def _build(ui='gui', variant='full', installed=False, program_dir=None):
@@ -573,7 +579,8 @@ class TestDownload(unittest.TestCase):
     def test_download_rejects_path_traversal_name(self):
         response = _FakeResponse([b'x', b''], {'Content-Length': '1'})
         asset = updater.ReleaseAsset(
-            name='../evil.zip', url='https://example.com/e',
+            name='../evil.zip',
+            url='https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/e',
             digest=f'sha256:{_sha256(b"x")}')
         with patch.object(updater, '_open_stream', return_value=response):
             target = updater.download_update(asset, dest_dir=self.dir)
@@ -638,12 +645,13 @@ class TestDownloadIntegrity(unittest.TestCase):
 
     def test_download_uses_sha256sums_asset(self):
         sums_asset = updater.ReleaseAsset(
-            name='SHA256SUMS.txt', url='https://example.com/sums')
+            name='SHA256SUMS.txt',
+            url='https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/SHA256SUMS.txt')
         target_asset = _asset('a.zip')
         sums_text = f'{self.digest}  a.zip\n'.encode('utf-8')
 
         def fake_open(url, _timeout):
-            if str(url).endswith('sums'):
+            if str(url).endswith('SHA256SUMS.txt'):
                 return _FakeResponse([sums_text, b''], {})
             return _FakeResponse(
                 [self.payload, b''], {'Content-Length': str(len(self.payload))})
@@ -656,23 +664,55 @@ class TestDownloadIntegrity(unittest.TestCase):
 
     def test_download_rejects_when_sums_lacks_entry(self):
         sums_asset = updater.ReleaseAsset(
-            name='SHA256SUMS.txt', url='https://example.com/sums')
+            name='SHA256SUMS.txt',
+            url='https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/SHA256SUMS.txt')
         with patch.object(updater, '_open_stream',
                           return_value=_FakeResponse([b'deadbeef  other.zip\n', b''], {})):
             with self.assertRaises(updater.UpdateError):
                 updater.download_update(
                     _asset('a.zip'), dest_dir=self.dir, assets=(sums_asset,))
 
-    def test_resolve_prefers_api_digest(self):
-        """有 API digest 时不再下载 SHA256SUMS（少一次网络请求）。"""
+    def test_resolve_prefers_sha256sums_over_api_digest(self):
+        """SHA256SUMS 是独立附件：与 API digest 同时存在时优先核对该附件。"""
         sums_asset = updater.ReleaseAsset(
-            name='SHA256SUMS.txt', url='https://example.com/sums')
+            name='SHA256SUMS.txt',
+            url='https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/SHA256SUMS.txt')
         asset = _asset('a.zip', digest=f'sha256:{self.digest}')
-        with patch.object(updater, '_open_stream') as opener:
+        with patch.object(updater, '_fetch_text',
+                          return_value=f'{self.digest}  a.zip\n') as fetch:
             self.assertEqual(
                 updater.resolve_expected_sha256((sums_asset, asset), asset),
                 self.digest)
-        opener.assert_not_called()
+        fetch.assert_called_once()
+
+    def test_resolve_rejects_conflicting_digest_and_sums(self):
+        """API digest 与 SHA256SUMS 不一致 → fail-closed（拒绝安装）。"""
+        sums_asset = updater.ReleaseAsset(
+            name='SHA256SUMS.txt',
+            url='https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/SHA256SUMS.txt')
+        asset = _asset('a.zip', digest=f'sha256:{self.digest}')
+        with patch.object(updater, '_fetch_text',
+                          return_value=f'{"e" * 64}  a.zip\n'):
+            with self.assertRaises(updater.UpdateError) as ctx:
+                updater.resolve_expected_sha256((sums_asset, asset), asset)
+        self.assertIn('不一致', str(ctx.exception))
+
+    def test_resolve_falls_back_to_api_digest_when_sums_unreadable(self):
+        """SHA256SUMS 读取失败时仍可用 API digest（可用性兜底，仍 fail-closed）。"""
+        sums_asset = updater.ReleaseAsset(
+            name='SHA256SUMS.txt',
+            url='https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/SHA256SUMS.txt')
+        asset = _asset('a.zip', digest=f'sha256:{self.digest}')
+        with patch.object(updater, '_fetch_text',
+                          side_effect=urllib.error.URLError('offline')):
+            self.assertEqual(
+                updater.resolve_expected_sha256((sums_asset, asset), asset),
+                self.digest)
+
+    def test_resolve_uses_api_digest_without_sums_asset(self):
+        asset = _asset('a.zip', digest=f'sha256:{self.digest}')
+        self.assertEqual(
+            updater.resolve_expected_sha256((asset,), asset), self.digest)
 
     def test_existing_download_rejects_tampered_cache(self):
         package = self.dir / 'pkg.zip'
@@ -801,8 +841,12 @@ class TestUpdateScript(WindowsBehaviorMixin, unittest.TestCase):
         package.write_bytes(b'exe')
         with patch.object(updater, 'updates_dir', return_value=self.dir / 'updates'):
             script = updater.build_update_script(package, build, wait_pid=42)
-        self.assertIn("'/DIR=\"' + $AppDir + '\"'", script)
-        self.assertIn('LastWriteTimeUtc', script)
+        # /DIR 通过 Get-InnoDirArgument 处理盘符根（结尾反斜杠双写）
+        self.assertIn('Get-InnoDirArgument $AppDir', script)
+        self.assertIn("$Dir.TrimEnd('\\')", script)
+        self.assertIn('Get-FileHash -LiteralPath $Executable -Algorithm SHA256', script)
+        # 不再用 mtime 前进判定「是否装上」（可复现构建 / 重发旧构建会误判）
+        self.assertNotIn('LastWriteTimeUtc', script)
         self.assertIn('没有被更新', script)
         self.assertIn('用户取消了安装', script)
         self.assertIn('Restart-AppIfNeeded', script)
@@ -861,8 +905,14 @@ class TestApplyUpdate(WindowsBehaviorMixin, unittest.TestCase):
         self.assertIn('ExtractToFile', script_path.read_text(encoding='utf-8-sig'))
         popen.assert_called_once()
         args = popen.call_args.args[0]
-        self.assertEqual(args[0], 'powershell.exe')
+        # 必须用系统 PowerShell 的绝对路径（不再裸名依赖搜索顺序）
+        self.assertTrue(str(args[0]).lower().endswith('powershell.exe'))
+        self.assertTrue(Path(args[0]).is_absolute(), args[0])
+        self.assertNotEqual(args[0], 'powershell.exe')
         self.assertIn(str(script_path), args)
+        # cwd 设为 PowerShell 自己的系统目录，不再是可被低权限用户写入的 updates_dir
+        self.assertEqual(popen.call_args.kwargs.get('cwd'), str(Path(args[0]).parent))
+        self.assertNotEqual(popen.call_args.kwargs.get('cwd'), str(self.updates))
 
     def test_apply_rejects_mismatched_package(self):
         package = self.dir / 'update.zip'
@@ -1106,10 +1156,11 @@ class TestNonWindowsDegradation(unittest.TestCase):
 
 class TestHelpers(unittest.TestCase):
     def test_open_url(self):
+        trusted = 'https://github.com/Yuyuano/MediaConverter/releases'
         with patch.object(updater.webbrowser, 'open', return_value=True):
-            self.assertTrue(updater.open_url('https://example.com'))
+            self.assertTrue(updater.open_url(trusted))
         with patch.object(updater.webbrowser, 'open', return_value=False):
-            self.assertFalse(updater.open_url('https://example.com'))
+            self.assertFalse(updater.open_url(trusted))
         self.assertFalse(updater.open_url(''))
 
     def test_format_bytes(self):
@@ -1160,7 +1211,9 @@ class TestUpdateHardening(unittest.TestCase):
                 patch.object(upd, '_open_stream', return_value=_BadResponse()):
             with self.assertRaises(upd.UpdateError):
                 upd.download_update(
-                    upd.ReleaseAsset('x.zip', 'https://example.com/x.zip'),
+                    upd.ReleaseAsset(
+                        'x.zip',
+                        'https://github.com/Yuyuano/MediaConverter/releases/download/v9.9.9/x.zip'),
                     dest_dir=Path(tmp), expected_sha256='a' * 64)
 
 

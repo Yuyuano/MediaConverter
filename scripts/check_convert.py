@@ -10,12 +10,15 @@ from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from capture_screenshot import grab_window_image  # noqa: E402
 from core.app_settings import AppSettings  # noqa: E402
-from core import updater  # noqa: E402
+from core import paths, updater  # noqa: E402
 from gui.main_window import MainWindow  # noqa: E402
 from gui.theme import ThemeManager, set_theme  # noqa: E402
 
 
 def main():
+    # 运行时数据（history/、converter.log、tmp/）钉在 tmp/inspect/data：
+    # 脚本会构造真实 MainWindow，否则会把本机历史/日志写进仓库根。
+    paths.override_data_root(ROOT / 'tmp' / 'inspect' / 'data')
     app = QApplication.instance() or QApplication([])
     theme = ThemeManager(app, ROOT)
     set_theme(theme)

@@ -407,6 +407,39 @@ class TestPackagingScripts(unittest.TestCase):
         self.assertIn('-srcfolder', text)
         self.assertIn('-ov', text)
 
+    def test_usage_documents_version_source_not_env_override(self):
+        """usage 不再宣传 APP_VERSION 环境变量；版本号唯一来源是 core/constants.py。"""
+        for relative in ('packaging/linux/build_appimage.sh', 'packaging/macos/make_dmg.sh'):
+            with self.subTest(script=relative):
+                text = self._read(relative)
+                start = text.index("cat <<'EOF'")
+                end = text.index('\nEOF', start)
+                usage = text[start:end]
+                self.assertNotIn('APP_VERSION', usage,
+                                 'usage 里不能残留 APP_VERSION 环境变量覆盖说明')
+                self.assertIn('不支持环境变量覆盖', usage)
+                self.assertIn('core/constants.py', usage)
+
+    def test_make_dmg_signs_inside_out_and_supports_notarization(self):
+        """dmg 签名由内到外且不用 --deep；可选 notarize（有凭据才执行）。"""
+        text = self._read('packaging/macos/make_dmg.sh')
+        code = '\n'.join(line for line in text.splitlines()
+                         if not line.lstrip().startswith('#'))
+        self.assertNotIn('--deep', code)
+        self.assertIn('MACOS_SIGN_IDENTITY', text)
+        self.assertIn('sign_nested_code', text)
+        self.assertIn('--entitlements', text)
+        self.assertIn('notarytool submit', text)
+        self.assertIn('stapler staple', text)
+        self.assertIn('codesign --verify --strict', text)
+
+    def test_build_appimage_passes_pinned_runtime(self):
+        """appimagetool 构建时传入已校验的固定 runtime，避免联网拉取 latest。"""
+        text = self._read('packaging/linux/build_appimage.sh')
+        self.assertIn('APPIMAGETOOL_RUNTIME', text)
+        self.assertIn('--runtime-file', text)
+        self.assertIn('--appimage-extract-and-run', text)
+
     def test_scripts_read_version_from_project(self):
         """版本号唯一来源是 core/constants.py：Info.plist 默认 0.0.0 不能进包名
 

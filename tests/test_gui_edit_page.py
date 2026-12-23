@@ -36,6 +36,7 @@ class _StubConverter:
         self.ffprobe_path = '/usr/bin/ffprobe'
         self.history = MagicMock()
         self.cleanup = MagicMock()
+        self.reset_cancellation = MagicMock()
         self.register_process = MagicMock()
         self.unregister_process = MagicMock()
         self.build_command = MagicMock(
@@ -498,6 +499,35 @@ class TestCropBox(_Base):
                       self.page.crop_overlay)
         self.assertEqual(self.page.crop_overlay.crop(), (0, 0, 320, 180))
 
+    def _assert_crop_canvas_not_clipped(self):
+        overlay = self.page.crop_overlay
+        canvas = overlay.canvas
+        bottom = canvas.mapTo(overlay, canvas.rect().bottomLeft()).y()
+        self.assertLessEqual(bottom, overlay.height() - 1,
+                             '裁剪画布超出覆盖层底部会被裁掉，画面比例随之失真')
+        self.assertGreaterEqual(canvas.height(), 120)
+        rect = canvas._crop_wrect()
+        self.assertAlmostEqual(rect.width() / rect.height(), 320 / 180,
+                               places=2)
+        self.assertLessEqual(rect.bottom(), canvas.height() + 0.5)
+
+    def test_narrow_window_crop_canvas_is_not_clipped(self):
+        """小窗（含低高度）下画布不能被提示栏顶出、出现只显示半截的裁剪框。"""
+        self._load(duration=216.667)
+        self.page.resize(1069, 760)
+        self.page.show()
+        QApplication.processEvents()
+        self.page._crop_mode = True
+        self.page._on_crop_frame_ready(self.page._media_path, self._frame())
+        QTest.qWait(30)
+        self._assert_crop_canvas_not_clipped()
+
+        self.page.resize(820, 760)
+        self.page.set_stacked(True)
+        QApplication.processEvents()
+        QTest.qWait(30)
+        self._assert_crop_canvas_not_clipped()
+
     def test_box_changed_syncs_spins_and_model(self):
         self._load()
         self.page._crop_mode = True
@@ -727,6 +757,22 @@ class TestMultiClip(_Base):
         self.page._start_export.assert_called_once()
         output = self.page._start_export.call_args.args[0]
         self.assertTrue(output.endswith('a_edited.mp4'))
+
+    def test_export_resets_cancellation_on_ui_thread_before_worker(self):
+        """P0-2 同类根因：取消授权必须在 UI 线程、起 worker 之前"""
+        self._load(30.0)
+        worker_cls = MagicMock()
+        with patch('gui.pages.edit_page.ConvertWorker', worker_cls), \
+                patch('gui.pages.edit_page.EditExportWorker') as plan_worker_cls:
+            self.page._start_export(str(self.dir / 'out.mp4'), ConvertOptions())
+            self.converter.reset_cancellation.assert_called_once()
+            self.assertTrue(worker_cls.called)
+            # 再走高级 / 多段导出入口
+            plan = MagicMock()
+            plan.cmd = ['ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
+            self.page._start_export_plan(plan)
+            self.assertEqual(self.converter.reset_cancellation.call_count, 2)
+            self.assertTrue(plan_worker_cls.called)
 
     def test_in_out_panel_applies_to_selected_clip(self):
         self._add_clip('a.mp4', 10.0)
@@ -1207,7 +1253,7 @@ class TestPreviewQualityProxy(_Base):
         self._isolation.start()
         self.addCleanup(self._isolation.stop)
         self._worker_patcher = patch(
-            'gui.pages.edit_page.ProxyWorker', return_value=MagicMock())
+            'gui.pages.edit_controllers.ProxyWorker', return_value=MagicMock())
         self.worker_cls = self._worker_patcher.start()
         self.addCleanup(self._worker_patcher.stop)
         self._cached_patcher = patch(

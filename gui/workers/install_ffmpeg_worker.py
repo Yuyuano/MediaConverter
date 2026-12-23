@@ -9,6 +9,7 @@ GUI 与 TUI 共用 ``core.ffmpeg_setup`` 的探测/安装逻辑；这里只把�
 """
 
 import logging
+import threading
 
 from PyQt6.QtCore import QThread, pyqtSignal
 
@@ -28,9 +29,23 @@ class InstallFFmpegWorker(QThread):
     log = pyqtSignal(str)
     done = pyqtSignal(bool)
 
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        #: 置位后 winget 安装子进程会被终止（关闭窗口 / 取消安装时使用）
+        self._cancel_event = threading.Event()
+        #: 是否因取消而结束（MainWindow 据此不弹「安装失败」）
+        self.was_cancelled = False
+
+    def cancel(self):
+        """请求取消自动安装：终止 winget 子进程并让 run() 正常收尾。"""
+        self._cancel_event.set()
+
     def run(self):
         try:
-            success = ffmpeg_setup.install_ffmpeg_via_winget(on_log=self.log.emit)
+            success = ffmpeg_setup.install_ffmpeg_via_winget(
+                on_log=self.log.emit, cancel=self._cancel_event)
+            self.was_cancelled = bool(
+                not success and self._cancel_event.is_set())
         except (OSError, RuntimeError, ValueError) as exc:
             logger.error(f"FFmpeg 安装异常: {exc}", exc_info=True)
             self.log.emit(f'安装异常: {exc}')

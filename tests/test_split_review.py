@@ -118,6 +118,12 @@ class TestAudioMetadataSplitExportChain(unittest.TestCase):
     """InfoWorker 合并音轨 → 片段元数据 → 拆分 → 多段导出命令闭环。"""
 
     def test_real_summary_streams_prevent_anullsrc_after_split(self):
+        # build_sequence_plan 会校验源文件真实存在（P2 core #13），这里在临时目录
+        # 建一个最小源文件；其余断言与结构保持不变（lead 授权最小修改）。
+        tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-split-export-')
+        self.addCleanup(tmp.cleanup)
+        source = str(Path(tmp.name) / 'src.mp4')
+        Path(source).write_bytes(b'x')
         converter = MagicMock()
         converter.ffmpeg_path = '/usr/bin/ffmpeg'
         converter.get_file_summary.return_value = {
@@ -128,7 +134,7 @@ class TestAudioMetadataSplitExportChain(unittest.TestCase):
             {'index': 0, 'type': 'video', 'codec': 'h264'},
             {'index': 1, 'type': 'audio', 'codec': 'aac'},
         ]
-        worker = InfoWorker(converter, 'C:/media/src.mp4')
+        worker = InfoWorker(converter, source)
         ready = []
         worker.info_ready.connect(lambda _path, info: ready.append(info))
         worker.run()
@@ -137,7 +143,7 @@ class TestAudioMetadataSplitExportChain(unittest.TestCase):
         self.assertEqual([stream['type'] for stream in info['streams']],
                          ['video', 'audio'])
 
-        clip = EditPage._clip_from_info('C:/media/src.mp4', info)
+        clip = EditPage._clip_from_info(source, info)
         self.assertIsNotNone(clip)
         sequence = Sequence([clip])
         self.assertEqual(sequence.split_at(0.813), 1)

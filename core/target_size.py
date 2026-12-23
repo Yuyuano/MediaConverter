@@ -12,6 +12,7 @@
   沿用的硬下限；命中下限时由调用方提示"目标大小过小"。
 * ``AUDIO_KBPS = 128``：智能压缩模式下固定的音频码率。
 """
+import math
 
 AUDIO_KBPS = 128
 MIN_VIDEO_KBPS = 64
@@ -34,8 +35,21 @@ def target_size_to_bitrate(duration_seconds: float, target_mb: float,
     ``duration_seconds <= 0``（时长缺失 / 为 0 / 异常值）时不做除法，直接返回
     ``floor_kbps``：GUI 对 0 时长会先弹窗"无法获取视频时长"并返回、不会调用本
     函数；负数时长在原算法里会解出负码率并被下限钳到 64k，返回值与之一致。
+
+    ``NaN`` / ``inf`` 等非有限输入（被篡改的预设 / 历史记录可携带）一律按
+    「无法计算」返回 ``floor_kbps``，不再抛 ``ValueError`` / ``OverflowError``。
     """
-    if duration_seconds <= 0:
+    try:
+        duration = float(duration_seconds)
+        target = float(target_mb)
+    except (TypeError, ValueError, OverflowError):
         return floor_kbps
-    target_bits = int((target_mb * 8 * 1024 * 1024) / duration_seconds * SIZE_OVERHEAD)
+    if not math.isfinite(duration) or not math.isfinite(target):
+        return floor_kbps
+    if duration <= 0:
+        return floor_kbps
+    raw_bits = (target * 8 * 1024 * 1024) / duration * SIZE_OVERHEAD
+    if not math.isfinite(raw_bits):
+        return floor_kbps
+    target_bits = int(raw_bits)
     return max(floor_kbps, target_bits // 1024)

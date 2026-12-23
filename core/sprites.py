@@ -59,6 +59,10 @@ _KEYFRAME_TIMEOUT = 120.0
 #: 生成雪碧图的超时下限 / 上限（秒）
 _MIN_TIMEOUT = 300.0
 _MAX_TIMEOUT = 3600.0
+#: 子进程取消 / 超时 / 异常路径的回收等待上限（秒）
+_REAP_TIMEOUT = 5.0
+#: 启动清理 ``tmp/sprites`` 残留的默认阈值（小时）
+STALE_SPRITE_HOURS = 24.0
 
 #: 可注入的关键帧探测函数：``video -> 关键帧时间戳（秒）``
 KeyframeProvider = Callable[[str], Iterable[float]]
@@ -307,11 +311,14 @@ class SpriteGenerator:
         self._cancelled.set()
         with self._lock:
             process = self._process
-        if process is not None and process.poll() is None:
+        if process is not None and self._running(process):
             try:
                 process.terminate()
-            except OSError:
-                pass
+            except (AttributeError, OSError, TypeError):
+                try:
+                    process.kill()
+                except (AttributeError, OSError, TypeError):
+                    pass
 
     @property
     def cancelled(self) -> bool:
@@ -447,8 +454,7 @@ class SpriteGenerator:
         try:
             raw = provider(os.path.abspath(video))
             keyframes = _normalise_keyframes(raw)
-        except (OSError, subprocess.SubprocessError, ValueError,
-                RuntimeError, TypeError) as exc:
+        except Exception as exc:  # noqa: BLE001 - 可注入回调可能抛任意异常，统一回退
             logger.debug("关键帧探测失败，回退 fps 均匀抽帧: %s", exc)
             return (), 1
         if len(keyframes) < MIN_KEYFRAMES:
@@ -497,6 +503,8 @@ class SpriteGenerator:
                  label: str = '雪碧图生成') -> Tuple[Optional[int], str, str]:
         """子进程统一入口：登记活跃进程、超时终止、异常收敛为 ``(None, ...)``"""
         process = None
+        stdout = ''
+        stderr = ''
         try:
             process = subprocess.Popen(
                 cmd,
@@ -506,35 +514,106 @@ class SpriteGenerator:
                 **pc.no_window_kwargs())
             with self._lock:
                 self._process = process
+                cancelled = self._cancelled.is_set()
+            if cancelled:
+                # cancel() 发生在 Popen 返回与登记之间：此时 cancel 看不到进程，
+                # 由这里补做终止，避免子进程继续写盘 / 阻塞调用方。
+                self._stop_process(process)
+                return None, '', ''
             if self._process_start is not None:
                 self._process_start(process)
             try:
                 stdout, stderr = process.communicate(timeout=timeout)
-            except subprocess.TimeoutExpired:
+            except subprocess.TimeoutExpired as exc:
                 process.kill()
-                stdout, stderr = process.communicate()
+                stdout = _as_text(getattr(exc, 'output', ''))
+                stderr = _as_text(getattr(exc, 'stderr', ''))
+                try:
+                    out, err = process.communicate(timeout=_REAP_TIMEOUT)
+                except (subprocess.TimeoutExpired, OSError, ValueError) as reap_exc:
+                    logger.warning("%s超时后回收子进程失败: %s", label, reap_exc)
+                    self._close_pipes(process)
+                else:
+                    stdout = out or stdout
+                    stderr = err or stderr
                 logger.warning("%s超时（%.0fs），已终止", label, timeout)
                 return None, stdout or '', stderr or ''
             return process.returncode, stdout or '', stderr or ''
-        except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        except Exception as exc:  # noqa: BLE001 - 子进程边界：任何异常都收敛为失败并回收
             logger.warning("%s异常: %s", label, exc)
-            return None, '', str(exc)
+            return None, stdout or '', stderr or str(exc)
         finally:
             with self._lock:
-                self._process = None
-            if process is not None and self._process_end is not None:
-                self._process_end(process)
+                if self._process is process:
+                    self._process = None
+            if process is not None:
+                if self._running(process):
+                    self._stop_process(process, kill=True)
+                else:
+                    self._close_pipes(process)
+                if self._process_end is not None:
+                    self._process_end(process)
+
+    @staticmethod
+    def _running(process) -> bool:
+        """子进程是否仍在运行（替身对象缺少 poll 时按已结束处理）"""
+        try:
+            return process.poll() is None
+        except (AttributeError, OSError, TypeError):
+            return False
+
+    @staticmethod
+    def _close_pipes(process) -> None:
+        """关闭子进程管道（已关闭 / 替身对象没有 close 时安静跳过）"""
+        for stream in (getattr(process, 'stdin', None),
+                       getattr(process, 'stdout', None),
+                       getattr(process, 'stderr', None)):
+            if stream is None:
+                continue
+            try:
+                if getattr(stream, 'closed', False):
+                    continue
+                stream.close()
+            except (AttributeError, OSError, TypeError, ValueError):
+                pass
+
+    def _stop_process(self, process, *, kill: bool = False) -> None:
+        """终止并回收子进程（先 terminate，超时再 kill；最后关闭管道）"""
+        try:
+            if self._running(process):
+                if kill:
+                    process.kill()
+                else:
+                    process.terminate()
+                try:
+                    process.wait(timeout=_REAP_TIMEOUT)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    try:
+                        process.wait(timeout=_REAP_TIMEOUT)
+                    except subprocess.TimeoutExpired as exc:
+                        logger.warning("回收子进程超时: %s", exc)
+        except (AttributeError, OSError, TypeError, ValueError) as exc:
+            logger.debug("终止子进程失败: %s", exc)
+        finally:
+            self._close_pipes(process)
 
 
 def cleanup_sprites(path) -> None:
-    """删除雪碧图目录（只允许删 ``tmp/`` 之内的内容）"""
+    """删除雪碧图目录（只允许删 ``tmp/`` 之内、非符号链接 / 联接的内容）"""
     if not path:
         return
     target = Path(path)
+    if _is_link_like(target):
+        logger.warning("拒绝删除符号链接/联接: %s", target)
+        return
     try:
         root = tmp_dir().resolve()
         resolved = target.resolve()
     except (OSError, ValueError):
+        return
+    if resolved == root:
+        logger.warning("拒绝删除 tmp 根目录: %s", resolved)
         return
     try:
         resolved.relative_to(root)
@@ -542,6 +621,105 @@ def cleanup_sprites(path) -> None:
         logger.warning("拒绝删除 tmp 之外的雪碧图目录: %s", resolved)
         return
     try:
-        shutil.rmtree(resolved, ignore_errors=True)
+        shutil.rmtree(resolved, ignore_errors=False)
     except OSError:
         pass
+
+
+def _as_text(value) -> str:
+    """把超时异常里捕获到的输出（可能是 bytes / None）收敛成文本"""
+    if value is None:
+        return ''
+    if isinstance(value, bytes):
+        return value.decode('utf-8', errors='replace')
+    return str(value)
+
+
+def _is_link_like(path: Path) -> bool:
+    """路径是否为符号链接 / Windows 目录联接（清理时一律跳过）"""
+    try:
+        if path.is_symlink():
+            return True
+        checker = getattr(path, 'is_junction', None)
+        return bool(checker()) if callable(checker) else False
+    except OSError:
+        return True
+
+
+def _normalize_max_age(max_age_hours) -> float:
+    """清理阈值收敛：非法 / 非正 / 非有限值回退默认阈值"""
+    if isinstance(max_age_hours, bool) or not isinstance(max_age_hours, (int, float)):
+        return STALE_SPRITE_HOURS
+    try:
+        value = float(max_age_hours)
+    except (OverflowError, TypeError, ValueError):
+        return STALE_SPRITE_HOURS
+    return value if math.isfinite(value) and value > 0 else STALE_SPRITE_HOURS
+
+
+def cleanup_stale(max_age_hours: float = STALE_SPRITE_HOURS,
+                  now: Optional[float] = None) -> int:
+    """清理 ``tmp/sprites`` 下超龄的临时目录 / 文件（启动时调用）
+
+    进程被强杀 / 断电后 ``tmp/sprites/<uuid>/`` 会残留；启动时删除 mtime 早于
+    ``now - max_age_hours`` 的条目。安全约束：只处理 ``tmp_dir()/sprites`` 内、
+    非符号链接 / 联接的条目，解析后仍在 ``tmp_dir()`` 之内；单条失败只告警。
+
+    Args:
+        max_age_hours: 超过多少小时视为残留（默认 :data:`STALE_SPRITE_HOURS`）
+        now: 注入当前时间戳（测试用）；``None`` 取 ``time.time()``
+
+    Returns:
+        int: 实际删除的条目数量
+    """
+    hours = _normalize_max_age(max_age_hours)
+    current = time.time()
+    if now is not None:
+        try:
+            candidate = float(now)
+        except (TypeError, ValueError, OverflowError):
+            candidate = current
+        if math.isfinite(candidate):
+            current = candidate
+    cutoff = current - hours * 3600.0
+    root = tmp_dir() / 'sprites'
+    if _is_link_like(root):
+        logger.warning("拒绝清理符号链接目录: %s", root)
+        return 0
+    try:
+        if not root.is_dir():
+            return 0
+        tmp_root = tmp_dir().resolve()
+        resolved_root = root.resolve()
+        resolved_root.relative_to(tmp_root)
+    except (OSError, ValueError):
+        logger.warning("拒绝清理 tmp 之外的目录: %s", root)
+        return 0
+    try:
+        entries = list(resolved_root.iterdir())
+    except OSError as exc:
+        logger.debug("列举雪碧图临时目录失败: %s (%s)", resolved_root, exc)
+        return 0
+    removed = 0
+    for entry in entries:
+        if _is_link_like(entry):
+            logger.debug("跳过符号链接: %s", entry)
+            continue
+        try:
+            resolved = entry.resolve()
+            resolved.relative_to(tmp_root)
+            mtime = entry.stat(follow_symlinks=False).st_mtime
+        except (OSError, ValueError):
+            continue
+        if mtime > cutoff:
+            continue
+        try:
+            if entry.is_dir():
+                shutil.rmtree(resolved, ignore_errors=False)
+                removed += 1
+            elif entry.is_file():
+                os.unlink(resolved)
+                removed += 1
+        except OSError as exc:
+            logger.warning("清理过期雪碧图临时内容失败: %s (%s)", entry, exc)
+    return removed

@@ -5,17 +5,23 @@
 避免用户「转换失败却看不到原因」。
 """
 import html
+import time
 
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QProgressBar, QTextEdit,
     QPushButton, QLabel, QSizePolicy,
 )
-from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation
+from PyQt6.QtCore import pyqtSignal, Qt, QPropertyAnimation, QTimer
 from PyQt6.QtGui import QIcon
 
 from gui import anim
 from gui import design as D
 from gui.theme import format_log_html, get_theme
+
+#: 日志块上限：长转换的进度行无限累积会拖慢 QTextEdit 布局与滚动
+_LOG_MAX_BLOCKS = 2000
+#: 进度动画最小间隔（秒）：ffmpeg 进度行可能每几十毫秒一条，节流到 ≤10Hz
+_PROGRESS_MIN_INTERVAL_S = 0.1
 
 
 class ProgressPanel(QWidget):
@@ -86,9 +92,15 @@ class ProgressPanel(QWidget):
         self.log_view.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.log_view.setPlaceholderText("选择文件并开始转换，日志将显示在这里…")
         self.log_view.setVisible(False)
+        self.log_view.document().setMaximumBlockCount(_LOG_MAX_BLOCKS)
         layout.addWidget(self.log_view)
 
         self._anim = None
+        self._pending_progress = None
+        self._last_anim_ts = 0.0
+        self._progress_timer = QTimer(self)
+        self._progress_timer.setSingleShot(True)
+        self._progress_timer.timeout.connect(self._flush_progress_anim)
         self._apply_icons()
 
     # ── 图标 / 状态 ─────────────────────────────────────
@@ -155,40 +167,47 @@ class ProgressPanel(QWidget):
         self._animate_progress(pct)
 
     def _animate_progress(self, target: int):
-        self.label_pct.setText(f"{max(0, min(100, int(target)))}%")
-        if self._anim:
-            try:
-                if self._anim.state() == QPropertyAnimation.State.Running:
-                    self._anim.stop()
-            except RuntimeError:
-                pass
-            try:
-                self._anim.deleteLater()
-            except RuntimeError:
-                pass
-            self._anim = None
+        target = max(0, min(100, int(target)))
+        self.label_pct.setText(f"{target}%")
+        self._pending_progress = target
         if not anim.motion_enabled():
+            self._progress_timer.stop()
+            self._pending_progress = None
             self.progress_bar.setRange(0, 100)
             self.progress_bar.setValue(int(target))
             return
-        # WinUI「既有元素点到点」：250ms + cubic-bezier(0.55,0.55,0,1)
-        animation = QPropertyAnimation(self.progress_bar, b"value")
-        animation.setDuration(anim.DURATION_NORMAL)
-        animation.setStartValue(self.progress_bar.value())
-        animation.setEndValue(target)
-        animation.setEasingCurve(anim.EASE_MOVE)
-        self.progress_bar.setRange(0, 100)
-        animation.finished.connect(lambda a=animation: self._on_anim_finished(a))
-        animation.start()
-        self._anim = animation
+        elapsed = time.monotonic() - self._last_anim_ts
+        if elapsed >= _PROGRESS_MIN_INTERVAL_S:
+            self._flush_progress_anim()
+        elif not self._progress_timer.isActive():
+            self._progress_timer.start(
+                max(1, int((_PROGRESS_MIN_INTERVAL_S - elapsed) * 1000)))
 
-    def _on_anim_finished(self, anim):
+    def _flush_progress_anim(self):
+        """把挂起的进度目标落到唯一的复用动画上（WinUI 既有元素点到点）。"""
+        target = self._pending_progress
+        if target is None:
+            return
+        self._pending_progress = None
+        self._progress_timer.stop()
+        self.progress_bar.setRange(0, 100)
+        animation = self._anim
+        if animation is None:
+            animation = QPropertyAnimation(self.progress_bar, b"value", self)
+            animation.setDuration(anim.DURATION_NORMAL)
+            animation.setEasingCurve(anim.EASE_MOVE)
+            self._anim = animation
         try:
-            anim.deleteLater()
+            if animation.state() == QPropertyAnimation.State.Running:
+                animation.stop()
+            animation.setStartValue(self.progress_bar.value())
+            animation.setEndValue(int(target))
+            animation.start()
         except RuntimeError:
-            pass
-        if self._anim is anim:
             self._anim = None
+            self.progress_bar.setValue(int(target))
+            return
+        self._last_anim_ts = time.monotonic()
 
     # ── 日志 ────────────────────────────────────────────
     def _append_html(self, html_text: str):
@@ -229,17 +248,15 @@ class ProgressPanel(QWidget):
         self.label_eta.setText(eta_text)
 
     def clear(self):
-        if self._anim:
+        self._progress_timer.stop()
+        self._pending_progress = None
+        self._last_anim_ts = 0.0
+        if self._anim is not None:
             try:
                 if self._anim.state() == QPropertyAnimation.State.Running:
                     self._anim.stop()
             except RuntimeError:
                 pass
-            try:
-                self._anim.deleteLater()
-            except RuntimeError:
-                pass
-            self._anim = None
         self.progress_bar.setValue(0)
         self.log_view.clear()
         self.label_eta.setText('')

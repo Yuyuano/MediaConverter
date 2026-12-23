@@ -18,6 +18,7 @@ from PyQt6.QtGui import QDragEnterEvent, QDropEvent, QIcon, QPixmap
 from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from gui import design as D
 from gui import anim
+from gui.helpers import escape_rich_text
 from gui.theme import get_theme
 from gui.widgets.responsive import ElidedLabel
 
@@ -96,6 +97,8 @@ class FileDropWidget(QWidget):
         self.file_info_label = QLabel("")
         self.file_info_label.setObjectName("fileInfo")
         self.file_info_label.setWordWrap(True)
+        # 元信息来自文件探测（含格式名等外部文本）：按纯文本显示
+        self.file_info_label.setTextFormat(Qt.TextFormat.PlainText)
         text_col.addWidget(self.file_info_label)
         info_layout.addLayout(text_col, 1)
 
@@ -241,7 +244,7 @@ class FileDropWidget(QWidget):
             size_mb = 0
         self._type_icon.setText(ext.lstrip('.').upper()[:4])
         self._name_label.setText(name)
-        self._name_label.setToolTip(path)
+        self._name_label.setToolTip(escape_rich_text(path))
         self.file_info_label.setText(f"大小 {size_mb:.1f} MB")
         self._show_info_row()
         self._set_drop_state("selected")

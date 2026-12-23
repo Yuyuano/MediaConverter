@@ -228,6 +228,20 @@ class TestInstallerScripts(unittest.TestCase):
         self.assertIn('#error APP_VERSION is not defined', text)
         self.assertIn('VersionInfoProductVersion={#APP_VERSION}', text)
 
+    def test_common_iss_cleans_tmp_on_uninstall_and_has_optional_signtool(self):
+        """卸载清理运行期 tmp；history 有意保留；SignTool 仅在 build_installer 传参时启用。"""
+        text = (self.INSTALLER_DIR / 'common.iss').read_text(encoding='utf-8-sig')
+        self.assertIn('[UninstallDelete]', text)
+        self.assertIn('Type: filesandordirs; Name: "{app}\\tmp"', text)
+        uninstall = text.split('[UninstallDelete]', 1)[1].split('[', 1)[0]
+        uninstall_effective = '\n'.join(
+            line for line in uninstall.splitlines()
+            if not line.lstrip().startswith(';'))
+        self.assertNotIn('history', uninstall_effective,
+                         'history 是用户历史记录，不应随卸载删除')
+        self.assertIn('#ifdef SIGNTOOL_NAME', text)
+        self.assertIn('SignTool={#SIGNTOOL_NAME}', text)
+
 
 if __name__ == '__main__':
     unittest.main()

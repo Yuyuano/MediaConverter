@@ -227,12 +227,16 @@ class TestSettingsPage(unittest.TestCase):
         self.page.slider_background_blur.setValue(7)
         self.page.slider_background_dim.setValue(33)
         self._select(self.page.combo_background_fit, 'contain')
+        # 滑条写盘 / 重绘信号做了防抖：停顿（或松手）后统一刷一次
+        self.page._flush_background_change()
+        self._events_after_flush = len(self._events('background_changed'))
         loaded = AppSettings.load(self.path)
         self.assertEqual(loaded.background_opacity, 61)
         self.assertEqual(loaded.background_blur, 7)
         self.assertEqual(loaded.background_dim, 33)
         self.assertEqual(loaded.background_fit, 'contain')
-        self.assertGreaterEqual(len(self._events('background_changed')), before + 4)
+        # 合并后至少一次（combo 立即 + 滑条防抖合并各一次），不再每个 tick 都写盘
+        self.assertGreaterEqual(self._events_after_flush, before + 1)
         self.assertEqual(self.page.label_background_opacity.text(), '61%')
         self.assertEqual(self.page.label_background_blur.text(), '7 px')
         self.assertEqual(self.page.label_background_dim.text(), '33%')

@@ -27,8 +27,12 @@
   （由 ``packaging/gen_icon.py`` 生成，存在才传），Linux 不传 ``--icon``；
 - Full 变体：Windows 保持 gyan.dev 自动下载 + 收集 ``.dll``；**Linux / macOS 只接受
   本地已有的 ffmpeg / ffprobe（连同 ``.so*`` / ``.dylib`` 依赖），不会自动下载**。
+  随包二进制走显式白名单（ffmpeg/ffprobe 本体 + ``av*-*.dll`` / ``sw*-*.dll`` /
+  ``libav*`` / ``libsw*``）；白名单外的可执行文件只告警不打包。
 - GUI 预览运行库：``libmpv/`` 下有运行库时，**GUI 的 Slim / Full 都会内置**（TUI
-  没有预览，永远不内置）；官方 Windows CI 用 ``scripts/fetch_libmpv.py`` 获取。
+  没有预览，永远不内置）；只认 ``libmpv-2.dll`` / ``libmpv.dll`` / ``opengl32sw.dll``
+  （POSIX 的 ``libmpv.so*`` / ``libmpv.dylib``）；官方 Windows CI 用
+  ``scripts/fetch_libmpv.py`` 获取。
 
 发布归档（``pack_release.py``）与平台安装包脚本：``packaging/linux/build_appimage.sh``
 （AppImage）、``packaging/macos/make_dmg.sh``（dmg）、``build_installer.py``（Inno Setup，仅 Windows）。
@@ -37,12 +41,13 @@
 import argparse
 import os
 import plistlib
+import re
 import shutil
 import sys
 import urllib.error
 import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import List, Optional, Sequence, Tuple
 
 import core.platform_compat as pc
@@ -57,8 +62,10 @@ FFMPEG_URL = os.environ.get(
     "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip")
 #: 下载包的期望 SHA256；CI 应固定到某个具体构建并设置该值（配合 FFMPEG_REQUIRE_HASH）
 FFMPEG_SHA256 = os.environ.get('FFMPEG_SHA256', '').strip().lower()
+#: 默认要求哈希：未设置 FFMPEG_SHA256 时拒绝打包，避免把未经校验的第三方
+#: 二进制打进官方发布包（本地需要完全跳过校验时显式设 false）。
 FFMPEG_REQUIRE_HASH = os.environ.get(
-    'FFMPEG_REQUIRE_HASH', 'false').lower() == 'true'
+    'FFMPEG_REQUIRE_HASH', 'true').lower() == 'true'
 
 # 所有路径基于脚本所在目录，不依赖 CWD
 ROOT = Path(__file__).resolve().parent
@@ -149,12 +156,28 @@ def pair_arg(flag: str, src: str, dst: str) -> str:
     return f'{flag}={src}{pc.path_sep()}{dst}'
 
 
-def is_bundled_binary(path: Path) -> bool:
-    """判断文件是否需要随 Full 版内置
+#: Windows Full 版允许随包的 FFmpeg 运行库：``<name>-<major>.dll``（gyan.dev
+#: essentials 构建为 avcodec / avdevice / avfilter / avformat / avutil /
+#: swresample / swscale）。**不再**接受任意 ``.exe`` / ``.dll``。
+_FFMPEG_WINDOWS_DLL_RE = re.compile(r'^(?:av|sw)[a-z0-9]+-\d+\.dll$')
+#: POSIX 的 FFmpeg 动态库：``libavcodec.so.60`` / ``libavutil.dylib`` 等。
+_FFMPEG_POSIX_LIB_RE = re.compile(
+    r'^lib(?:av|sw)[a-z0-9]+(?:\.so(?:\.[0-9]+)*|(?:\.\d+)*\.dylib)$')
 
-    - Windows：``.exe`` / ``.dll``
-    - Linux：``ffmpeg`` / ``ffprobe`` 本体 + ``.so`` 及其版本化后缀（``libavcodec.so.60``）
-    - macOS：``ffmpeg`` / ``ffprobe`` 本体 + ``.dylib``
+
+def is_bundled_binary(path: Path) -> bool:
+    """判断文件是否需要随 Full 版内置（**显式白名单**，不是「任意 .exe/.dll」）
+
+    只接受 FFmpeg 发行包里已知的运行文件：
+
+    - Windows：``ffmpeg.exe`` / ``ffprobe.exe`` 本体 + ``av*-*.dll`` / ``sw*-*.dll``
+      （如 ``avcodec-62.dll``、``avutil-60.dll``、``swresample-6.dll``）；
+      ``ffplay.exe``、任意 ``foo.dll``、``libmpvX.dll`` 等一律不打包；
+    - Linux / macOS：``ffmpeg`` / ``ffprobe`` 本体 + ``libav*`` / ``libsw*``
+      动态库（``libavcodec.so.60``、``libavutil.dylib`` 等）。
+
+    白名单外的文件由 :func:`is_unlisted_binary` 判定并在 :func:`collect_binaries`
+    里告警；这样本机 ``ffmpeg/`` 目录被塞进无关文件时不会静默进发布包。
 
     Args:
         path: 待判断的文件
@@ -163,11 +186,30 @@ def is_bundled_binary(path: Path) -> bool:
         bool: True 表示需要内置
     """
     name = path.name.lower()
-    if pc.is_windows():
-        return path.suffix.lower() in {'.exe', '.dll'}
-    if name in ('ffmpeg', 'ffprobe'):
+    ffmpeg_name, ffprobe_name = ffmpeg_binary_names()
+    if name in (ffmpeg_name.lower(), ffprobe_name.lower()):
         return True
-    return '.so' in name or name.endswith('.dylib')
+    if pc.is_windows():
+        return bool(_FFMPEG_WINDOWS_DLL_RE.match(name))
+    return bool(_FFMPEG_POSIX_LIB_RE.match(name))
+
+
+def is_unlisted_binary(path: Path) -> bool:
+    """判断文件是否「像可执行程序 / 动态库」但不在打包白名单内（仅用于告警）。
+
+    Args:
+        path: 候选文件
+
+    Returns:
+        bool: True 表示应提示用户「已忽略该文件」
+    """
+    if not path.is_file():
+        return False
+    name = path.name.lower()
+    if name.endswith(('.exe', '.dll', '.dylib', '.so')) or '.so.' in name:
+        return True
+    # POSIX 的 ffmpeg / ffprobe 与某些自编译产物没有后缀；无后缀文件一律提示
+    return not path.suffix
 
 
 def dependency_files(source_dir: Path) -> List[Path]:
@@ -319,6 +361,41 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def safe_extract_zip(zip_path: Path, extract_dir: Path) -> None:
+    """把 zip 解压到 ``extract_dir``，逐成员校验路径必须落在目标目录内（防 zip-slip）。
+
+    旧实现用 ``str(target).startswith(str(base))`` 做前缀判断：成员
+    ``../temp-evil/x.exe`` 解析后是 ``<ffmpeg>/temp-evil/x.exe``，字符串前缀仍然
+    以 ``<ffmpeg>/temp`` 开头 → 校验被绕过。这里改用 ``Path.resolve()`` +
+    ``is_relative_to()``，并额外拒绝绝对路径、``..`` 段与空成员；校验全部成员后
+    才调用 ``extractall``。
+
+    Args:
+        zip_path: zip 文件
+        extract_dir: 解压目标目录（不需要预先存在）
+
+    Raises:
+        ValueError: 成员路径越界（绝对路径 / 含 ``..`` / 解析后不在目标目录内）
+        zipfile.BadZipFile: 压缩包损坏
+        OSError: 读写失败
+    """
+    extract_dir = Path(extract_dir)
+    base = extract_dir.resolve()
+    with zipfile.ZipFile(zip_path, 'r') as archive:
+        for member in archive.infolist():
+            if not member.filename:
+                continue
+            # 先按 POSIX 语义检查 ``..`` / 绝对路径（Windows 的 zip 可能带反斜杠）
+            posix_name = member.filename.replace('\\', '/')
+            parts = PurePosixPath(posix_name).parts
+            if posix_name.startswith('/') or '..' in parts:
+                raise ValueError(f"非法压缩包路径: {member.filename}")
+            target = (extract_dir / member.filename).resolve()
+            if target == base or not target.is_relative_to(base):
+                raise ValueError(f"非法压缩包路径: {member.filename}")
+        archive.extractall(extract_dir)
+
+
 def download_ffmpeg(target_dir: Path) -> bool:
     """下载并解压 FFmpeg 到 target_dir（仅 Windows）
 
@@ -333,6 +410,9 @@ def download_ffmpeg(target_dir: Path) -> bool:
     """
     if not pc.is_windows():
         print("[!] 自动下载仅支持 Windows（gyan.dev 提供的是 Windows 构建）")
+        return False
+    if FFMPEG_REQUIRE_HASH and not FFMPEG_SHA256:
+        print("[!] FFMPEG_REQUIRE_HASH=true 但未设置 FFMPEG_SHA256，拒绝打包")
         return False
 
     ffmpeg_name, ffprobe_name = ffmpeg_binary_names()
@@ -357,9 +437,6 @@ def download_ffmpeg(target_dir: Path) -> bool:
                 sys.stdout.flush()
         print("\n[*] 下载完成，正在解压...")
         if not FFMPEG_SHA256:
-            if FFMPEG_REQUIRE_HASH:
-                print("[!] FFMPEG_REQUIRE_HASH=true 但未设置 FFMPEG_SHA256，拒绝打包")
-                return False
             print("[!] 警告：未设置 FFMPEG_SHA256，无法校验下载的 FFmpeg（建议 CI 固定）")
         else:
             actual = _sha256_file(zip_path)
@@ -369,15 +446,7 @@ def download_ffmpeg(target_dir: Path) -> bool:
             print("[+] FFmpeg 下载包 SHA256 校验通过")
 
         extract_dir = target_dir / "temp"
-        with zipfile.ZipFile(zip_path, 'r') as z:
-            base = extract_dir.resolve()
-            for member in z.infolist():
-                if not member.filename or member.is_dir():
-                    continue
-                target = (extract_dir / member.filename).resolve()
-                if not str(target).startswith(str(base)):
-                    raise ValueError(f"非法压缩包路径: {member.filename}")
-            z.extractall(extract_dir)
+        safe_extract_zip(zip_path, extract_dir)
 
         found = False
         for root, dirs, files in os.walk(extract_dir):
@@ -387,8 +456,16 @@ def download_ffmpeg(target_dir: Path) -> bool:
                     src = src_dir / f
                     if src.exists():
                         shutil.copy2(src, target_dir / f)
-                for dll in src_dir.rglob("*.dll"):
-                    shutil.copy2(dll, target_dir / dll.name)
+                # 只复制白名单内的 FFmpeg 运行库；ffplay.exe / 任意 *.dll 不再全量打包
+                for item in sorted(src_dir.iterdir()):
+                    if not item.is_file():
+                        continue
+                    if item.name in (ffmpeg_name, ffprobe_name):
+                        continue
+                    if is_bundled_binary(item):
+                        shutil.copy2(item, target_dir / item.name)
+                    elif is_unlisted_binary(item):
+                        print(f"[!] 未在打包白名单，已忽略: {item.name}")
                 found = True
                 break
 
@@ -404,6 +481,8 @@ def download_ffmpeg(target_dir: Path) -> bool:
         return True
     except (OSError, urllib.error.URLError, zipfile.BadZipFile, ValueError, TimeoutError) as e:
         print(f"\n[!] 下载失败: {e}")
+        zip_path.unlink(missing_ok=True)
+        shutil.rmtree(target_dir / "temp", ignore_errors=True)
         return False
 
 
@@ -464,11 +543,15 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
     if verbose:
         print("\n[*] 扫描打包文件:")
     for f in sorted(ffmpeg_dir.iterdir()):
-        if f.is_file() and is_bundled_binary(f):
+        if not f.is_file():
+            continue
+        if is_bundled_binary(f):
             binaries.append((str(f), '.'))
             if verbose:
                 size = f.stat().st_size / 1024 / 1024
                 print(f"    {f.name:<20} {size:>6.1f} MB")
+        elif verbose and is_unlisted_binary(f):
+            print(f"    [!] 未在打包白名单，已忽略: {f.name}")
     if verbose:
         total = sum(Path(b[0]).stat().st_size for b in binaries) / 1024 / 1024
         print(f"    {'总计':<20} {total:>6.1f} MB")
@@ -485,30 +568,50 @@ def collect_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
 #: ``scripts/fetch_libmpv.py`` 下载固定版本并校验 SHA256。
 LIBMPV_DIR = ROOT / "libmpv"
 
+#: libmpv 预览运行库显式白名单：Windows 只认这三个文件名（与
+#: ``scripts/fetch_libmpv.py`` 的固定构建产物一致），不再接受任意 ``libmpv*``。
+LIBMPV_WINDOWS_NAMES = frozenset({'libmpv-2.dll', 'libmpv.dll', 'opengl32sw.dll'})
+#: POSIX 的 libmpv 动态库：``libmpv.so`` / ``libmpv.so.2`` / ``libmpv.dylib`` 等。
+_LIBMPV_POSIX_RE = re.compile(r'^libmpv(?:\.so(?:\.[0-9]+)*|(?:\.\d+)*\.dylib)$')
+
 
 def is_libmpv_binary(path: Path) -> bool:
-    """判断文件是否是随包分发的 mpv 预览运行库
+    """判断文件是否是随包分发的 mpv 预览运行库（显式白名单）
+
+    只接受 ``libmpv-2.dll`` / ``libmpv.dll`` / ``opengl32sw.dll``（Windows）与
+    ``libmpv.so*`` / ``libmpv.dylib``（POSIX）。本机 ``libmpv/`` 里混入的
+    ``libmpvX.dll``、``foo.dll`` 等不会被打进发布包。
 
     Args:
         path: 候选文件
 
     Returns:
-        bool: ``libmpv*`` 运行库或 ``opengl32sw.dll`` 时为 True
+        bool: 命中白名单时为 True
     """
     if not path.is_file():
         return False
     name = path.name.lower()
-    if name == 'opengl32sw.dll':
+    if name in LIBMPV_WINDOWS_NAMES:
         return True
-    return name.startswith('libmpv')
+    return bool(_LIBMPV_POSIX_RE.match(name))
 
 
-def collect_libmpv_binaries() -> List[Tuple[str, str]]:
+def _looks_like_libmpv_runtime(name: str) -> bool:
+    """文件名是否像运行库（用于对白名单外的文件告警，许可证 / 文档不告警）。"""
+    lower = name.lower()
+    return (lower.startswith('libmpv') or lower == 'opengl32sw.dll'
+            or lower.endswith(('.dll', '.dylib', '.so')) or '.so.' in lower)
+
+
+def collect_libmpv_binaries(verbose: bool = True) -> List[Tuple[str, str]]:
     """收集 ``libmpv/`` 下的预览运行库
 
     目录不存在 / 为空时返回空列表：**不阻断打包**，运行时剪辑页自动降级为
     「无预览但可编辑/导出」。**GUI 的 Slim / Full 都会内置**（Slim 只是不内置
     FFmpeg）；TUI 由调用方排除（没有预览）。
+
+    Args:
+        verbose: 是否对白名单外、看起来像运行库的文件打印告警
 
     Returns:
         List[Tuple[str, str]]: (源文件绝对路径, 包内目标目录)；目标固定为
@@ -516,8 +619,13 @@ def collect_libmpv_binaries() -> List[Tuple[str, str]]:
     """
     if not LIBMPV_DIR.is_dir():
         return []
-    return [(str(path), '.') for path in sorted(LIBMPV_DIR.iterdir())
-            if is_libmpv_binary(path)]
+    result: List[Tuple[str, str]] = []
+    for path in sorted(LIBMPV_DIR.iterdir()):
+        if is_libmpv_binary(path):
+            result.append((str(path), '.'))
+        elif verbose and path.is_file() and _looks_like_libmpv_runtime(path.name):
+            print(f"[!] libmpv/ 中未在白名单的运行库，已忽略: {path.name}")
+    return result
 
 
 def collect_libmpv_licenses() -> List[Path]:
@@ -615,7 +723,7 @@ def pyinstaller_args(
         # 视频剪辑预览运行库：只要 libmpv/ 有运行库就内置，**不区分 slim / full**
         # （普通用户不像 FFmpeg 那样容易自行下载 libmpv；见 scripts/fetch_libmpv.py）。
         # TUI 没有预览，不内置。
-        for src, dst in collect_libmpv_binaries():
+        for src, dst in collect_libmpv_binaries(verbose=False):
             args.append(pair_arg('--add-binary', src, dst))
 
     return args
@@ -874,7 +982,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for ui in targets:
             for variant in variants:
                 print(f"\n[*] {UI_DESCRIPTION[ui]} / {variant} 参数:")
-                dry_binaries = collect_binaries(verbose=False) if variant == 'full' else []
+                # verbose=True：dry-run 也把白名单外的文件告警打印出来（便于提前发现
+                # ffmpeg/ 里混入的未知二进制），但不执行 PyInstaller / 下载。
+                dry_binaries = collect_binaries(verbose=True) if variant == 'full' else []
                 if variant == 'full' and not dry_binaries and not pc.is_windows():
                     print(f"    [!] 未找到本地 {ffmpeg_binary_names()[0]}："
                           f"Linux / macOS 的 Full 版不会自动下载（--dry-run 仅打印参数）")
@@ -893,7 +1003,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             if SKIP_CONFIRM:
                 print("[*] FFMPEG_SKIP_CONFIRM=true，继续打包（Full 版可能没有 ffmpeg 功能）")
             else:
-                cont = input("\n是否继续打包? (Full 版可能没有 ffmpeg 功能) [Y/N]: ").strip().upper()
+                try:
+                    cont = input(
+                        "\n是否继续打包? (Full 版可能没有 ffmpeg 功能) [Y/N]: ").strip().upper()
+                except EOFError:
+                    # 无 tty（CI / 容器 / stdin 被重定向）时按「不继续」处理，
+                    # 避免以裸 traceback 退出
+                    print("[!] 未检测到交互输入（EOF），按 N 处理")
+                    cont = 'N'
                 if cont != 'Y':
                     print("[*] 已取消")
                     return 1
