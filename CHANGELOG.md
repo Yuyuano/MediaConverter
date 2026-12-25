@@ -4,6 +4,66 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.8（2026-12-25）
+
+全面审查（代码 / 文档 / 仓库卫生 / UI 排版）后的修复版本。
+
+### 数据安全与转换正确性
+
+- **修复空输出覆盖成品（严重）**：FFmpeg 在「没有编码任何帧」时（起始时间超过时长、时长为 0、滤镜无输出）仍以返回码 0 退出，只写一个容器头（MP4 实测 262 字节）。旧版会把这个空壳原子替换到输出路径，覆盖用户既有成品并显示「转换成功: 0.00 MB」；现在按 stderr 的 `Output file is empty` 判为失败、保留原文件并给出明确原因。
+- **`scale=-2` 偶数尺寸**：只指定宽或高时未指定的一边从 `-1` 改为 `-2`，避免 1000×998 这类源在缩放到 1280 时得到奇数 1277 而让 libx264/x265 直接失败（预览滤镜链同步生效）。
+- **VAAPI 导出修复**：高级导出与多段导出自拼命令时补上 `-vaapi_device <render node>`（此前只有常规转换注入），修复 Linux VAAPI 下 `hwupload` 报「A hardware device reference is required」。
+- **`run_command` 输出路径校验**：命令尾部输出参数与声明目标不一致时拒绝执行，不再绕过 `validate_output_path` 写到任意路径。
+- **流复制容器白名单**：对 GIF / WEBM 等装不下源编码的容器开启「流复制」时直接拒绝并提示，而不是抛出难懂的封装错误。
+- **替换音频丢参数告警**：替换音轨走 `-c:v copy` 时，若同时设置了裁剪 / 缩放 / 旋转 / 帧率 / 翻转，明确提示这些画面参数不会生效。
+- **分段导出不再返回残留文件**：`split_segments` 改为只返回本次真正改名产出的分段，不再把上次遗留的 `part_009.mp4` 当成结果。
+
+### 健壮性
+
+- 损坏的 `history/ffmpeg.sha256`（非法 UTF-8）不再让 `init()` 崩溃（`UnicodeDecodeError` 未被捕获）。
+- 更新器 `_as_float` 捕获 `OverflowError`：JSON 里的超大整数不再让 `check_for_update()` 抛异常，也不会让 `UpdateSettings.load()` 崩溃导致 GUI 无法启动。
+- `ffprobe` JSON 顶层非对象时返回空列表，不再把 `AttributeError`/`TypeError` 抛给调用方。
+- Windows 保留设备名（CON/NUL/COM1…）只在 Windows 上拒绝，POSIX 的 `aux/` 等合法目录不再被误拒。
+- `file_lock` 的 deadline 改为在线程锁获取之后计算，避免线程锁争用时误报超时。
+- 含 `=` 的普通文件名（如 `a=b.mp4`）不再被留成相对路径。
+- 失败诊断优先级修正：奇数尺寸错误不再被误报成「编码器初始化失败」。
+- `cropdetect` 超时随时长线性放宽（长片不再固定 30s 超时后静默返回「未检测到黑边」）。
+- 多段导出目标宽高统一取偶数，避免 `pad` 报「Padded dimensions cannot be smaller」。
+- `UpdateSettings.save()` 兼容孤立代理字符（`UnicodeError`）。
+- 代理缓存 LRU 淘汰前复核 mtime，避免删掉刚被使用 / 刚原子发布的代理。
+- 变速显式传 0 时报告错误，不再静默当成 1×。
+- 智能压缩反推码率增加 200 Mbps 上限（极短时长 + 大目标不再生成 FFmpeg 拒绝的码率）。
+
+### 界面
+
+- **窗口最小宽度**：从 560 上调到 1040（与断点一致），剪辑页使用独立断点 `BP_STACK_EDIT=1140`；此前允许拖到页面装不下的宽度，整页被硬裁。
+- **剪辑页窄窗口**：视频池与时间轴在堆叠态改为上下排列（原先各 260px 最小宽被挤到 220/220）；参数栏给出最小高度，入点/出点之后不再完全不可见；时间轴卡的长操作提示移入 tooltip，修复提示文字压住时间轴的重叠。
+- **批量页**：解除对话框形态的 780×600 最小尺寸，「开始批量转换」按钮不再被切掉。
+- **转换历史**：搜索框由固定 200px 改为可收缩，窄窗口不再与筛选下拉重叠。
+- **可访问性**：浅色主题三级文字对比度 3.31:1 → 4.59:1（达到 WCAG AA）；剪辑页 `Space` 快捷键从全局改为只作用于预览画面，复选框空格键恢复正常；转换页补充显式 Tab 焦点顺序；侧栏宽度 208 → 232，标题不再被截断。
+- **TUI**：进度条改为跟随容器宽度（此前 80×24 终端溢出右边界）；新增窄终端（< 90 列）侧栏收窄到 34 列；Footer 只展示高频按键，其余保留可用但不占位（此前 120 列也放不下）。
+
+### 仓库与构建
+
+- **发布包排除运行时残留**：`pack_release.py` 不再把产物目录里的 `history/`、`tmp/`、`*.log`、`.DS_Store`、`__pycache__` 打进 zip/tar.gz——这些文件可能含本机绝对路径与媒体文件名。
+- `.gitignore`：收窄会误吞正常源码的 `*副本*` 规则；补 `*.app/`（macOS 构建产物）、`.coverage` / `htmlcov/` / `.mypy_cache/` / `.pytest_cache/`。
+- 移除 TUI 四个模块 docstring 中写死的开发机绝对路径；`scripts/capture_screenshot.py` / `check_flash.py` 补充运行时数据根隔离。
+- `ci.yml` 的 macOS 矩阵对齐 `macos-15`；`docs.yml` 补 `concurrency` 与 `PYTHONUTF8`；`build_installer.py` 去掉个人盘符候选路径。
+- `docs/reviews/` 归档报告中的本机绝对路径脱敏；脚本内写死的版本号改为占位写法。
+
+### 文档
+
+- 修正 README 的 FFmpeg 检测顺序（环境变量 → 本机 → 内置，此前写成 winget 优先）、GPU 开关位置（设置页「性能」）、设备版 tar.gz 命名（含平台后缀）、关于页构建类型、分辨率选项文案、SHA256 校验优先级、FFmpeg 候选目录。
+- 修正 `gui/Agent.md` 的托盘开关位置（「设置 → 窗口」而非「关于」）、`core/Agent.md` 的 `merge_options` 现状与 `MAX_META_BYTES` 数值、`AGENTS.md` 的路径三级回落说明与 tag 示例、打包指南的资产五类。
+
+### 测试
+
+- 全量 **2525 个用例通过**（`QT_QPA_PLATFORM=offscreen`，skipped=20），`ruff check .` 通过；新增 33 条回归覆盖本轮修复（空输出判定、VAAPI device、流复制白名单、分段残留、probe 守卫、pack_release 过滤、.gitignore 与 TUI 布局契约等）。
+
+### CI
+
+- release 的 macOS runner 固定为 `macos-15`（arm64），规避 `macos-latest`（现指向 macos-26）容量紧张时的排队取消；`ci.yml` 的 macOS 矩阵同步改为 `macos-15`，保证 CI 与发版使用同一版本。
+
 ## v5.7.7（2026-12-23）
 
 ### 转换命令优化

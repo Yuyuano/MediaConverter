@@ -1,14 +1,16 @@
 name: Docs
 
 # 文档契约（AGENTS.md ≤200 行 / 章节顺序 / 链接有效性 / Release notes 规则）
-# 不能只依赖主 CI：ci.yml 对 `**.md` / `docs/**` 配了 paths-ignore，
-# 否则"只改文档"的 PR 会完全跳过这些测试。
+# 不能只依赖主 CI：ci.yml 对 `**.md` / `docs/**` / `.gitignore` 配了 paths-ignore，
+# 否则"只改文档"或"只改 .gitignore"的 PR 会完全跳过这些测试
+# （tests/test_review_build.py 里有 `.gitignore` 必须忽略 undefined/ 与 .pi/ 的回归）。
 on:
   push:
     branches: [main]
     paths:
       - '**.md'
       - 'docs/**'
+      - '.gitignore'
       - 'AGENTS.md'
       - 'core/Agent.md'
       - 'gui/Agent.md'
@@ -17,6 +19,7 @@ on:
     paths:
       - '**.md'
       - 'docs/**'
+      - '.gitignore'
       - 'AGENTS.md'
       - 'core/Agent.md'
       - 'gui/Agent.md'
@@ -25,6 +28,16 @@ on:
 
 permissions:
   contents: read
+
+# 同一分支 / PR 的新提交取消上一次未完成的运行（与 ci.yml 一致）
+concurrency:
+  group: docs-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # 中文断言信息在非 UTF-8 环境会 UnicodeEncodeError（与 ci.yml 一致）
+  PYTHONUTF8: '1'
+  PYTHONIOENCODING: 'utf-8'
 
 jobs:
   docs:
@@ -40,3 +53,9 @@ jobs:
 
       - name: 运行文档 / 发布说明测试
         run: python -m unittest tests.test_agents_docs tests.test_release_notes -v
+
+      # ci.yml 对 .gitignore 配了 paths-ignore，本 workflow 是它唯一能跑到的入口；
+      # tests/test_review_build.py 里有「.gitignore 必须覆盖 undefined/ 与 .pi/」
+      # 与脚本数据根隔离等仓库卫生回归，只跑上面两个模块会漏掉。
+      - name: 仓库卫生回归（.gitignore / 开发脚本）
+        run: python -m unittest tests.test_review_build -v

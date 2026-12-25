@@ -27,7 +27,8 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 .venv\Scripts\python build_installer.py       # 仅 Windows：Inno Setup 安装包
 
 # 发版（版本号唯一来源：core/constants.py 的 APP_VERSION；tag 必须等于 v<APP_VERSION>，否则 release.yml 在构建前直接失败）
-git tag v5.7.2 && git push origin v5.7.2
+# 下面用 5.7.7 只是示例，请替换为当前 APP_VERSION：
+git tag v5.7.7 && git push origin v5.7.7
 ```
 
 POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS dmg 见打包指南。
@@ -36,7 +37,7 @@ POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS
 ## Global Guardrails
 
 - **平台专有调用只能走 `core/platform_compat.py`**：禁止 `subprocess.CREATE_NO_WINDOW`、`os.startfile`、`xdg-open`、`where`、`ffmpeg.exe` 字面量；改用 `no_window_kwargs()` / `open_path()` / `reveal_path()` / `shutil.which()` / `FFMPEG_EXE`。
-- **不写项目目录之外的文件**：日志 / 历史 / 临时文件只落 `history/`、`tmp/`（经 `core/paths.py`）；唯一例外是程序目录不可写时自动回落用户数据目录。
+- **不写项目目录之外的文件**：日志 / 历史 / 临时文件只落 `history/`、`tmp/`（经 `core/paths.py`）。例外仅限 `core/paths.py` 的三级回落：程序目录不可写 → 用户数据目录 → 进程独占（0700）私有临时目录；业务代码不要自己拼系统临时目录。
 - **不改系统环境**：不设/删环境变量、不改 PATH 与注册表、不装全局包；`pip` 只能装进项目 venv。
 - **未经用户明确要求，不做仓库级操作**：不 commit / push / tag / 改 `.git`，不改 `installer/*.iss` 的 UTF-8 BOM 与编码。
 - 异常必须写具体类型（`OSError` / `ValueError` / `SubprocessError` …），禁止裸 `except`。

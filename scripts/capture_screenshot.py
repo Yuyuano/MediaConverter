@@ -15,6 +15,12 @@ sys.path.insert(0, str(ROOT))
 from PyQt6.QtCore import QPoint  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
+from core import paths  # noqa: E402
+
+# 构造真实 MainWindow 会写 history/ 与 tmp/：隔离到 tmp/inspect/data，
+# 避免污染仓库根目录的运行时数据（与 check_convert.py / e2e_smoke.py 一致）。
+paths.override_data_root(ROOT / 'tmp' / 'inspect' / 'data')
+
 VIDEO = ROOT / 'tmp' / 'demo' / 'MIKU_EXPO_10th.mp4'
 VIDEO2 = ROOT / 'tmp' / 'demo' / 'MIKU_EXPO_10th_excerpt.mp4'
 OUT = ROOT / 'docs' / 'screenshots' / 'gui-edit.png'

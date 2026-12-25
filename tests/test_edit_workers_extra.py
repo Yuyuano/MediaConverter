@@ -103,8 +103,11 @@ class TestSplitSegments(unittest.TestCase):
             self.assertIn('-f', cmd)
             self.assertIn('segment', cmd)
             self.out_dir.mkdir(parents=True, exist_ok=True)
+            # 真实 ffmpeg 写的是命令尾部给的临时 pattern（.mc-tmp-<token>_part_%03d.mp4），
+            # split_segments 再把它们改名为最终名。这里照此模拟。
+            pattern = cmd[-1]
             for index in (1, 0):
-                (self.out_dir / f'part_{index:03d}.mp4').write_bytes(b'x')
+                Path(pattern.replace('%03d', f'{index:03d}')).write_bytes(b'x')
             return _Proc(0)
         with patch('core.converter.subprocess.Popen', side_effect=fake_popen):
             files = self.conv.split_segments(

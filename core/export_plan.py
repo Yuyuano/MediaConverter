@@ -317,6 +317,15 @@ def build_export_plan(converter, input_file: str, output_file: str,
     # 这些 CPU 滤镜会拿到显存帧直接失败。
     vaapi_upload = bool(
         opts.use_gpu and getattr(converter, 'gpu_type', '') == 'vaapi')
+    if vaapi_upload:
+        # VAAPI 编码必须在 -i 之前注入 -vaapi_device <render node>，否则 FFmpeg
+        # 报 "A hardware device reference is required to upload frames to."。
+        # converter.build_command 会注入，但本模块自己拼 argv，需要在此补上。
+        _device_getter = getattr(converter, '_vaapi_device', None)
+        _device = _device_getter() if callable(_device_getter) else None
+        if _device:
+            _i_pos = cmd.index('-i') if '-i' in cmd else len(cmd)
+            cmd[_i_pos:_i_pos] = ['-vaapi_device', _device]
     if normalized.denoise == 'hqdn3d':
         video_chain.append('hqdn3d')
         notes.append('降噪：hqdn3d（快速）')

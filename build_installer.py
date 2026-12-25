@@ -15,7 +15,7 @@ POSIX 的发布包请分别用 ``pack_release.py``（.tar.gz）、
 
     python build_installer.py                    # 编译全部四个安装包
     python build_installer.py --variant gui-full # 只编译一个变体
-    python build_installer.py --iscc "D:\\Inno Setup 7\\ISCC.exe"
+    python build_installer.py --iscc "C:\\Program Files (x86)\\Inno Setup 7\\ISCC.exe"
     python build_installer.py --dry-run          # 只打印命令
 
 输出：``dist-release/installer/MediaConverter[-TUI]-v<版本>-<full|slim>-setup.exe``。
@@ -31,7 +31,7 @@ POSIX 的发布包请分别用 ``pack_release.py``（.tar.gz）、
     证书只能由 CI secrets / 环境变量提供，**不要**写进仓库；证书缺失时打印清晰提示
     并照常产出未签名安装包。密码不会出现在打印的命令 / ISCC 输出里（已脱敏），
     但仍会出现在本进程与 ISCC/signtool 的命令行参数中（临时 CI runner 可接受，
-    见 ``tmp/review-fixes/build.md`` 的残余风险说明）。
+    见 ``docs/reviews/2026-12-21-audit-build.md`` 的残余风险说明）。
 """
 
 import argparse
@@ -79,7 +79,9 @@ VARIANTS: Dict[str, Dict[str, str]] = {
 }
 
 ISCC_CANDIDATES = (
-    Path(r'D:\Inno Setup 7\ISCC.exe'),
+    # 只查标准安装位置：不把开发者个人盘符（如 D:\Inno Setup 7）当默认候选，
+    # 否则在别人机器上会先命中一个不存在 / 非预期的路径。CI 由 release.yml
+    # 显式传 --iscc，本地可用 --iscc / ISCC_PATH 覆盖。
     Path(r'C:\Program Files (x86)\Inno Setup 7\ISCC.exe'),
     Path(r'C:\Program Files\Inno Setup 7\ISCC.exe'),
     Path(r'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'),

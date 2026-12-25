@@ -2,12 +2,20 @@
 __pycache__/
 *.py[cod]
 *.egg-info/
-dist/
-build/
+/dist/
+/build/
 *.spec
 
-# 静态检查缓存（ruff）
+# 静态检查 / 类型检查 / 测试缓存
 .ruff_cache/
+.mypy_cache/
+.pytest_cache/
+
+# 覆盖率产物（pyproject.toml 已配 coverage，跑一次就会生成）
+.coverage
+.coverage.*
+htmlcov/
+coverage.xml
 
 # 运行时数据（用户路径/隐私）
 history/
@@ -29,12 +37,15 @@ MediaConverter/
 MediaConverterTUI/
 MediaConverter-slim/
 MediaConverterTUI-slim/
+# macOS 构建会把 .app 复制回仓库根（build.py），必须一并忽略
+*.app/
 dist-release/
 MediaConverter.zip
 
-# 备份文件
-*副本*
-*- 副本*
+# 备份文件（收窄：只挡常见备份后缀，避免误吞含「副本」字样的正常源码）
+*.orig
+*.rej
+*~
 
 # 编译产物
 *.exe
@@ -53,14 +64,9 @@ Thumbs.db
 # 日志
 *.log
 
-# DSH 沙箱诊断输出（本机工具生成，不属于项目）
-.dsh-acl-report/
-
-
-
-# WorkBuddy 项目数据（记忆/日志，非源码）
-.workbuddy/
-
-# 工具残留（undefined/.pi 下含本机绝对路径日志，不得提交）
+# 本机工具残留（undefined/.pi 下含本机绝对路径日志，不得提交）
 undefined/
 .pi/
+
+# 根目录散落的审查报告副本（正式归档在 docs/reviews/；此类副本多含本机路径）
+/*审查报告*.md

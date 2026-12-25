@@ -12,6 +12,7 @@ from pathlib import Path
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QTableWidget, QTableWidgetItem,
     QPushButton, QHeaderView, QMessageBox, QLabel, QLineEdit, QComboBox,
+    QSizePolicy,
 )
 from PyQt6.QtCore import pyqtSignal, Qt
 from PyQt6.QtGui import QIcon
@@ -67,7 +68,12 @@ class HistoryTable(QWidget):
         self.input_search = QLineEdit()
         self.input_search.setPlaceholderText("搜索文件名…")
         D.apply_control_height(self.input_search, D.H_INPUT)
-        self.input_search.setFixedWidth(200)
+        # 固定 200px 在窄窗口下会与筛选下拉重叠（实测 560 宽时重叠 10px）；
+        # 改为可收缩的最小宽度 + 可扩展，交给响应式行分配空间。
+        self.input_search.setMinimumWidth(160)
+        self.input_search.setMaximumWidth(240)
+        self.input_search.setSizePolicy(QSizePolicy.Policy.Expanding,
+                                        QSizePolicy.Policy.Fixed)
         self.input_search.setClearButtonEnabled(True)
         self.input_search.textChanged.connect(lambda _: self.refresh())
         self.header.add_action(self.input_search)

@@ -60,6 +60,10 @@ _PAGE_META = {
 
 _COMPRESS_META = ("压缩体积", "选择视频 → 设定目标大小 → 自动计算码率 → 开始压缩")
 
+#: 智能压缩反推码率的合理上限（kbps）：极短时长 + 大目标会算出天文数字码率，
+#: FFmpeg 会拒绝该参数。200 Mbps 远超常见编码器的实用范围。
+MAX_VIDEO_KBPS = 200_000
+
 
 #: 兼容旧测试 / 旧调用：唯一输出路径生成器已收敛到 gui.helpers
 _unique_path = unique_path
@@ -276,8 +280,23 @@ class ConvertPage(QWidget):
         outer.addWidget(self.action_bar)
 
         self._install_shortcuts()
+        self._install_tab_order()
         self._refresh_param_summary()
         self._sync_quick_choices()
+
+    def _install_tab_order(self):
+        """显式焦点顺序：源文件 → 输出目录 → 预览命令 → 开始转换。
+
+        默认焦点顺序等于控件构造顺序，会先走一遍格式芯片再跳到主操作按钮，
+        键盘用户很难直接到达「开始转换」。
+        """
+        try:
+            QWidget.setTabOrder(self.file_drop, self.combo_output)
+            QWidget.setTabOrder(self.combo_output, self.btn_preview)
+            QWidget.setTabOrder(self.btn_preview, self.btn_convert)
+        except (RuntimeError, TypeError):
+            # 控件被替换 / 测试替身时忽略，不影响功能
+            pass
 
     # ── 精简主页：方案摘要 / 常用项 ──────────────────────
     def _build_summary_card(self) -> Card:
@@ -896,6 +915,13 @@ class ConvertPage(QWidget):
             QMessageBox.warning(self, "提示", "无法获取视频时长")
             return None
         bitrate_k = target_size_to_bitrate(duration, target_mb)
+        # 上限保护：极短时长 + 大目标会反推出天文数字码率（如 0.05s + 100MB →
+        # 14745600kbps），FFmpeg 会直接拒绝该参数。钳到 200 Mbps 这一远超
+        # 常见编码器实用范围的合理上限，并提示用户。
+        if bitrate_k > MAX_VIDEO_KBPS:
+            bitrate_k = MAX_VIDEO_KBPS
+            self.status_message.emit(
+                f"目标大小相对时长过大，视频码率已限制为 {MAX_VIDEO_KBPS // 1000} Mbps")
         opts.bitrate = f"{bitrate_k}k"
         if bitrate_k == MIN_VIDEO_KBPS:
             self.status_message.emit("目标大小过小，视频码率已使用下限 64k")

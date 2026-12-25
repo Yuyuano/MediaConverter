@@ -142,9 +142,9 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 
 ## 系统托盘（关闭到托盘）
 
-- **点窗口 × 时收进托盘**（**不是**最小化——最小化仍是普通最小化，`changeEvent` 不再拦截）；偏好存 `history/settings.json`（`core.app_settings.AppSettings`：`close_to_tray` 默认开、`close_tray_asked` 记录是否问过），「关于」→「窗口」卡片的「关闭窗口时缩小到系统托盘」可关闭，切换后立即生效（`MainWindow._set_close_to_tray()`），不需要重启。
+- **点窗口 × 时收进托盘**（**不是**最小化——最小化仍是普通最小化，`changeEvent` 不再拦截）；偏好存 `history/settings.json`（`core.app_settings.AppSettings`：`close_to_tray` 默认开、`close_tray_asked` 记录是否问过），「设置」页 →「窗口」卡片的「关闭窗口时缩小到系统托盘」可关闭（`gui/pages/settings_page.py` 的 `Card("窗口", "系统托盘")`，信号 `tray_setting_changed` → `MainWindow._set_close_to_tray()`），切换后立即生效，不需要重启。「关于」对话框只有「关于作者」与「更新」两张卡，**没有**窗口/托盘开关。
 - **首次关闭询问**：`_resolve_close_action()` 在 `closeEvent` 里决定 `'tray' / 'quit' / 'cancel'`；未询问过时弹「缩小到托盘 / 直接关闭 / 取消」+「记住我的选择」，勾选则写回 `close_to_tray` 并标记 `close_tray_asked`；不勾选则下次关闭继续问；取消 = `event.ignore()`，什么都不改。
-- **必须能真正退出**：托盘菜单「退出」、自动更新重启会先置 `_force_quit = True` 再 `close()`，绕过「关闭到托盘」；`_teardown_tray()` 只在真正退出（或用户在「关于」里关掉开关）时调用。
+- **必须能真正退出**：托盘菜单「退出」、自动更新重启会先置 `_force_quit = True` 再 `close()`，绕过「关闭到托盘」；`_teardown_tray()` 只在真正退出（或用户在「设置 → 窗口」里关掉托盘开关）时调用。
 - `MainWindow._setup_tray()` 只在 `close_to_tray` 为真 **且** `QSystemTrayIcon.isSystemTrayAvailable()` 为真时创建托盘图标。GNOME 未装 AppIndicator 扩展等场景没有托盘，此时 `close_to_tray` 不生效、关闭窗口直接退出——否则窗口会被藏进不存在的地方。
 - 托盘菜单「显示主窗口 / 打开输出目录 / 关于 / 分隔 / 退出」，全部带 Fluent 线性图标（`theme.icon_path()` 的 `window` / `folder` / `info` / `power`，主题切换后 `_apply_tray_icons()` 重取）；`aboutToShow` 时 `_refresh_tray_menu()` 按「当前页 → 任意页最近一次输出」把「打开输出目录」置灰/启用。
 - 托盘「退出」/ 真正关闭窗口前若任一页在转换/导出、剪辑序列未导出或 FFmpeg 正在安装，先弹确认（默认「否」）；取消时把窗口还给用户，避免误点打断任务。

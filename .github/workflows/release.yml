@@ -133,7 +133,8 @@ jobs:
   # ---------------------------------------------------------------------------
   # 分平台打包：每个平台只产自己那一套资产，全部 upload-artifact 给 release-assets
   #   Windows：build.py --ui both --variant both → pack_release.py（4 个 zip）
-  #            → 编译 Inno Setup 安装包（找不到则告警跳过，不使流水线失败）
+  #            → 编译 Inno Setup 安装包（找不到 / 编译失败必须让 job 失败：
+  #              安装版自动更新依赖 setup.exe，静默跳过等于该变体永远收不到更新）
   #   Linux  ：build.py --ui both --variant slim → AppImage → pack_release.py（tar.gz）
   #   macOS  ：build.py --ui gui --variant slim（.app）→ dmg → pack_release.py（tar.gz）
   # ---------------------------------------------------------------------------

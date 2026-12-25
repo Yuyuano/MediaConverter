@@ -3,12 +3,12 @@
 ![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)
 ![Python](https://img.shields.io/badge/python-3.12-blue.svg)
 ![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-lightgrey)
-![Version](https://img.shields.io/badge/version-5.7.7-green.svg)
+![Version](https://img.shields.io/badge/version-5.7.8-green.svg)
 
 [![CI](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/ci.yml)
 [![Release](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml/badge.svg)](https://github.com/Yuyuano/MediaConverter/actions/workflows/release.yml)
 
-**v5.7.7** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
+**v5.7.8** · [GitHub](https://github.com/Yuyuano/MediaConverter) · [Releases](https://github.com/Yuyuano/MediaConverter/releases) · [CHANGELOG](CHANGELOG.md) · [TUI 快捷键](#-tui-快捷键)
 
 ---
 
@@ -16,7 +16,7 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 同时提供两套完全解耦的界面：**PyQt6 GUI**（拖拽、主题、视频剪辑、智能压缩）与 **Textual TUI**（终端界面、中英双语，支持鼠标点击与键盘快捷键），
 两者共享同一套 `core/` 业务层，可分别打包为 **Slim**（不内置 FFmpeg）或 **Full**（内置 FFmpeg）版本。
 
-启动时会自动检测本机 FFmpeg；找不到时 **Windows** 可一键用 `winget` 安装，**Linux / macOS** 给出 `brew` / `apt` / `dnf` / `pacman` 安装命令（都只提示一次），最后回退到随包内置版本（Full 变体）。
+启动时会自动检测 FFmpeg，优先级为 **`FFMPEG_PATH` 环境变量 → 本机已安装 → 随包内置（Full 变体）**；三者都没有时才提示安装：**Windows** 可一键用 `winget`，**Linux / macOS** 给出 `brew` / `apt` / `dnf` / `pacman` 命令（都只提示一次）。
 
 ### 🖼️ 界面预览
 
@@ -75,7 +75,7 @@ MediaConverter 是跨平台（**Windows / Linux / macOS**）的一体化媒体�
 | 亮 / 暗主题切换 | ✅ | ✅ | GUI WinUI 3 token / TUI 内置明暗主题 |
 | 设置页 | ✅ | — | 左下角「设置」（Ctrl+,）：主题 / 动画效果、关闭到托盘、**GPU 硬件加速总开关**、预览画质与代理缓存清理、默认输出目录、历史记录上限与清空 |
 | 中英双语 | — | ✅ | `MEDIACONVERTER_LANG=zh\|en`（GUI 保持中文界面） |
-| FFmpeg 检测 / 自动安装 | ✅ | ✅ | 本机优先 → winget → 内置兜底 |
+| FFmpeg 检测 / 自动安装 | ✅ | ✅ | 环境变量 → 本机 → 内置兜底；都没有才提示 winget / 包管理器安装 |
 | 关于 / 检查更新 | ✅ | ✅ | 侧栏左下角「关于」/ `F1`；GitHub Release 自动检查 + 一键更新 |
 | 拖拽选择 / 缩略图预览 | ✅ | — | GUI 能力 |
 
@@ -126,7 +126,7 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 |------|------|------|
 | `MediaConverter[-slim]-v<版本>-<架构>.AppImage` | Linux | 单文件可执行，`chmod +x` 后双击或命令行运行 |
 | `MediaConverter[-slim]-v<版本>-<架构>.dmg` | macOS | 打开后把 `.app` 拖入「应用程序」 |
-| `MediaConverter-v<版本>-<full\|slim>.tar.gz` | Linux / macOS | 免安装解压版（tar 保留可执行权限位） |
+| `MediaConverter-v<版本>-<full\|slim>-<linux\|macos>.tar.gz` | Linux / macOS | 免安装解压版（tar 保留可执行权限位；CI 会追加平台后缀） |
 
 - **安装版**：向导支持**简体中文 / English**（默认跟随系统语言）；默认**仅当前用户**安装（`%LOCALAPPDATA%\Programs`，免管理员），
   也可切换为所有用户（`Program Files`，需管理员）；开始菜单快捷方式默认创建，桌面快捷方式可选；安装向导显示 **GPLv3** 协议，
@@ -146,11 +146,11 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 
 ### 🔄 关于与自动更新
 
-侧边栏左下角的「**关于**」按钮（或按 `F1`）会打开关于界面：显示作者 **遇缘**、当前版本与**构建类型**（GUI / TUI × Full / Slim，安装版 / 便携版 / 源码运行）、仓库地址与 **GPLv3** 许可信息，并提供**更新设置**（自动检查、自动下载、是否改为用浏览器打开下载页）。
+侧边栏左下角的「**关于**」按钮（或按 `F1`）会打开关于界面：显示作者 **遇缘**、当前版本与**构建类型**（安装版 / 便携版 · Full / Slim；源码运行为「源码运行」）、仓库地址与 **GPLv3** 许可信息，并提供**更新设置**（自动检查、自动下载、是否改为用浏览器打开下载页）。
 
 - **自动检查**：默认**开启**，**每天第一次启动检查一次**（距上次尝试满 6 小时才会再次请求，避免未登录 GitHub API 的 60 次/小时配额）；开关、上次检查时间与已下载记录保存在程序目录的 `history/update.json`；
 - **更新提醒**：发现新版本时弹窗提供三个选项 —— **立即更新** / **下次再说** / **不再提醒**（「不再提醒」只忽略当前版本，后续版本仍会提示）；
-- **完整性校验**：更新包下载完成后按 **SHA256** 校验（校验值取自 Release 资产的 `digest` 字段，或随 Release 发布的 `SHA256SUMS.txt`）；**校验不通过或拿不到可信校验值时一律拒绝安装**，缓存复用与安装前还会各复核一次；
+- **完整性校验**：更新包下载完成后按 **SHA256** 校验（优先取随 Release 发布的 `SHA256SUMS.txt`，并与 Release 资产的 `digest` 字段交叉核对；两者不一致时拒绝）；**校验不通过或拿不到可信校验值时一律拒绝安装**，缓存复用与安装前还会各复核一次；
 - **安装版（setup.exe）**：下载对应的 `*-setup.exe`，退出程序后**拉起可见的安装向导**（用 `/DIR` 钉住当前安装目录），装完校验主程序确实被替换后重启；用户取消或安装失败时自动重新启动原版本；
 - **便携版（zip）**：下载对应的 `*-<full|slim>.zip`，由程序生成的 **PowerShell 更新器**等待主进程退出后，先解压到 `tmp/updater-stage` 校验、再逐文件备份换入（失败自动回滚），**保留 `history/` 与 `tmp/`**，随后重新启动新版本；
 - **源码运行**：不替换本地文件，直接打开 GitHub Release 页面，由用户自行 `git pull`；
@@ -164,9 +164,9 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 
 1. 环境变量 `FFMPEG_PATH`（最高优先级，支持目录或可执行文件）；
 2. **本机已安装**：
-   - Windows：`PATH`、WinGet（Links / 包目录）、Scoop、Chocolatey、`C:\ffmpeg\bin`；
+   - Windows：`PATH`、WinGet（Links / 包目录）、Scoop、Chocolatey、`C:\ffmpeg\bin`、`C:\Program Files\ffmpeg\bin`；
    - macOS：`/opt/homebrew/bin`（Apple Silicon Homebrew）、`/usr/local/bin`、MacPorts `/opt/local/bin`；
-   - Linux：`/usr/bin`、`/usr/local/bin`、`/snap/bin`、`~/.local/bin`；
+   - Linux：`/usr/bin`、`/usr/local/bin`、`/bin`、`/snap/bin`、`~/.local/bin`；
 3. **随包内置**：程序目录 / `ffmpeg/` 子目录 / PyInstaller `_MEIPASS`（仅 Full 变体，且仅 Windows 发布包内置）；
 4. 以上都没有 → 首次启动**只提示一次**：
    - **Windows**：询问是否用 `winget` 自动安装（`Gyan.FFmpeg`）；
@@ -189,7 +189,7 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 | macOS | VideoToolbox（`h264_videotoolbox` / `hevc_videotoolbox`） | `videotoolbox` | `system_profiler SPDisplaysDataType` |
 | Linux | NVENC / VAAPI（`h264_vaapi` / `hevc_vaapi`）/ QSV | `cuda` / `vaapi` / `qsv` | `nvidia-smi`、`lspci -nn` |
 
-- 可用：状态栏显示 `GPU: NVIDIA GeForce RTX 4060`（macOS 为 `Apple M2`、Linux 为 VAAPI 设备名），**GPU 加速默认已开启**（GUI 视频页 / 批量转换对话框 / TUI 开关），需要时手动取消即可；
+- 可用：状态栏显示 `GPU: NVIDIA GeForce RTX 4060`（macOS 为 `Apple M2`、Linux 为 VAAPI 设备名），**GPU 加速默认已开启**（GUI 总开关在「设置 → 性能」，TUI 在左栏开关），需要时手动关闭即可；
 - **识别到显卡但编码不可用**（例如内置 FFmpeg 9.1 的 NVENC 要求 NVIDIA 驱动 **≥ 610.00**，本机驱动较旧）：状态栏显示 `GPU: NVIDIA GeForce RTX 4060（未启用：驱动过旧）`，悬停可看完整原因与修复建议，日志面板也会给出同样的可执行提示；
 - 修复方式（任选其一）：**① 更新显卡驱动 / 系统**（推荐，更新后重启程序）；② 使用 **7.x 及更早版本的 FFmpeg**（其 NVENC 兼容旧驱动），并把 `FFMPEG_PATH` 指向该 `ffmpeg`；
 - Linux VAAPI 还需要可用的渲染节点（`/dev/dri/renderD*`）与 `libva` 驱动栈（`intel-media-va-driver` / `mesa-va-drivers`），程序会自动注入 `-vaapi_device` 与 `format=nv12,hwupload`；
@@ -231,13 +231,13 @@ set MEDIACONVERTER_LANG=en   # English
 
 | 参数 | 预设选项 | 自定义 |
 |------|----------|--------|
-| 分辨率 | 原尺寸 / 4K / 1080p / 720p / 480p | 如 1600x900 |
+| 分辨率 | 原图 / 4K / 1080p / 720p / 480p | 如 1600x900 |
 | 帧率 | 原帧 / 24 / 30 / 60 / 120 | 如 29.97（支持浮点） |
 | 质量 (CRF) | 无损(0) / 高质量(15) / 默认(23) / 低质量(35) / 极小(51) | 0-51 滑块（可切换按钮） |
 | 码率 | 1M / 2M / 5M / 10M / 20M | 如 5000k |
-| 编码器 | 自动 / H.264 / H.265 / VP9 / Xvid / WMV2 / GPU | 下拉选择 |
+| 编码器 | 自动 / H.264 / H.265 / VP9 / Xvid / WMV2 | 下拉选择（GPU 由设置页总开关 + 显卡家族自动映射） |
 | 编码预设 | 最快 / 较快 / 中等 / 较慢 / 最慢 | 下拉完整列表 |
-| GPU 加速 | 自动检测 NVIDIA / AMD / Intel / Apple / VAAPI | 勾选启用 |
+| GPU 加速 | 自动检测 NVIDIA / AMD / Intel / Apple / VAAPI | 设置页「性能」总开关 |
 | GPU 码率控制 | 自动 / VBR / CBR / CQ / CQP | 下拉选择 |
 | lookahead | 0-250 帧 | 勾选后填写（留空 / 0 = 关闭或自动） |
 | 参数预设 | 保存的当前类型方案 | 应用 / 保存 / 导入 / 导出 |

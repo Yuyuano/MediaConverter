@@ -796,11 +796,31 @@ class TestRunFfmpegCompletionDetection(unittest.TestCase):
         Path(self.out).write_bytes(b'old')
         before = MediaConverter._output_snapshot(self.out)
         self.assertFalse(MediaConverter._output_produced(self.out, before))
-        Path(self.out).write_bytes(b'new content that is longer')
+        Path(self.out).write_bytes(b'new content that is longer' * 100)
         self.assertTrue(MediaConverter._output_produced(self.out, before))
         missing = str(Path(self._tmp.name) / 'nope.mp4')
         self.assertIsNone(MediaConverter._output_snapshot(missing))
         self.assertFalse(MediaConverter._output_produced(missing, None))
+
+    def test_output_produced_rejects_empty_output_marker(self):
+        """rc==0 但 stderr 报「Output file is empty」必须判为未产出。
+
+        真实 FFmpeg 在 ``-ss`` 超过时长时会以返回码 0 退出并写一个 262 字节的
+        MP4 空壳；旧实现只判 ``size > 0``，会把它 os.replace 覆盖用户成品。
+        """
+        Path(self.out).write_bytes(b'\x00' * 262)
+        lines = ['frame=    0 fps=0.0 q=0.0 Lsize=       0KiB',
+                 '[out#0/mp4 @ 0x1] Output file is empty, nothing was encoded']
+        self.assertEqual(MediaConverter._output_state(self.out, lines), 'empty')
+
+    def test_output_state_distinguishes_missing_and_empty(self):
+        missing = str(Path(self._tmp.name) / 'absent.mp4')
+        self.assertEqual(MediaConverter._output_state(missing), 'missing')
+        Path(self.out).write_bytes(b'\x00' * 4096)
+        self.assertEqual(MediaConverter._output_state(self.out), 'ok')
+        # 无空输出标记时，非空即 ok（极小合法输出如单帧图片不应被误判）
+        Path(self.out).write_bytes(b'x')
+        self.assertEqual(MediaConverter._output_state(self.out), 'ok')
 
 
 class TestGpuStatusReporting(unittest.TestCase):

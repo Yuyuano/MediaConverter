@@ -528,6 +528,24 @@ class TestCropBox(_Base):
         QTest.qWait(30)
         self._assert_crop_canvas_not_clipped()
 
+    def test_very_narrow_window_crop_canvas_is_not_clipped(self):
+        """极窄窗（600 / 560 / 700 宽）下裁剪画布仍不能被裁掉、比例不能失真。
+
+        这几个宽度来自一次线下复现（画布被提示栏顶出、只显示半截）；此前只有
+        1069x760 与 820x760(stacked) 两个尺寸有断言，窄档容易回归。
+        """
+        self._load(duration=216.667)
+        self.page.show()
+        self.page._crop_mode = True
+        self.page._on_crop_frame_ready(self.page._media_path, self._frame())
+        QTest.qWait(30)
+        for width, height in ((600, 760), (560, 760), (700, 600)):
+            with self.subTest(size=f'{width}x{height}'):
+                self.page.resize(width, height)
+                QApplication.processEvents()
+                QTest.qWait(30)
+                self._assert_crop_canvas_not_clipped()
+
     def test_box_changed_syncs_spins_and_model(self):
         self._load()
         self.page._crop_mode = True

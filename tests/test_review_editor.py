@@ -688,7 +688,8 @@ class TestCommandBuilderHardening(unittest.TestCase):
         chain = build_filter_chain(ConvertOptions(width=10000, height=10000))
         self.assertEqual(chain, [f'scale={MAX_FILTER_DIM}:{MAX_FILTER_DIM}'])
         chain = build_filter_chain(ConvertOptions(width=1))
-        self.assertEqual(chain, ['scale=2:-1'])
+        # 未指定的一边用 -2（就近取偶数），保证 libx264/x265 不会因奇数尺寸失败
+        self.assertEqual(chain, ['scale=2:-2'])
         self.assertEqual(build_transform_filters(ConvertOptions(
             crop_w=1, crop_h=1)), ['crop=2:2:0:0'])
 

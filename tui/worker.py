@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """TUI 后台业务层：ffmpeg 初始化、媒体探测、单文件/批量转换、命令预览
 
-分层约定（照 ``D:\\局域网扫描\\src\\tui\\worker.py``）：
+分层约定：
 
 - 本模块**只做业务**：不 import ``textual``、不碰任何 widget、不调用
   ``call_from_thread``；UI 线程通过 :class:`Events` 回调拿到进度与日志，

@@ -7,10 +7,14 @@ sys.path.insert(0, str(ROOT))
 
 from PyQt6.QtWidgets import QApplication, QWidget  # noqa: E402
 
-from core import updater  # noqa: E402
+from core import paths, updater  # noqa: E402
 from core.app_settings import AppSettings  # noqa: E402
 from gui.main_window import MainWindow  # noqa: E402
 from gui.theme import ThemeManager, set_theme  # noqa: E402
+
+# 构造真实 MainWindow 会写 history/ 与 tmp/：隔离到 tmp/inspect/data，
+# 避免污染仓库根目录（与 check_convert.py / capture_screenshot.py 一致）。
+paths.override_data_root(ROOT / 'tmp' / 'inspect' / 'data')
 
 
 def main():

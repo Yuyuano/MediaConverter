@@ -26,7 +26,7 @@ GUI 的 **Slim 与 Full 都内置**。
 | 下载 URL | <https://sourceforge.net/projects/mpv-player-windows/files/libmpv/mpv-dev-x86_64-20261108-git-55d3feb45c.7z/download> |
 | 压缩包 SHA256 | `7c147cb7ceaba717414e782ef4398de728f679db6e86daaa8aeb175670cb7994` |
 | 压缩包大小 | 31,733,282 字节（约 30.3 MiB） |
-| 解压后 `libmpv-2.dll` | 121,627,648 字节（约 116 MiB） |
+| 解压后 `libmpv-2.dll` | 约 116 MiB（脚本只做「≥ 50 MiB」下限校验，不钉精确字节数，避免上游重打包导致文档漂移） |
 | 许可证 | `LICENSE.GPL`（GPLv2 全文，SHA256 `edaef632cbb643e4e7a221717a6c441a4c1a7c918e6e4d56debc3d8739b233f6`）、`Copyright`（SHA256 `bfe9ee4cceabcb8ecbfadf208d04156f73d801e6a57369a5606bb8341e204a23`），均 pin 到 mpv 提交 `55d3feb45c` |
 
 > 该 SHA256 已用两重来源核对：SourceForge 实际下载 + 同名 GitHub release 资产
@@ -69,6 +69,7 @@ libmpv/
 ├── libmpv-2.dll        # Windows 运行库（CI / 手动放入，不提交）
 ├── LICENSE.GPL         # mpv GPLv2 全文（CI 自动获取；GUI 发布包随附）
 ├── Copyright           # mpv 版权声明（CI 自动获取；GUI 发布包随附）
+├── README.upstream.md  # 上游 mpv 的 README（CI 获取时重命名，避免覆盖本文件）
 ├── opengl32sw.dll      # 可选：无 GPU / 软件 OpenGL 兜底，同样会被内置
 ├── libmpv.so*          # 可选：Linux（手动打包时使用）
 └── libmpv.dylib        # 可选：macOS（手动打包时使用）

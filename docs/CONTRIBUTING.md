@@ -42,7 +42,8 @@ MediaConverter/
 ├── libmpv/                       # 可选的视频预览运行库（仅 README 入库，二进制被 .gitignore）
 ├── packaging/                    # gen_icon / AppImage / dmg 脚本
 ├── installer/                    # Inno Setup 脚本（common.iss + 四个变体，仅 Windows）
-├── scripts/                      # release_notes / e2e_smoke / mpv_smoke
+├── scripts/                      # 发版 / 冒烟 / 截图工具（见 testing.md 清单）
+├── docs/reviews/                 # 历史审查报告与逐域修复覆盖（归档，只读）
 ├── tests/                        # unittest（GUI 用例需 QT_QPA_PLATFORM=offscreen）
 ├── docs/agent-guides/            # platform / ffmpeg-and-gpu / build-and-release / testing / video-editing
 ├── .github/workflows/            # CI（ci.yml）、文档契约（docs.yml）、发布（release.yml）
@@ -97,6 +98,16 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 它会用 ffmpeg 自己生成测试素材，然后真实跑通：视频→mp4、视频→gif（并断言基线 **480 宽 / 15fps** 生效）、
 音频→mp3、图片→jpg、智能压缩反推码率、更新包 SHA256 解析与篡改检测、命令构建。
 运行期数据钉在 `tmp/e2e-data/`（产物在其 `tmp/e2e/` 子目录，gitignore 覆盖），退出码 0 表示全部通过。
+
+序列 / 拆分 / 分段导出由另一个脚本覆盖（用色条 + 音阶判据核验切点前后是否真的对）：
+
+```bash
+.venv\Scripts\python scripts\e2e_sequence_smoke.py --sweep   # Windows
+# .venv/bin/python scripts/e2e_sequence_smoke.py --sweep     # Linux / macOS
+```
+
+推完 tag 后可用 `python scripts/verify_release.py` 回头校验线上 Release（资产齐全 / CI 结论 /
+更新检查可见）；两者都需要网络。完整清单见 [`docs/agent-guides/testing.md`](agent-guides/testing.md)。
 
 ## 打包与发版
 

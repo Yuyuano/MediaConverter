@@ -2,9 +2,8 @@
 # -*- coding: utf-8 -*-
 """logging → TUI 日志面板桥接 + 控制台日志闸门
 
-模板参考 ``D:\\局域网扫描\\src\\tui\\log_bridge.py``，按本项目的日志结构
-（``core/`` 统一使用 ``logging.getLogger('MediaConverter')``，入口挂
-``RotatingFileHandler``）做了适配。
+按本项目的日志结构（``core/`` 统一使用 ``logging.getLogger('MediaConverter')``，
+入口挂 ``RotatingFileHandler``）做了适配。
 
 TUI 运行在 Textual 的交替屏幕缓冲区里，任何写往终端 stdout/stderr 的日志
 都会把原始文本覆盖到界面上。为此本模块提供两层保护：

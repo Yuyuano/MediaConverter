@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """MediaConverter TUI 包
 
-分层（与 D:\\局域网扫描\\src\\tui 对齐）：
+分层（UI / 业务 / 桥接三层解耦）：
 
 - ``app.py``：只做 UI —— Textual App / ModalScreen / CSS / BINDINGS / 控件事件；
 - ``worker.py``：只做业务 —— ffmpeg 初始化、探测、转换、批量、输出路径；

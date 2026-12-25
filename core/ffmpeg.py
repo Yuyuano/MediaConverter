@@ -385,7 +385,10 @@ class FFmpegManager:
                 self.ffmpeg_hash_warning = ''
             if fast_fingerprint is not None:
                 hash_file.write_text(f"{current_hash}\n{fast_fingerprint}", encoding='utf-8')
-        except OSError as e:
+        except (OSError, UnicodeDecodeError) as e:
+            # 历史指纹文件损坏（非法 UTF-8 字节 / 磁盘错误）不能让 init() 崩溃：
+            # UnicodeDecodeError 不是 OSError，必须显式捕获，否则安装完 FFmpeg
+            # 立即调用 init() 时会直接抛到 UI 层。
             logger.debug(f"FFmpeg 哈希校验失败: {e}")
 
     def _file_sha256(self, filepath: str) -> str:

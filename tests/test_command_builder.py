@@ -19,12 +19,13 @@ class TestCommandBuilder(unittest.TestCase):
     def test_build_filter_width_only(self):
         opts = ConvertOptions(width=1920)
         result = self.builder.build_filter(opts)
-        self.assertEqual(result, ['-vf', 'scale=1920:-1'])
+        # 未指定的一边用 -2（就近取偶数），否则奇数高度会让 libx264 直接失败
+        self.assertEqual(result, ['-vf', 'scale=1920:-2'])
 
     def test_build_filter_height_only(self):
         opts = ConvertOptions(height=1080)
         result = self.builder.build_filter(opts)
-        self.assertEqual(result, ['-vf', 'scale=-1:1080'])
+        self.assertEqual(result, ['-vf', 'scale=-2:1080'])
 
     def test_build_filter_both(self):
         opts = ConvertOptions(width=1920, height=1080)

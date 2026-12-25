@@ -342,7 +342,9 @@ class TestResponsiveAndSidebar(_GuiTestBase):
 
     def test_narrow_window_collapses_sidebar_and_stacks_pages(self):
         window = self._window()
-        self._resize(window, D.BP_STACK - 20)
+        # 窗口最小宽度已提到 D.MIN_WIDTH（≥ 各页面堆叠态真实下限），
+        # 因此「窄窗口」取最小宽度本身，而不是 BP_STACK-20（会被最小尺寸挡住）。
+        self._resize(window, D.MIN_WIDTH)
         self.assertLess(window.width(), D.BP_RAIL)
         self.assertTrue(window.sidebar.collapsed)
         for page in window.pages.values():
@@ -362,7 +364,7 @@ class TestResponsiveAndSidebar(_GuiTestBase):
     def test_auto_collapse_does_not_lock_sidebar(self):
         """窗口变窄自动折叠后，再变宽必须能自动展开（不能写进 _user_collapsed）。"""
         window = self._window()
-        self._resize(window, D.BP_STACK - 20)
+        self._resize(window, D.MIN_WIDTH)
         self.assertTrue(window.sidebar.collapsed)
         self.assertFalse(window._user_collapsed)
         self._resize(window, D.DEFAULT_WIDTH)

@@ -508,6 +508,7 @@ class SpriteGenerator:
         try:
             process = subprocess.Popen(
                 cmd,
+                stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE if capture_stdout else subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True, encoding='utf-8', errors='replace',

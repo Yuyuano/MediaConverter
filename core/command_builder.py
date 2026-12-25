@@ -215,10 +215,13 @@ def build_filter_chain(opts: ConvertOptions) -> List[str]:
     if width is not None or height is not None:
         w = width if width is not None else -1
         h = height if height is not None else -1
+        # 未指定的一边用 -2 而不是 -1：-1 只保持宽高比、不保证偶数，libx264 /
+        # libx265 要求宽高均为偶数，奇数会直接报 "height not divisible by 2"。
+        # -2 会就近取偶数，同时仍保持宽高比。
         if w == -1:
-            filters.append(f"scale=-1:{h}")
+            filters.append(f"scale=-2:{h}")
         elif h == -1:
-            filters.append(f"scale={w}:-1")
+            filters.append(f"scale={w}:-2")
         else:
             filters.append(f"scale={w}:{h}")
     fps = _safe_fps(opts.fps)

@@ -6,7 +6,7 @@
 ``tests/fakes.py`` 的共享 App 会话（``AppHost`` + ``wait_until`` / ``settle``）：
 交互用例复用同一个 headless App，需要验证「启动那一刻」的用例才新建 App。
 
-覆盖映射见 ``tmp/review-fixes/tui.md``；更新弹窗的 #4/#5/#14 回归在
+覆盖映射见 ``docs/reviews/2026-12-21-audit-tui.md``；更新弹窗的 #4/#5/#14 回归在
 ``tests/test_tui_update.py::TestUpdateReviewFixes``。
 """
 

@@ -420,7 +420,11 @@ class TestTuiLayout(_TuiCase):
             self.assertTrue(app._runtime_ready)
 
     async def test_bindings_declared(self):
-        actions = {binding[1] for binding in MediaConverterTUI.BINDINGS}
+        # BINDINGS 现在是 Binding 对象（为了用 show=False 控制 Footer 显示）
+        actions = {
+            binding.action if hasattr(binding, 'action') else binding[1]
+            for binding in MediaConverterTUI.BINDINGS
+        }
         for action in (
             'convert', 'cancel', 'batch', 'preview', 'probe',
             'detect_crop', 'focus_filter', 'refresh_history', 'about', 'quit',

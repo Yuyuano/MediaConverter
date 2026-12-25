@@ -26,6 +26,9 @@ class BatchPage(BatchDialog):
         # 模态对话框里的「关闭」会把控件 hide 掉；嵌成页面后没有窗口可关，
         # 留着它会把栈页变成空白。页面由左侧导航切换，不需要这个按钮。
         self.btn_close.setVisible(False)
+        # 对话框形态的 780×600 最小尺寸在页面栈里会把「开始批量转换」按钮切掉
+        # （窄窗口下页面只有 ~496px）。作为页面时解除最小尺寸，交给布局自适应。
+        self.setMinimumSize(0, 0)
 
     def _start_batch(self):
         checker = getattr(self, 'shared_busy_checker', None)

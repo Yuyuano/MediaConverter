@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """GUI 域审查修复回归（P1 GUI 10 条 + P2 GUI 23 条中的关键行为）。
 
-覆盖点与 ``tmp/review-fixes/gui.md`` 一一对应：
+覆盖点与 ``docs/reviews/2026-12-21-audit-gui.md`` 一一对应：
 
 * P1：快捷键绕过禁用按钮、命令预览 PlainText、分析陈旧守卫 + 切段停分析、
   ``_output_dir`` 纯解析 / 导出才建目录、KeyframeWorker/StreamsWorker 多源登记、

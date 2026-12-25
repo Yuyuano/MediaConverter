@@ -396,14 +396,19 @@ class EditModel:
                 problems.append('帧率必须大于 0')
 
         raw_speed = self.speed
-        if raw_speed is None or raw_speed == 0:
+        if raw_speed is None:
             speed_value = 1.0
+        elif raw_speed == 0:
+            # 显式 0 是用户输入错误（SPEED_RANGE 为 0.25–4.0），不能静默当成
+            # 1× 放过去；报错让界面提示，而不是「改了没反应」。
+            speed_value = 1.0
+            problems.append(f'速度必须在 {SPEED_RANGE[0]}–{SPEED_RANGE[1]} 之间')
         else:
             speed_value = _optional_number(raw_speed)
-        if speed_value is None:
-            problems.append('速度无效')
-        elif not (SPEED_RANGE[0] <= speed_value <= SPEED_RANGE[1]):
-            problems.append(f'速度必须在 {SPEED_RANGE[0]}–{SPEED_RANGE[1]} 之间')
+            if speed_value is None:
+                problems.append('速度无效')
+            elif not (SPEED_RANGE[0] <= speed_value <= SPEED_RANGE[1]):
+                problems.append(f'速度必须在 {SPEED_RANGE[0]}–{SPEED_RANGE[1]} 之间')
 
         denoise = _text(self.denoise)
         if denoise and denoise not in DENOISE_MODES:

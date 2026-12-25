@@ -28,8 +28,8 @@
 | `app_settings.py` | GUI 界面偏好 `AppSettings`（`history/settings.json`，TUI 不读）：`close_to_tray` / `motion_mode` / `preview_quality` / `proxy_cache_mode` / `default_output_dir` / `history_limit` / `hardware_acceleration` / `background_enabled` / `background_image` / `background_opacity` / `background_blur` / `background_dim` / `background_fit`；损坏或非法值回退默认 / 越界收敛，原子写 + 文件锁，`save()` / setter 锁内重读磁盘合并；`default_output_dir` 走 `validate_output_dir`（拒绝 `..`/UNC/保留设备名），`background_image` 清理与存在性校验；`set_background()` 只提交传入字段 |
 | `presets.py` | 参数预设方案：保存 / 覆盖 / 按媒体类型筛选 / 导入导出（`history/presets.json`）；读-改-写走 `file_lock()`；上限 500 条 / 4 MiB（`MAX_PRESETS`），导入超限计 `skipped` |
 | `options.py` | `ConvertOptions` 校验（codec/preset/码率/时间/尺寸/码率控制/lookahead）；校验在 `__setattr__` 执行，构造后赋值/`merge_options` 同样收敛（非有限/非数字数值→`None`）。**`RATE_CONTROLS` / `MAX_LOOKAHEAD` 是 GUI 与 TUI 选项的唯一来源**，界面层不要各写一份字面量 |
-| `options_builder.py` | `merge_options(baseline, override)`：把 `get_default_opts()` 的格式基线合并到界面值上（界面值等于 `ConvertOptions()` 默认值时采用基线），并重新构造 `ConvertOptions(**values)` 以重新走校验。GUI 单文件页 / 批量 / TUI 三条路径**必须**都经过它，否则同一文件转出的结果会不一致 |
-| `target_size.py` | 智能压缩：`target_size_to_bitrate()` 按目标大小反推视频码率（纯逻辑，GUI / TUI 共用） |
+| `options_builder.py` | `merge_options(baseline, override)`：把 `get_default_opts()` 的格式基线合并到界面值上（界面值等于 `ConvertOptions()` 默认值时采用基线），并重新构造 `ConvertOptions(**values)` 以重新走校验。**目标约定**是 GUI 单文件页 / 批量 / TUI 三条路径都经过它，否则同一文件转出的结果会不一致；当前只有 GUI 单文件页与剪辑页导出接入，批量（`batch_dialog`）与 TUI（`worker`）仍直接改 `get_default_opts()` 返回值，属待补齐项 |
+| `target_size.py` | 智能压缩：`target_size_to_bitrate()` 按目标大小反推视频码率（纯逻辑；当前仅 GUI 入口使用，TUI 入口待补） |
 | `validators.py` | extra_args 白名单、输出目录穿越校验、`parse_size` |
 | `constants.py` | 扩展名集合、`APP_VERSION`（唯一版本来源）、默认编码参数、超时 |
 | `ffmpeg.py` / `ffmpeg_setup.py` | FFmpeg 探测 + GPU 检测 / 安装提示；`has_filter()` 解析并缓存 `ffmpeg -filters`（libplacebo 等可选滤镜可用性），见 `docs/agent-guides/ffmpeg-and-gpu.md` |
@@ -133,7 +133,7 @@
 
 - **校验值来源**：**优先** Release 里的 `SHA256SUMS.txt` 资产（由 `release.yml` 生成，按文件名查表），并与 GitHub API 资产 `digest` 字段**交叉核对**（不一致直接 `UpdateError`）；仅当 `SHA256SUMS*` 不可读时才回退 `digest`；多份 `SHA256SUMS*` 时逐个尝试。残余风险：二者仍同属一个 Release，无代码签名/证书固定时防不住发布者账号或仓库被攻破（需外部签名基础设施才能根除）。
 - **fail-closed**：下载后与安装前各校验一次 SHA256；下载写 `tempfile.mkstemp` 生成随机 `.part`（`O_EXCL`、0600）并边写边算哈希，目标/临时路径为符号链接直接拒绝，校验通过后 `os.replace`；**更新器脚本在解压/启动安装包前再用 `Get-FileHash` 复核一次**（`$ExpectedSha`，为空直接失败）；校验不通过或拿不到期望值时**拒绝安装**。
-- **下载上限与时限**：`MAX_UPDATE_BYTES = 1 GiB`、`MAX_DOWNLOAD_SECONDS = 1800`；开流前检查 `asset.size`、读到 `Content-Length` 立即检查、流式累计超限/超时立即中止并清理 `.part`；`download_update(..., cancel=...)` 支持取消。元数据读取（JSON / SHA256SUMS / Atom）按 `MAX_META_BYTES` / `MAX_FEED_BYTES`（4 MiB）限长，畸形 `Content-Length` 不再抛 `ValueError` 出核心 API。
+- **下载上限与时限**：`MAX_UPDATE_BYTES = 1 GiB`、`MAX_DOWNLOAD_SECONDS = 1800`；开流前检查 `asset.size`、读到 `Content-Length` 立即检查、流式累计超限/超时立即中止并清理 `.part`；`download_update(..., cancel=...)` 支持取消。元数据读取（JSON / SHA256SUMS / Atom）按 `MAX_META_BYTES`（2 MiB）/ `MAX_FEED_BYTES`（4 MiB）限长，畸形 `Content-Length` 不再抛 `ValueError` 出核心 API。
 - **URL 白名单**：`is_trusted_update_url()` 只允许 `https://` + GitHub 域名（`github.com` / `api.github.com` / `*.githubusercontent.com` / `codeload.github.com`），拒绝 `http:`、`file:`、用户信息与第三方主机；`_TrustedRedirectHandler` 对**每一跳**重定向重新校验（禁止 https→http 降级）；`parse_release` 丢弃不受信任的附件 URL，页面 URL 不安全时回退 `APP_RELEASES_URL`；`open_url()` 同样走白名单。
 - **缓存复用也要校验**：`UpdateSettings.existing_download()` 命中缓存后必须重算哈希，防止 `tmp/updates/` 被本地替换；哈希不符时只删除位于 `updates_dir()` 之内的文件（配置被篡改时不误删任意路径）。
 - **版本容错必须严格**：`find_update_asset()` 的容错分支也要解析资产名并 `compare_versions(...) == 0`，不能把同 Release 里的旧版本资产当成更新包。

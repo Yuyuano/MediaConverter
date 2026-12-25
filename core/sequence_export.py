@@ -118,6 +118,13 @@ def _resolve_frame_format(model: EditModel,
         return None
     if width < 2 or height < 2:
         return None
+    # 统一取偶数：pad / scale 在 4:2:0 编码下要求偶数尺寸，奇数会让
+    # "Padded dimensions cannot be smaller than input dimensions" 之类的
+    # 错误在导出阶段才暴露。
+    if width % 2:
+        width += 1
+    if height % 2:
+        height += 1
     return width, height, fps
 
 
@@ -296,6 +303,14 @@ def build_sequence_plan(converter, clips: List[SequenceClip], output_file: str,
 
     # ── 复杂滤镜图：逐段统一画面 → 逐段音频 → concat ──
     vaapi = _needs_vaapi_upload(converter, ext, opts.use_gpu)
+    if vaapi:
+        # VAAPI 编码必须在第一个 -i 之前注入 -vaapi_device，否则 hwupload 会报
+        # "A hardware device reference is required to upload frames to."。
+        _device_getter = getattr(converter, '_vaapi_device', None)
+        _device = _device_getter() if callable(_device_getter) else None
+        if _device:
+            _i_pos = cmd.index('-i') if '-i' in cmd else len(cmd)
+            cmd[_i_pos:_i_pos] = ['-vaapi_device', _device]
     filters: List[str] = []
     for index in range(len(clip_list)):
         chain = build_transform_filters(opts)

@@ -84,7 +84,7 @@ def build_analysis_command(kind: str, ffmpeg_path: str,
     filter_flag, filter_arg, stream_flag = spec
     return [
         ffmpeg_path,
-        '-hide_banner', '-nostats',
+        '-hide_banner', '-nostats', '-nostdin',
         '-i', input_file,
         filter_flag, filter_arg,
         stream_flag,

@@ -389,7 +389,9 @@ def _as_bool(value: object, default: bool) -> bool:
 def _as_float(value: object) -> float:
     try:
         return float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError：JSON 里可以出现任意大的整数（如 10**400），
+        # float() 转换会溢出；统一按「无法解析」处理，不向 UI 抛异常。
         return 0.0
 
 
@@ -469,7 +471,9 @@ class UpdateSettings:
             atomic_write_text(
                 target, json.dumps(self.to_dict(), ensure_ascii=False, indent=2))
             self._path = target
-        except OSError as exc:
+        except (OSError, UnicodeError) as exc:
+            # UnicodeError：字段里可能混入孤立代理字符（合法 JSON 的 "\ud800"），
+            # 写盘时编码失败；与 app_settings 保持一致，只告警不影响运行。
             logger.warning(f"更新设置保存失败: {exc}")
 
     # ── 行为 ──

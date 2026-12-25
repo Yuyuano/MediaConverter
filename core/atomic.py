@@ -277,10 +277,12 @@ def file_lock(path: Path, *, timeout: Optional[float] = None,
     lock_file = Path(lock_path) if lock_path is not None else _default_lock_path(target)
     io_lock = extended_path(lock_file)
     wait = FILE_LOCK_TIMEOUT if timeout is None else max(0.0, float(timeout))
-    deadline = time.monotonic() + wait
     thread_lock = _inproc_lock_for(io_lock)
     if not thread_lock.acquire(timeout=wait):
         raise TimeoutError(f'等待文件锁超时: {lock_file}')
+    # deadline 必须在拿到线程锁之后再计算：若在线程锁上已经等掉了大部分预算，
+    # 提前算好的 deadline 会让后面的 OS 锁循环立刻判超时（假 TimeoutError）。
+    deadline = time.monotonic() + wait
     fd: Optional[int] = None
     try:
         io_lock.parent.mkdir(parents=True, exist_ok=True)

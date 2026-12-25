@@ -444,7 +444,8 @@ class MainWindow(QMainWindow):
         stacked = w < D.BP_STACK
         for page in self.pages.values():
             page.set_stacked(stacked)
-        self.edit_page.set_stacked(stacked)
+        # 剪辑页内容更宽，用独立（更早）的断点，避免页面被压到最小宽度以下。
+        self.edit_page.set_stacked(w < D.BP_STACK_EDIT)
 
     # ══════════════════════════════════════════════════════
     #  硬件检测 / FFmpeg 安装

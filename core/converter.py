@@ -41,8 +41,13 @@ _MAX_INITIAL_TIMEOUT = 3600
 _MAX_LOG_LINE_CHARS = 2000
 #: 有界收集的错误行条数（损坏输入逐帧报错时内存不能线性增长）
 _MAX_ERROR_LINES = 80
+#: FFmpeg 空输出时的固定提示（rc==0 但没编码任何帧，只写了容器头）
+_EMPTY_OUTPUT_MARKERS = ('Output file is empty', 'nothing was encoded')
 #: 允许的输出扩展名（白名单；未知后缀直接拒绝，不生成无意义命令）
 _ALLOWED_OUTPUT_EXTS = frozenset(ALL_MEDIA_EXTS | {'.gif'})
+#: 流复制（-c copy）安全的输出容器：这些容器能装下常见源编码。
+#: gif / webm 等容器装不下 H.264 等编码，流复制会直接报封装错误。
+_STREAM_COPY_SAFE_EXTS = frozenset({'.mp4', '.mkv', '.mov', '.avi', '.ts', '.m2ts', '.m4v', '.wmv'})
 
 _ANSI_ESCAPE_RE = re.compile(
     r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
@@ -92,6 +97,10 @@ _FAILURE_HINTS = (
     (re.compile(r'videotoolbox.*(?:not|fail|error)|vtcompressionsession|'
                 r'no videotoolbox|hardware accelerator failed', re.IGNORECASE),
      'VideoToolbox 硬件编码不可用（请关闭 GPU 加速后重试）'),
+    # 必须排在 "error while opening encoder" 之前：奇数宽高会让 x264 先报
+    # "not divisible by 2" 再报 encoder 初始化失败，后者会把用户引向错误方向。
+    (re.compile(r'not divisible by 2', re.IGNORECASE),
+     '分辨率或裁剪尺寸必须是偶数（x264/x265 的 4:2:0 限制），请调整宽高后重试'),
     (re.compile(r'error while opening encoder|initializeencoder failed', re.IGNORECASE),
      '编码器初始化失败（编码参数与硬件不匹配）'),
     (re.compile(r'error (?:while )?opening output|error initializing output|'
@@ -101,8 +110,6 @@ _FAILURE_HINTS = (
      '源文件缺少所选轨道（例如没有音频流）'),
     (re.compile(r'conversion failed', re.IGNORECASE),
      'FFmpeg 转换未完成（详见下方 FFmpeg 输出）'),
-    (re.compile(r'not divisible by 2', re.IGNORECASE),
-     '分辨率或裁剪尺寸必须是偶数（x264/x265 的 4:2:0 限制），请调整宽高后重试'),
     (re.compile(r'option not found|unrecognized option', re.IGNORECASE),
      '当前 FFmpeg 版本不支持该参数（可能是编码器或封装格式不匹配）'),
     (re.compile(r'filter not found|error initializing filter', re.IGNORECASE),
@@ -779,11 +786,18 @@ class MediaConverter:
         for path in self._temp_segment_files(info):
             self._remove_file(path)
 
-    def _promote_segments(self, info) -> bool:
-        """把临时分段文件改名为最终命名；没有任何临时文件时按旧行为返回 True"""
+    def _promote_segments(self, info) -> Optional[List[str]]:
+        """把临时分段文件改名为最终命名。
+
+        Returns:
+            Optional[List[str]]: 成功时返回本次真正改名产出的最终路径列表
+            （空列表表示没有临时文件）；失败返回 ``None``。调用方必须用这个
+            列表而不是目录 glob —— glob 会把上次运行遗留的 ``part_009.mp4``
+            之类文件也算成本次输出。
+        """
         temp_files = self._temp_segment_files(info)
         if not temp_files:
-            return True
+            return []
         directory = info['directory']
         temp_prefix = info['temp_prefix']
         suffix = info['suffix']
@@ -803,8 +817,8 @@ class MediaConverter:
         except OSError as exc:
             logger.error("写入分段输出失败: %s", exc)
             # 已改名的保留（新成品），未改名的临时文件交给 finally 清理
-            return False
-        return True
+            return None
+        return renamed
 
     def split_segments(self, input_file: str, output_dir: str, seconds: int,
                        prefix: str = 'part') -> List[str]:
@@ -883,13 +897,13 @@ class MediaConverter:
                            process.returncode,
                            _sanitize_log_text(stderr or '')[-500:])
             return []
-        if not self._promote_segments(segment_info):
+        promoted = self._promote_segments(segment_info)
+        if promoted is None:
             self._remove_temp_segments(segment_info)
             self._emit_log('error', '分段导出失败（写入分段文件时出错）')
             return []
         self._remove_temp_segments(segment_info)
-        files = sorted(str(path) for path in Path(output_dir).glob(
-            f'{prefix}_*{suffix}'))
+        files = sorted(promoted)
         self._emit_log('info', f'已切分为 {len(files)} 段: {output_dir}')
         return files
 
@@ -1043,14 +1057,38 @@ class MediaConverter:
         return (st.st_size, st.st_mtime_ns)
 
     @staticmethod
-    def _output_produced(path: str, snapshot) -> bool:
-        """判断本次运行是否真的写出了输出文件（大小 > 0 且与运行前不同）"""
+    def _output_state(path: str, output_lines=None) -> str:
+        """输出文件三态：``missing``（不存在）/ ``empty``（空壳）/ ``ok``。
+
+        FFmpeg 在「没有编码任何帧」时（``-ss`` 超过时长、``-t 0``、滤镜无输出）
+        仍以返回码 0 退出，只写一个容器头（MP4 实测 262 字节），并在 stderr 打印
+        ``Output file is empty, nothing was encoded``。区分「从未创建」与
+        「创建了但是空壳」很关键：前者是测试桩 / 旧调用直接写最终路径的兼容场景，
+        后者必须判失败，否则空壳会 ``os.replace`` 覆盖用户既有成品。
+
+        判据：stderr 出现空输出标记 → ``empty``；否则只要文件非空即 ``ok``。
+        体积不作为独立判据 —— 测试桩 / 极小合法输出（如单帧图片）本就可能很小，
+        硬性体积阈值会误伤；真正的空壳一定会伴随 stderr 标记。
+        """
         try:
             st = os.stat(path)
         except OSError:
-            return False
+            return 'missing'
         if st.st_size <= 0:
+            return 'empty'
+        if output_lines:
+            for line in output_lines:
+                if isinstance(line, str) and any(
+                        marker in line for marker in _EMPTY_OUTPUT_MARKERS):
+                    return 'empty'
+        return 'ok'
+
+    @staticmethod
+    def _output_produced(path: str, snapshot) -> bool:
+        """判断本次运行是否真的写出了输出文件（大小合理且与运行前不同）"""
+        if MediaConverter._output_state(path) != 'ok':
             return False
+        st = os.stat(path)
         if snapshot is None:
             return True
         return (st.st_size, st.st_mtime_ns) != snapshot
@@ -1175,8 +1213,12 @@ class MediaConverter:
             value = result[index + 1]
             if not isinstance(value, str) or not value or value == '-':
                 continue
-            if '=' in value or value.startswith(
-                    ('lavfi', 'movie=', 'amovie=', 'concat:')):
+            # 只跳过 lavfi 风格的伪输入（形如 ``lavfi=...`` / ``movie=...``）；
+            # 普通文件名里也可能含 ``=``（如 ``a=b.mp4``），不能因此留成相对路径。
+            head = value.split('=', 1)[0].lower() if '=' in value else ''
+            if head in ('lavfi', 'movie', 'amovie', 'concat'):
+                continue
+            if value.startswith('concat:'):
                 continue
             result[index + 1] = os.path.abspath(value)
         if result:
@@ -1285,7 +1327,17 @@ class MediaConverter:
             if prepared is not None:
                 exec_cmd, temp_path, segment_info = prepared
             else:
-                exec_cmd = list(cmd)
+                # 命令尾部既不是 output_file 也不匹配分段 pattern：说明调用方
+                # 声明的目标路径与实际写入路径不一致。此时直接执行原命令会绕过
+                # validate_output_path / output_dir 约束（可写到任意路径），
+                # 因此拒绝执行而不是退回旧行为。
+                emit_log('error',
+                         '导出命令的输出参数与声明的目标路径不一致，已拒绝执行')
+                logger.error(
+                    "拒绝执行：命令尾部输出参数与 output_file 不一致\n"
+                    f"  声明输出: {_sanitize_log_text(output_file, 0)}\n"
+                    f"  命令尾部: {_sanitize_log_text(str(cmd[-1]) if cmd else '', 0)}")
+                return False
             temp_mode = temp_path is not None or segment_info is not None
             # 旧行为（未改写到临时名）时记录运行前输出文件快照，用于失败清理判断
             snapshot = None if temp_mode else self._output_snapshot(output_file)
@@ -1420,16 +1472,29 @@ class MediaConverter:
 
             if returncode == 0:
                 if temp_path is not None:
-                    if self._output_produced(temp_path, None):
+                    state = self._output_state(temp_path, list(tail_lines))
+                    if state == 'ok':
                         if not self._promote_temp_output(
                                 temp_path, output_file, failure_sink):
                             return False
+                    elif state == 'empty':
+                        # FFmpeg 以 rc==0 退出却只写了容器头（没编码任何帧）：
+                        # 绝不能把这个空壳 os.replace 到用户路径覆盖既有成品。
+                        self._remove_file(temp_path)
+                        emit_log('error',
+                                 '转换失败: FFmpeg 未编码任何帧（输出为空），'
+                                 '请检查起始时间 / 时长 / 滤镜参数是否超出源文件范围')
+                        self._report_failure(
+                            cmd, output_file, returncode,
+                            list(tail_lines) + ['Output file is empty, nothing was encoded'],
+                            False, failure_sink=failure_sink, on_log=emit_log)
+                        return False
                     else:
                         # 兼容旧调用 / 测试桩：命令可能直接把最终路径写出来。
                         # 清理空临时文件后沿用旧语义（rc==0 即成功），不动旧文件。
                         self._remove_file(temp_path)
                 elif segment_info is not None:
-                    if not self._promote_segments(segment_info):
+                    if self._promote_segments(segment_info) is None:
                         if failure_sink is not None:
                             failure_sink.update({
                                 'returncode': None,
@@ -1578,6 +1643,24 @@ class MediaConverter:
         is_audio_output = output_ext in AUDIO_EXTS
 
         if opts.replace_audio_file and is_video_output:
+            # 替换音轨走 -c:v copy，画面滤镜（裁剪/缩放/旋转/帧率）无法生效。
+            # 用户同时设了这些参数时明确告警，避免「改了参数却没生效」的困惑。
+            dropped = []
+            if opts.crop_w or opts.crop_h or opts.crop_x or opts.crop_y:
+                dropped.append('裁剪')
+            if opts.width or opts.height:
+                dropped.append('缩放')
+            if opts.rotate:
+                dropped.append('旋转')
+            if opts.fps:
+                dropped.append('帧率')
+            if opts.flip_h or opts.flip_v:
+                dropped.append('翻转')
+            if dropped:
+                self._emit_log(
+                    'warning',
+                    '替换音频模式下视频流直接复制，以下画面参数不会生效：'
+                    + ' / '.join(dropped))
             # 替换音轨：-ss 是输入选项，必须同时作用于两条输入，否则新音轨从 0 开始、
             # 与裁剪后的视频错位；-t 放到输出侧统一限制两条流的时长。
             cmd = [self.ffmpeg_path, '-y']
@@ -1614,6 +1697,15 @@ class MediaConverter:
         cmd.extend(['-i', input_file])
 
         if opts.stream_copy and is_video_output and not is_image_input:
+            if output_ext not in _STREAM_COPY_SAFE_EXTS:
+                # gif / webm 等容器装不下源视频编码，流复制必然报
+                # "Could not write header (incorrect codec parameters ?)"。
+                # 明确拒绝并提示，而不是让 FFmpeg 抛难懂的封装错误。
+                self._emit_log(
+                    'error',
+                    f'目标容器 {output_ext} 不支持流复制（不重编码），'
+                    '请关闭「流复制」或改用 MP4 / MKV / MOV 等容器')
+                return None
             cmd.extend(self._strip_extra_args(
                 self._build_stream_copy_cmd(opts), extra_args))
             cmd.extend(extra_args)

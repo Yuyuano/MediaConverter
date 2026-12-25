@@ -45,27 +45,27 @@ class TestBuildAnalysisCommand(unittest.TestCase):
     def test_black_and_silence_commands(self):
         self.assertEqual(
             build_analysis_command('black', FFMPEG, SOURCE),
-            [FFMPEG, '-hide_banner', '-nostats', '-i', SOURCE,
+            [FFMPEG, '-hide_banner', '-nostats', '-nostdin', '-i', SOURCE,
              '-vf', 'blackdetect=d=0.5:pix_th=0.10', '-an',
              '-f', 'null', '-'])
         self.assertEqual(
             build_analysis_command('silence', FFMPEG, SOURCE),
-            [FFMPEG, '-hide_banner', '-nostats', '-i', SOURCE,
+            [FFMPEG, '-hide_banner', '-nostats', '-nostdin', '-i', SOURCE,
              '-af', 'silencedetect=noise=-35dB:d=0.5', '-vn',
              '-f', 'null', '-'])
 
     def test_scene_volume_loudness_commands(self):
         self.assertEqual(
             build_analysis_command('scene', FFMPEG, SOURCE),
-            [FFMPEG, '-hide_banner', '-nostats', '-i', SOURCE,
+            [FFMPEG, '-hide_banner', '-nostats', '-nostdin', '-i', SOURCE,
              '-vf', 'scdet=threshold=10', '-an', '-f', 'null', '-'])
         self.assertEqual(
             build_analysis_command('volume', FFMPEG, SOURCE),
-            [FFMPEG, '-hide_banner', '-nostats', '-i', SOURCE,
+            [FFMPEG, '-hide_banner', '-nostats', '-nostdin', '-i', SOURCE,
              '-af', 'volumedetect', '-vn', '-f', 'null', '-'])
         self.assertEqual(
             build_analysis_command('loudness', FFMPEG, SOURCE),
-            [FFMPEG, '-hide_banner', '-nostats', '-i', SOURCE,
+            [FFMPEG, '-hide_banner', '-nostats', '-nostdin', '-i', SOURCE,
              '-af', 'loudnorm=I=-16:TP=-1.5:LRA=11:print_format=json',
              '-vn', '-f', 'null', '-'])
 

@@ -114,7 +114,8 @@ class TestPreviewFilterParity(unittest.TestCase):
         model = EditModel(width=3840, height=2160)
         self.assertIn('scale=1280:720', model.to_mpv_vf(1280, 720))
         only_width = EditModel(width=3840)
-        self.assertIn('scale=1280:-1', only_width.to_mpv_vf(1280, 720))
+        # 未指定的一边用 -2（就近取偶数），预览与导出共用同一份滤镜链
+        self.assertIn('scale=1280:-2', only_width.to_mpv_vf(1280, 720))
         # 只缩不放：小尺寸输出在预览里保持原比例
         small = EditModel(width=640, height=360)
         self.assertIn('scale=640:360', small.to_mpv_vf(1280, 720))

@@ -605,13 +605,10 @@ class EditPage(QWidget):
         self.btn_remove_clip.setToolTip("从时间轴移除当前选中的片段（Delete）")
         self.btn_remove_clip.setEnabled(False)
         bottom.addWidget(self.btn_remove_clip)
-        self.label_timeline_hint = QLabel(
-            "拖入视频后点选片段；拖动左右手柄设置入点/出点；点击轨道定位；"
-            "中键点击轨道裁断为两段；拖动素材块与其他片段换位；"
-            "时间轴聚焦时 ←/→ 逐帧、Shift+←/→ 逐关键帧；Alt+I / Alt+O 设入/出点")
-        self.label_timeline_hint.setObjectName("dialogHint")
-        self.label_timeline_hint.setWordWrap(True)
-        bottom.addWidget(self.label_timeline_hint, 1)
+        # 操作提示统一放进时间轴的 tooltip（上面已设）与卡片副标题，不再在
+        # 底部行塞一段 100+ 字的长文案：wordWrap 的 QLabel 在 QHBoxLayout 里
+        # 只按单行高度预留空间，实际折行后会压住时间轴控件（实测重叠 28px）。
+        bottom.addStretch(1)
 
         # 右下角缩放控制（滑条 + 适应按钮）
         bottom.addWidget(field_label("缩放"))
@@ -738,7 +735,10 @@ class EditPage(QWidget):
         bind("Ctrl+E", self._on_export)
         bind("Ctrl+P", self._on_preview_command)
         bind("Ctrl+L", self.progress_panel.toggle_log)
-        bind("Space", self._toggle_play)
+        # Space 只绑在预览画面上（WidgetWithChildrenShortcut）：用 WindowShortcut
+        # 会抢走复选框 / 按钮的空格键（焦点在「流复制」上按空格不会切换）。
+        bind("Space", self._toggle_play,
+             Qt.ShortcutContext.WidgetWithChildrenShortcut, self.preview_surface)
         bind("Left", lambda: self._frame_step(-1),
              Qt.ShortcutContext.WidgetWithChildrenShortcut, self.timeline)
         bind("Right", lambda: self._frame_step(1),
@@ -770,6 +770,27 @@ class EditPage(QWidget):
         self.top_splitter.setOrientation(
             Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
         self.top_splitter.setSizes([320, 420] if stacked else [720, 420])
+        # 底部「视频池 + 时间轴」同样要处理：两者各自 minimumWidth=260，并排
+        # 在窄窗口里会被 QSplitter 压到 220/220（低于最小宽度）导致内容被裁。
+        # 堆叠时改为上下排列，并把池的最小宽度解除、高度封顶，让时间轴独占宽度。
+        if hasattr(self, 'bottom_splitter'):
+            self.bottom_splitter.setOrientation(
+                Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
+            if stacked:
+                self.media_pool.setMinimumWidth(0)
+                self.media_pool.setMaximumHeight(D.POOL_MIN_W)
+                self.bottom_splitter.setSizes([D.POOL_MIN_W, 260])
+            else:
+                self.media_pool.setMinimumWidth(D.POOL_MIN_W)
+                self.media_pool.setMaximumHeight(16777215)
+                self.bottom_splitter.setSizes([D.POOL_DEFAULT_W, 640])
+        # 参数栏在堆叠态容易被预览卡挤到只剩几十像素（实测 70px，入点之后
+        # 全部不可见）。给一个「至少三行输入」的最小高度，保证关键参数可见。
+        if hasattr(self, 'params_scroll'):
+            if stacked:
+                self.params_scroll.setMinimumHeight(D.H_INPUT * 3 + D.SPACE_MD * 4)
+            else:
+                self.params_scroll.setMinimumHeight(0)
 
     def set_gpu_available(self, available: bool, gpu_name: str = '',
                           gpu_type: str = ''):

@@ -125,6 +125,8 @@ class Sidebar(QWidget):
 
         self._title = QLabel("MediaConverter")
         self._title.setObjectName("sidebarTitle")
+        # 允许收缩：侧栏折叠动画压窄时不至于把文字硬裁成半截
+        self._title.setMinimumWidth(0)
         self._brand.addWidget(self._title, 1)
 
         self.btn_collapse = QPushButton()

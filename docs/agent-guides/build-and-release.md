@@ -51,14 +51,14 @@ bash packaging/macos/make_dmg.sh MediaConverter-slim.app dist-release
 ```
 
 - `gen_icon.py` 只用 PyQt6（不需要 Pillow / iconutil）。**必须用文件路径执行**：`python packaging/gen_icon.py`；不要 `python -m packaging.gen_icon`（PyPI 的 `packaging` 包会遮蔽这个隐式命名空间包），也不要在 `packaging/` 里加 `__init__.py`。
-- AppImage：脚本构造 AppDir（`usr/bin` 放整个 onedir、`.desktop`、256px 图标、`AppRun`），调用 `appimagetool`；CI 里用 `$APPIMAGETOOL` + `APPIMAGETOOL_EXTRACT=1`（无 FUSE 时 `--appimage-extract-and-run`）。**工具与 runtime 都固定版本 + SHA256**：新增 `packaging/linux/fetch_appimagetool.py`（appimagetool `1.9.1`，type2-runtime `20251108`；大小与 SHA256 常量已核对 GitHub Release API 并真实下载验证），`ci.yml` / `release.yml` 统一调用它下载校验，`build_appimage.sh` 用 `APPIMAGETOOL_RUNTIME` + `--runtime-file` 内嵌固定 runtime（避免 appimagetool 1.9.x 构建时自取 latest runtime）；升级须同步 `scripts/fetch_appimagetool.py` 常量与 `tests/test_review_build.py` 锁定值。`AppRun` 是显式 shell 脚本（`chmod 755`），不依赖产物权限位；`.desktop` 的 `Exec` 带 `%F`，TUI 产物自动改成 `Terminal=true`。
+- AppImage：脚本构造 AppDir（`usr/bin` 放整个 onedir、`.desktop`、256px 图标、`AppRun`），调用 `appimagetool`；CI 里用 `$APPIMAGETOOL` + `APPIMAGETOOL_EXTRACT=1`（无 FUSE 时 `--appimage-extract-and-run`）。**工具与 runtime 都固定版本 + SHA256**：新增 `packaging/linux/fetch_appimagetool.py`（appimagetool `1.9.1`，type2-runtime `20251108`；大小与 SHA256 常量已核对 GitHub Release API 并真实下载验证），`ci.yml` / `release.yml` 统一调用它下载校验，`build_appimage.sh` 用 `APPIMAGETOOL_RUNTIME` + `--runtime-file` 内嵌固定 runtime（避免 appimagetool 1.9.x 构建时自取 latest runtime）；升级须同步 `packaging/linux/fetch_appimagetool.py` 常量与 `tests/test_review_build.py` 锁定值。`AppRun` 是显式 shell 脚本（`chmod 755`），不依赖产物权限位；`.desktop` 的 `Exec` 带 `%F`，TUI 产物自动改成 `Terminal=true`。
 - dmg：暂存目录里放 `.app` + `/Applications` 软链，再用 `hdiutil create -srcfolder` 生成，用户可直接拖入「应用程序」。版本号只从 `core/constants.py` 读（读不到才退回 Info.plist，再读不到直接失败），**不再支持 `APP_VERSION` 环境变量覆盖**。签名改为**由内到外**逐项 `codesign`（嵌套 dylib/so/可执行文件 → `.framework` → `.app` 本体），**移除不推荐的 `--deep`**；配置 `MACOS_SIGN_IDENTITY` 时使用 hardened runtime + timestamp + `packaging/macos/entitlements.plist`，失败硬退出；未配置时保持 ad-hoc 并提示。可选公证：`MACOS_NOTARY_KEYCHAIN_PROFILE` 或 `MACOS_NOTARY_APPLE_ID` / `MACOS_NOTARY_PASSWORD` / `MACOS_NOTARY_TEAM_ID` 齐全时执行 `notarytool submit --wait` + `stapler staple/validate`，失败非 0。`release.yml` 在配置 P12 secret 时导入临时 keychain，签名/公证 secrets 只注入对应步骤。
 - **bash 变量陷阱**：变量紧跟中文/全角字符时必须写 `${VAR}`，macOS 自带 bash 3.2 会把多字节首字节吃进变量名（真实 CI 失败：`OUT_NAME<?>: unbound variable`）。`tests/test_pack_release.py`（`TestPackagingScripts`）会静态扫描这条以及 shebang / `set -euo pipefail` / LF 换行。
 
 ## Inno Setup 安装包（仅 Windows）
 
 ```bash
-python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-full] [--dry-run]
+python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"] [--variant gui-full] [--dry-run]
 ```
 
 - 产物：`dist-release/installer/MediaConverter[-TUI]-v<版本>-<full|slim>-setup.exe`；非 Windows 直接提示并 `return 0`。
@@ -101,7 +101,7 @@ python build_installer.py [--iscc "D:\Inno Setup 7\ISCC.exe"] [--variant gui-ful
 
 > 未配置证书时构建仍可成功（非阻断），但产物没有可验证的发布者签名；要消除 SmartScreen / Gatekeeper 提示必须配置上述 secrets。首次配置后建议先 `workflow_dispatch` 手动跑一次发布流程核对签名/公证输出。
 
-`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 zip/tar.gz/AppImage/dmg 四类资产齐全 → 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
+`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 **5 类**资产齐全（4 zip / 4 setup.exe / 3 tar.gz / 1 AppImage / 1 dmg）→ 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
 
 **`SHA256SUMS.txt` 硬断言**：汇总 job 在资产重命名之后生成校验文件，并逐个断言「每个 zip / setup.exe / tar.gz / AppImage / dmg 都能在文件里查到」。客户端校验是 fail-closed（拿不到校验值就拒绝安装），CI 漏传一条等于该变体的自动更新全部失效，所以这里必须 `::error::` 失败而不是告警。
 

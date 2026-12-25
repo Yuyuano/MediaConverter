@@ -1,8 +1,8 @@
 """审查报告回归：更新器 / 下载链 / 代理 / winget / fetch_libmpv 的安全加固。
 
 全部网络、PowerShell、winget 与 7z 调用都 mock；文件只写测试自建临时目录。
-对应 `MediaConverter 审查报告.md` 的「P1 更新器与下载链」8 条与「P2 更新器与
-下载链」相关条目；覆盖关系见 `tmp/review-fixes/updater.md`。
+对应 ``docs/reviews/2026-12-21-audit.md`` 的「P1 更新器与下载链」8 条与「P2 更新器与
+下载链」相关条目；覆盖关系见 ``docs/reviews/2026-12-21-audit-updater.md``。
 """
 import hashlib
 import os

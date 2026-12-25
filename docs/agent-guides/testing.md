@@ -65,6 +65,23 @@ CI 没有 ffmpeg，所以它不进流水线；发版前或换 FFmpeg 大版本�
 | `python scripts/check_flash.py` | 启动闪窗审计：构造 `MainWindow` 时 hook `QWidget.show/setVisible`，列出无父控件被显示的次数（应为 0） |
 | `python scripts/check_convert.py` / `python scripts/check_edit_export.py` | 转换页「编码细节」/ 剪辑页导出设置（码率控制 / lookahead）UI 截图检查；入口把数据根隔离到 `tmp/inspect/data`，不污染仓库 `history/`、`tmp/` |
 | `python scripts/probe_edit.py --video <样片>` / `python scripts/probe_pool_layout.py` | 参数栏最小宽度 / 视频池省略号布局探针（offscreen）；`probe_edit.py` 用 `--video` 指定素材、字体经 `QFontDatabase.families()` 探测、输出目录自动创建 |
+| `python scripts/capture_background.py [--wallpaper 壁纸] [--out docs/screenshots]` | 重新生成 README 的 `docs/screenshots/gui-background.png`（自定义背景玻璃效果）。缺 `--wallpaper` 时用 lavfi 生成渐变兜底图；数据根隔离到 `tmp/inspect/data`，默认产物落 `tmp/inspect/background/` |
+
+## 真实 FFmpeg 端到端冒烟（开发机，非 CI）
+
+单元测试全部 mock FFmpeg；这两个脚本用**真实 FFmpeg** 验证「装出来的软件真能转」：
+
+| 脚本 | 覆盖 |
+|---|---|
+| `python scripts/e2e_smoke.py` | 单文件格式转换链路：视频→mp4/gif、音频→mp3、图片、SHA256 校验、替换音频。产物落 `tmp/e2e-data/tmp/e2e/` |
+| `python scripts/e2e_sequence_smoke.py [--sweep] [--info-worker] [--video 样片] [--cut 秒]` | **序列 / 拆分 / 分段导出**：用 lavfi 生成「6 段色条 + 6 段音阶 + 非关键帧切点」判据素材，按颜色带顺序 / 过零率估频 / 帧数 / 时长核验切点前后是否真的对。`--sweep` 扫 9 个非帧对齐切点；`--info-worker` 走真实导入路径（InfoWorker → get_file_summary + get_streams）回归 has_audio。产物落 `tmp/e2e-data/tmp/e2e-sequence/` |
+
+## 发版后校验（需要网络）
+
+| 脚本 | 用途 |
+|---|---|
+| `python scripts/release_notes.py` | 从 CHANGELOG 生成 Release 正文（发版流水线调用） |
+| `python scripts/verify_release.py [--tag v<版本>] [--previous <上一版本>]` | 推完 tag 后回头确认线上结果：Release 状态、资产齐全且体积非 0、说明正文、最近 Actions 结论、`check_for_update(上一版本)` 能看到新版本。只读 GitHub 公开 API，无需 token |
 
 ## 平台夹具（tests/platform_fixtures.py）
 
@@ -149,7 +166,7 @@ TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施
 - 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
   把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
 
-**耗时预算**：全量 `unittest discover tests` 当前 **2400+ 个用例**（2026-12-21 审查修复后），Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
+**耗时预算**：全量 `unittest discover tests` 当前 **约 2500 个用例**（2026-12-24 审查修复后 2492），Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
 
 ## 跨平台验证（已删除 POSIX 模拟层）
 

@@ -62,7 +62,9 @@ _WINUI_RESOURCES: Dict[str, Dict[str, str]] = {
         'DividerStrokeColorDefault':           '#0F000000',
         'TextFillColorPrimary':                '#E4000000',
         'TextFillColorSecondary':              '#9E000000',
-        'TextFillColorTertiary':               '#72000000',
+        # 45% (#72) 叠在近白卡片上只有 ~3.3:1，12px 提示文字低于 WCAG AA 4.5:1；
+        # 提到 54% (#8A) 后约 4.6:1，仍保持「三级文字」的层级观感。
+        'TextFillColorTertiary':               '#8A000000',
         'TextFillColorDisabled':               '#5C000000',
         'TextOnAccentFillColorPrimary':        '#FFFFFF',
         'SystemFillColorSuccess':              '#0F7B0F',

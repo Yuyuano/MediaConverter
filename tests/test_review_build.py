@@ -1300,6 +1300,48 @@ class TestDevScriptsReview(unittest.TestCase):
                 self.assertLess(override_at, app_at,
                                 '必须在构造 QApplication / MainWindow 之前隔离数据根')
 
+    def test_capture_background_is_parameterized(self):
+        """自定义背景截图脚本要能换壁纸、能选输出目录，且不写死个人路径。"""
+        source = _read(ROOT / 'scripts' / 'capture_background.py')
+        self.assertIn('--wallpaper', source)
+        self.assertIn('--out', source)
+        self.assertIn("'tmp' / 'inspect' / 'data'", source,
+                      '构造 MainWindow 前必须把数据根隔离到 tmp/inspect/data')
+        for forbidden in ('C:\\Users', 'C:/Users', 'Desktop', 'angel-beats'):
+            self.assertNotIn(forbidden, source, f'不得写死个人路径: {forbidden}')
+
+    def test_e2e_sequence_smoke_is_portable(self):
+        """序列冒烟脚本：素材可替换、总目录可覆盖、数据根隔离、无写死路径。"""
+        source = _read(ROOT / 'scripts' / 'e2e_sequence_smoke.py')
+        for flag in ('--video', '--cut', '--out', '--sweep'):
+            self.assertIn(flag, source)
+        self.assertIn("paths.override_data_root(paths.program_dir() / 'tmp' / 'e2e-data')",
+                      source, '必须与 e2e_smoke.py 同根隔离运行时数据')
+        for forbidden in ('C:\\Users', 'C:/Users', 'qa-split', 'MIKU'):
+            self.assertNotIn(forbidden, source, f'不得绑定本机路径 / 素材: {forbidden}')
+
+    def test_verify_release_has_no_pinned_version(self):
+        """发版校验脚本不能写死版本号（曾写死 v5.6.6 / 当前 5.6.5）。"""
+        source = _read(ROOT / 'scripts' / 'verify_release.py')
+        self.assertIn('--tag', source)
+        self.assertIn('--previous', source)
+        self.assertIn('APP_VERSION', source, '默认 tag 应取 core.constants.APP_VERSION')
+        self.assertNotRegex(source, r"v5\.\d+\.\d+['\"]",
+                            '不得出现写死的具体版本 tag')
+
+    def test_archived_review_docs_are_linked_not_tmp(self):
+        """审查文档归档在 docs/reviews/；不得再指向 gitignored 的 tmp/review-fixes。"""
+        reviews = ROOT / 'docs' / 'reviews'
+        for name in ('2026-12-21-audit.md', '2026-12-21-audit-README.md',
+                     '2026-12-21-audit-gui.md', '2026-12-21-audit-build.md'):
+            with self.subTest(doc=name):
+                self.assertTrue((reviews / name).is_file(), f'缺少归档文档 {name}')
+        for relative in ('build_installer.py', 'tests/test_review_gui.py',
+                         'tests/test_review_tui.py', 'tests/test_review_updater.py'):
+            with self.subTest(file=relative):
+                self.assertNotIn('tmp/review-fixes', _read(ROOT / relative),
+                                 'tmp/ 被 gitignore，引用会在 clone 后悬空')
+
     def test_gitignore_covers_tool_leftovers(self):
         lines = [line.strip() for line in _read(ROOT / '.gitignore').splitlines()]
         self.assertIn('undefined/', lines)

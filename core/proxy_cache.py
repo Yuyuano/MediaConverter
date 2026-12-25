@@ -326,9 +326,16 @@ def prune_lru(limit_bytes: int = MAX_CACHE_BYTES) -> int:
     directory = proxy_dir()
     freed = 0
     # 最旧（mtime 最小）的先删
-    for path, size, _mtime in sorted(entries, key=lambda entry: entry[2]):
+    for path, size, mtime in sorted(entries, key=lambda entry: entry[2]):
         if total <= limit:
             break
+        # 与并发的 publish_output / touch 竞争：删除前复核 mtime 未变，
+        # 变了说明该代理刚被使用（或刚被原子发布），跳过不删。
+        try:
+            if path.stat().st_mtime != mtime:
+                continue
+        except OSError:
+            continue
         if not _unlink_entry(path, directory):
             continue
         total -= size

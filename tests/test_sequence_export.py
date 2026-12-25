@@ -290,10 +290,33 @@ class TestMetadataAndSegment(unittest.TestCase):
         self.assertEqual(cmd[-1], plan.segment_pattern,
                          '分段 pattern 必须是最后一个参数（converter.run_command 契约）')
 
+    def test_segment_keeps_output_side_total_cap(self):
+        """分段模式仍必须有输出侧总时长 ``-t``，且位于 ``-f segment`` 之前。
+
+        ``-t`` 若出现在 ``-f segment`` 之后会被 segment muxer 当成"每段时长"，
+        而不是整条序列的总时长；这条约束原来只在非分段模式有断言
+        （``test_two_inputs_with_input_side_trim``），分段模式是空白。
+        """
+        cmd = _plan(model=_model(segment_seconds=60)).cmd
+        self.assertEqual(cmd.count('-t'), 3, '两个输入各一条 + 输出侧总时长一条')
+        self.assertTrue(_contains_sequence(cmd, ['-t', '00:00:15.000']),
+                        '输出侧 -t 应等于序列总时长')
+        total_at = cmd.index('-t', 20)
+        self.assertLess(total_at, cmd.index('-f'),
+                        '输出侧 -t 必须在 -f segment 之前，否则被当作每段时长')
+
     def test_segment_seconds_kept_on_plan(self):
         plan = _plan(model=_model(segment_seconds=30))
         self.assertEqual(plan.segment_seconds, 30)
         self.assertEqual(plan.cleanup_files, [])
+
+    def test_segment_larger_than_total_kept_verbatim(self):
+        """segment_time 大于总时长时原样保留，总时长靠输出侧 -t 封顶。"""
+        plan = _plan(model=_model(segment_seconds=1000))
+        cmd = plan.cmd
+        self.assertEqual(_value_after(cmd, '-segment_time'), '1000')
+        self.assertEqual(cmd[-1], plan.segment_pattern)
+        self.assertLess(cmd.index('-t', 20), cmd.index('-f'))
 
 
 class TestAdvancedIgnored(unittest.TestCase):

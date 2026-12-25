@@ -47,6 +47,10 @@ def parse_keyframe_times(payload: str) -> List[float]:
     values: List[float] = []
     try:
         data = json.loads(payload)
+        if not isinstance(data, dict):
+            # 顶层不是对象（如 "[]" / "5"）时 data.get 会 AttributeError；
+            # 本函数契约是「失败返回空列表」，不能把异常抛给调用方。
+            return []
         frames = data.get('frames') or []
         for frame in frames:
             if not isinstance(frame, dict):
@@ -82,6 +86,10 @@ def parse_streams(payload: str) -> List[Dict]:
     try:
         data = json.loads(payload)
     except (json.JSONDecodeError, ValueError, TypeError):
+        return []
+    if not isinstance(data, dict):
+        # 顶层不是对象（如 "[]" / "5"）时 data.get 会 AttributeError / TypeError；
+        # 本函数契约是「解析失败返回空列表」。
         return []
     streams = []
     for stream in data.get('streams') or []:
@@ -564,8 +572,18 @@ class MediaProbe:
         cmd = [self._ffmpeg_path, '-hide_banner', '-nostats', '-an',
                '-i', os.path.abspath(filepath), '-vf', 'cropdetect=24:2',
                '-f', 'null', '-']
+        # cropdetect 要解码整段视频，固定 30s 对长片（2 小时 4K）必然超时，
+        # 会静默返回 None、UI 显示「未检测到黑边」。按时长线性放宽并设上限。
         try:
-            _code, _out, stderr = self._run_capture(cmd, FFMPEG_SUBPROCESS_TIMEOUT)
+            duration = float(self.get_duration(filepath) or 0.0)
+        except (OSError, ValueError, TypeError):
+            duration = 0.0
+        timeout = FFMPEG_SUBPROCESS_TIMEOUT
+        if duration > 0:
+            timeout = int(min(1800.0, max(float(FFMPEG_SUBPROCESS_TIMEOUT),
+                                          duration * 2 + 120)))
+        try:
+            _code, _out, stderr = self._run_capture(cmd, timeout)
         except (OSError, subprocess.SubprocessError, ValueError):
             return None
         for line in reversed(stderr.split('\n')):

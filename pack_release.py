@@ -120,16 +120,51 @@ def arcname_for(folder: str, relative: Path) -> str:
 # ---------------------------------------------------------------- 归档
 
 
+#: 打包时排除的运行时残留（相对产物目录的顶层名 / 通配符后缀）。
+#: 产物目录里若跑过一次程序，会残留 history/（含本机绝对路径与媒体文件名）、
+#: tmp/、converter.log、.DS_Store 等；这些绝不能随发布包公开。
+_EXCLUDED_TOP_DIRS = frozenset({'history', 'tmp', '__pycache__'})
+_EXCLUDED_SUFFIXES = ('.log', '.pyc', '.pyo')
+_EXCLUDED_NAMES = frozenset({'.DS_Store', 'Thumbs.db', '.history.json.lock'})
+
+
+def _is_excluded(relative: Path) -> bool:
+    """产物内的相对路径是否属于应排除的运行时残留"""
+    parts = relative.parts
+    if not parts:
+        return True
+    if parts[0] in _EXCLUDED_TOP_DIRS:
+        return True
+    name = relative.name
+    if name in _EXCLUDED_NAMES:
+        return True
+    if name.endswith(_EXCLUDED_SUFFIXES):
+        return True
+    return False
+
+
 def iter_product_files(src_dir: Path) -> List[Path]:
-    """列出产物目录下所有文件（排序，保证归档可复现）
+    """列出产物目录下所有**可发布**文件（排序，保证归档顺序稳定）
+
+    排除运行时残留（``history/`` / ``tmp/`` / ``__pycache__`` / 日志 / ``.DS_Store``
+    等）：产物目录若被程序运行过，``history/history.json`` 会含本机绝对路径与
+    媒体文件名，``converter.log`` 含硬件与路径细节，一旦打进 zip/tar.gz 并随
+    ``SHA256SUMS.txt`` 公开就是隐私泄露。
 
     Args:
         src_dir: 产物目录
 
     Returns:
-        List[Path]: 文件路径列表
+        List[Path]: 可发布文件路径列表（已排序）
     """
-    return [path for path in sorted(src_dir.rglob('*')) if path.is_file()]
+    files: List[Path] = []
+    for path in sorted(src_dir.rglob('*')):
+        if not path.is_file():
+            continue
+        if _is_excluded(path.relative_to(src_dir)):
+            continue
+        files.append(path)
+    return files
 
 
 def _partial_path(out_path: Path) -> Path:

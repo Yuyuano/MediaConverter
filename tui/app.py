@@ -27,6 +27,7 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 from textual import work
 from textual.app import App, ComposeResult
+from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.css.query import NoMatches
 from textual.widgets import (
@@ -193,6 +194,9 @@ class MediaConverterTUI(App):
     CSS = """
     #body { height: 1fr; }
     #sidebar { width: 50; border-right: heavy $panel; padding: 0 1; }
+    /* 窄终端（< 90 列）：侧栏收窄到 34 列，把宽度让给右侧进度 / 日志 / 结果。
+       由 on_resize 按终端宽度切换 .narrow 类（Textual 无 media query）。 */
+    #sidebar.narrow { width: 34; }
     /* Textual 容器默认 height: 1fr；左栏内必须全部改成 auto，否则
        参数组会撑满视口、子控件溢出压盖下方控件且侧栏无法滚动 */
     #sidebar > Vertical, #sidebar > Horizontal { height: auto; }
@@ -215,7 +219,9 @@ class MediaConverterTUI(App):
     .button-row Button { margin: 0 1; }
     #main { width: 1fr; padding: 0 1; }
     #phase { text-style: bold; color: $accent; }
-    #progress { margin: 1 0 0 0; }
+    # Textual 默认 Bar { width: 32 }，窄终端（80 列时 #main 仅 30 列）会溢出
+    # 终端右边界；显式改成 1fr 让它跟随容器宽度。
+    #progress { margin: 1 0 0 0; width: 1fr; }
     #eta { color: $text-muted; }
     #ffmpeg-line { color: $text-muted; height: 1; }
     #tabs { height: 1fr; }
@@ -227,19 +233,22 @@ class MediaConverterTUI(App):
     #results { height: 1fr; }
     """
     BINDINGS = [
-        ('c', 'convert', t('开始转换', 'Convert')),
-        ('x', 'cancel', t('取消任务', 'Cancel task')),
-        ('b', 'batch', t('批量转换', 'Batch')),
-        ('p', 'preview', t('预览命令', 'Preview command')),
-        ('i', 'probe', t('读取文件信息', 'Read file info')),
-        ('d', 'detect_crop', t('检测黑边', 'Detect crop')),
-        ('f', 'focus_filter', t('过滤结果', 'Filter results')),
-        ('r', 'refresh_history', t('刷新历史', 'Refresh history')),
-        ('ctrl+r', 'replay_history', t('回放选中历史', 'Replay selected history')),
-        ('t', 'toggle_theme', t('切换主题', 'Toggle theme')),
-        ('z', 'toggle_pause', t('暂停/恢复队列', 'Pause/resume queue')),
-        ('f1', 'about', t('关于', 'About')),
-        ('q', 'quit', t('退出', 'Quit')),
+        # Footer 只展示高频按键（c/x/b/p/q/f1）；其余用 show=False 保留可用但不占
+        # Footer 空间——13 个条目在 120 列终端里也会溢出（末尾被断成 "palet te"）。
+        Binding('c', 'convert', t('开始转换', 'Convert')),
+        Binding('x', 'cancel', t('取消任务', 'Cancel task')),
+        Binding('b', 'batch', t('批量转换', 'Batch')),
+        Binding('p', 'preview', t('预览命令', 'Preview command')),
+        Binding('i', 'probe', t('读取文件信息', 'Read file info'), show=False),
+        Binding('d', 'detect_crop', t('检测黑边', 'Detect crop'), show=False),
+        Binding('f', 'focus_filter', t('过滤结果', 'Filter results'), show=False),
+        Binding('r', 'refresh_history', t('刷新历史', 'Refresh history'), show=False),
+        Binding('ctrl+r', 'replay_history', t('回放选中历史', 'Replay selected history'),
+                show=False),
+        Binding('t', 'toggle_theme', t('切换主题', 'Toggle theme'), show=False),
+        Binding('z', 'toggle_pause', t('暂停/恢复队列', 'Pause/resume queue'), show=False),
+        Binding('f1', 'about', t('关于', 'About')),
+        Binding('q', 'quit', t('退出', 'Quit')),
     ]
 
     def __init__(self, converter: Optional[MediaConverter] = None,
@@ -502,8 +511,23 @@ class MediaConverterTUI(App):
                         yield DataTable(cursor_type='row', id='results')
         yield Footer()
 
+    def _apply_narrow_layout(self, width: int) -> None:
+        """按终端宽度切换窄屏布局：< 90 列时侧栏收窄，把宽度让给主区。"""
+        try:
+            sidebar = self.query_one('#sidebar')
+        except Exception:  # noqa: BLE001 - 挂载前 / 测试替身时无此控件
+            return
+        if width < 90:
+            sidebar.add_class('narrow')
+        else:
+            sidebar.remove_class('narrow')
+
+    def on_resize(self, event) -> None:
+        self._apply_narrow_layout(event.size.width)
+
     def on_mount(self) -> None:
         """挂载后：建结果表、接日志桥接、启动后台初始化"""
+        self._apply_narrow_layout(self.size.width)
         table = self.query_one('#results', DataTable)
         table.add_columns(
             t('时间', 'Time'),
