@@ -23,7 +23,6 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 - 损坏的 `history/ffmpeg.sha256`（非法 UTF-8）不再让 `init()` 崩溃（`UnicodeDecodeError` 未被捕获）。
 - 更新器 `_as_float` 捕获 `OverflowError`：JSON 里的超大整数不再让 `check_for_update()` 抛异常，也不会让 `UpdateSettings.load()` 崩溃导致 GUI 无法启动。
 - `ffprobe` JSON 顶层非对象时返回空列表，不再把 `AttributeError`/`TypeError` 抛给调用方。
-- Windows 保留设备名（CON/NUL/COM1…）只在 Windows 上拒绝，POSIX 的 `aux/` 等合法目录不再被误拒。
 - `file_lock` 的 deadline 改为在线程锁获取之后计算，避免线程锁争用时误报超时。
 - 含 `=` 的普通文件名（如 `a=b.mp4`）不再被留成相对路径。
 - 失败诊断优先级修正：奇数尺寸错误不再被误报成「编码器初始化失败」。
@@ -48,7 +47,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 - **发布包排除运行时残留**：`pack_release.py` 不再把产物目录里的 `history/`、`tmp/`、`*.log`、`.DS_Store`、`__pycache__` 打进 zip/tar.gz——这些文件可能含本机绝对路径与媒体文件名。
 - `.gitignore`：收窄会误吞正常源码的 `*副本*` 规则；补 `*.app/`（macOS 构建产物）、`.coverage` / `htmlcov/` / `.mypy_cache/` / `.pytest_cache/`。
 - 移除 TUI 四个模块 docstring 中写死的开发机绝对路径；`scripts/capture_screenshot.py` / `check_flash.py` 补充运行时数据根隔离。
-- `ci.yml` 的 macOS 矩阵对齐 `macos-15`；`docs.yml` 补 `concurrency` 与 `PYTHONUTF8`；`build_installer.py` 去掉个人盘符候选路径。
+- `docs.yml` 补 `concurrency` 与 `PYTHONUTF8`；`build_installer.py` 去掉个人盘符候选路径。
 - `docs/reviews/` 归档报告中的本机绝对路径脱敏；脚本内写死的版本号改为占位写法。
 
 ### 文档
@@ -62,7 +61,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 ### CI
 
-- release 的 macOS runner 固定为 `macos-15`（arm64），规避 `macos-latest`（现指向 macos-26）容量紧张时的排队取消；`ci.yml` 的 macOS 矩阵同步改为 `macos-15`，保证 CI 与发版使用同一版本。
+- release 的 macOS runner 固定为 `macos-15`（arm64），规避 `macos-latest`（现指向 macos-26）容量紧张时排队被取消；CI 的测试矩阵仍用 `macos-latest`，覆盖最新 macOS 上的兼容性。
 
 ## v5.7.7（2026-12-23）
 

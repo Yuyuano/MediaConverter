@@ -4,9 +4,9 @@ name: CI
 #   - 推送到 main
 #   - 任意 Pull Request
 #   - 手动运行（Actions 页面 "Run workflow"）
-# 运行器为三平台矩阵：windows-latest / ubuntu-latest / macos-15。
-# macOS 固定 macos-15（与 release.yml 一致）：macos-latest 已指向 macos-26，
-# 容量紧张时排队严重；CI 与发版用同一版本才能保证「CI 绿 = 发包可用」。
+# 运行器为三平台矩阵：windows-latest / ubuntu-latest / macos-latest。
+# 注意：CI 用 macos-latest 覆盖最新 macOS 上的兼容性；发版（release.yml）仍固定
+# macos-15，因为 macos-latest 指向的版本容量紧张时容易排队被取消。
 # （v5.7 起项目已跨平台：FFmpeg 子进程 / PyQt6 / Textual 均做了平台适配，
 #   不再固定 windows-latest；旧注释"项目仅支持 Windows"已过时。）
 on:
@@ -90,7 +90,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        os: [windows-latest, ubuntu-latest, macos-latest]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -161,7 +161,7 @@ jobs:
             artifact: MediaConverter-slim-windows
           - os: ubuntu-latest
             artifact: MediaConverter-slim-linux
-          - os: macos-15
+          - os: macos-latest
             artifact: MediaConverter-slim-macos
     timeout-minutes: 40
     steps:

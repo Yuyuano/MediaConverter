@@ -4,8 +4,6 @@ import logging
 from pathlib import Path
 from typing import Optional, List, Tuple
 
-from . import platform_compat as pc
-
 logger = logging.getLogger('MediaConverter')
 
 SAFE_FFMPEG_FLAGS = {
@@ -104,12 +102,10 @@ def _is_unc_path(path: str) -> bool:
 def _has_reserved_segment(path: str) -> bool:
     """路径中任一目录/文件名是否为 Windows 保留设备名（CON / NUL / COM1 …）
 
-    仅在 Windows 上判定：POSIX 上 ``aux`` / ``con`` / ``nul`` 都是合法的普通
-    目录名（Linux/macOS 用户确实会建 ``aux/``），跨平台一律拒绝会让这些目录
-    无法作为输出位置。
+    **所有平台一律拒绝**（跨平台一致的输出路径契约）：同一个预设 / 历史记录
+    可能在 Windows 与 POSIX 之间共享，若只在 Windows 拒绝，用户会在 Linux 上
+    成功生成 ``aux/out.mp4``，把配置带回 Windows 后却失败，排查成本更高。
     """
-    if not pc.IS_WINDOWS:
-        return False
     for segment in re.split(r'[\\/]+', path):
         if not segment or segment in ('.', '..'):
             continue

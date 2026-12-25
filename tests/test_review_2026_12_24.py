@@ -172,16 +172,24 @@ class TestProbeNonDictPayload(unittest.TestCase):
         self.assertEqual(probe_mod.parse_streams('5'), [])
 
 
-class TestReservedNamesPlatformGated(unittest.TestCase):
-    """Windows 保留设备名只在 Windows 上拒绝（POSIX 的 aux/ 是合法目录）。"""
+class TestReservedNamesCrossPlatform(unittest.TestCase):
+    """Windows 保留设备名在所有平台一律拒绝（跨平台输出路径契约）。
 
-    def test_posix_allows_aux(self):
-        with patch.object(validators.pc, 'IS_WINDOWS', False):
-            self.assertFalse(validators._has_reserved_segment('/home/u/aux/out.mp4'))
+    审查曾建议只在 Windows 判定，但项目既有用例（test_review_converter）
+    已锁定「跨平台一致拒绝」的契约：同一预设 / 历史记录可能在 Windows 与
+    POSIX 之间共享，只在 Windows 拒绝会让用户产生「Linux 上能建、带回
+    Windows 就失败」的困惑。这里锁定该契约不被再次误改。
+    """
 
-    def test_windows_rejects_con(self):
-        with patch.object(validators.pc, 'IS_WINDOWS', True):
-            self.assertTrue(validators._has_reserved_segment('tmp/CON/out.mp4'))
+    def test_rejects_con_regardless_of_platform(self):
+        # 不依赖平台：实现里已去掉 IS_WINDOWS 门控
+        self.assertTrue(validators._has_reserved_segment('tmp/CON/out.mp4'))
+        self.assertTrue(validators._has_reserved_segment('nul.png'))
+        self.assertTrue(validators._has_reserved_segment('COM1.txt'))
+
+    def test_allows_normal_path(self):
+        self.assertFalse(
+            validators._has_reserved_segment('/home/u/videos/out.mp4'))
 
 
 class TestFileLockDeadlineAfterThreadLock(unittest.TestCase):
