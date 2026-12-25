@@ -101,7 +101,9 @@ python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 
 > 未配置证书时构建仍可成功（非阻断），但产物没有可验证的发布者签名；要消除 SmartScreen / Gatekeeper 提示必须配置上述 secrets。首次配置后建议先 `workflow_dispatch` 手动跑一次发布流程核对签名/公证输出。
 
-`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 三平台测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage；macOS tar.gz + dmg）→ `release-assets` job 汇总并校验 **5 类**资产齐全（4 zip / 4 setup.exe / 3 tar.gz / 1 AppImage / 1 dmg）→ 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
+`.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage）→ `release-assets` job 汇总并校验资产齐全（当前 **4 类**：4 zip / 4 setup.exe / 2 tar.gz / 1 AppImage）→ 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
+
+> **macOS 发版暂时停用**：GitHub 的 macOS runner 近期长期容量不足，测试闸门排队 15 分钟拿不到机器会被取消，连带整个发版失败。macOS 的打包 / 签名 / dmg 步骤仍在 workflow 里（`if: runner.os == 'macOS'`），恢复时需：① build 与 test 矩阵加回 `macos-latest`；② 资产断言改回 tar.gz 3 / dmg 1；③ 同步 README 的平台说明。
 
 **`SHA256SUMS.txt` 硬断言**：汇总 job 在资产重命名之后生成校验文件，并逐个断言「每个 zip / setup.exe / tar.gz / AppImage / dmg 都能在文件里查到」。客户端校验是 fail-closed（拿不到校验值就拒绝安装），CI 漏传一条等于该变体的自动更新全部失效，所以这里必须 `::error::` 失败而不是告警。
 

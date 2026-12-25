@@ -48,6 +48,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 - `.gitignore`：收窄会误吞正常源码的 `*副本*` 规则；补 `*.app/`（macOS 构建产物）、`.coverage` / `htmlcov/` / `.mypy_cache/` / `.pytest_cache/`。
 - 移除 TUI 四个模块 docstring 中写死的开发机绝对路径；`scripts/capture_screenshot.py` / `check_flash.py` 补充运行时数据根隔离。
 - `docs.yml` 补 `concurrency` 与 `PYTHONUTF8`；`build_installer.py` 去掉个人盘符候选路径。
+- CI 的 macOS 测试矩阵保持 `macos-latest`；发版的 macOS job 因 runner 容量问题暂时停用（见 CI 小节）。
 - `docs/reviews/` 归档报告中的本机绝对路径脱敏；脚本内写死的版本号改为占位写法。
 
 ### 文档
@@ -61,7 +62,7 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 ### CI
 
-- release 的 macOS runner 固定为 `macos-15`（arm64），规避 `macos-latest`（现指向 macos-26）容量紧张时排队被取消；CI 的测试矩阵仍用 `macos-latest`，覆盖最新 macOS 上的兼容性。
+- **暂时停用 macOS 发版**：近期 GitHub 的 macOS runner 长期容量不足，测试闸门排队 15 分钟仍拿不到机器会被自动取消，导致整个发版失败。本次发版只产出 Windows（4 便携版 zip + 4 安装包）与 Linux（2 tar.gz + AppImage）；macOS 的打包步骤代码保留（`if: runner.os == 'macOS'`），恢复时在 build/test 矩阵加回 `macos-latest` 并把资产断言改回 tar.gz 3 / dmg 1。
 
 ## v5.7.7（2026-12-23）
 

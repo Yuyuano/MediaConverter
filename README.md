@@ -128,6 +128,8 @@ Linux / macOS 把 `.venv\Scripts\` 换成 `.venv/bin/`。Linux 需要桌面环�
 | `MediaConverter[-slim]-v<版本>-<架构>.dmg` | macOS | 打开后把 `.app` 拖入「应用程序」 |
 | `MediaConverter-v<版本>-<full\|slim>-<linux\|macos>.tar.gz` | Linux / macOS | 免安装解压版（tar 保留可执行权限位；CI 会追加平台后缀） |
 
+> **macOS 提示**：近期 GitHub 的 macOS 构建机器长期容量不足，官方 Release 暂时只提供 Windows / Linux 产物；macOS 用户可从源码运行（`python main.py` / `python tui.py`），或自行用 `packaging/macos/make_dmg.sh` 打包。恢复发版后此处会重新提供 `.dmg`。
+
 - **安装版**：向导支持**简体中文 / English**（默认跟随系统语言）；默认**仅当前用户**安装（`%LOCALAPPDATA%\Programs`，免管理员），
   也可切换为所有用户（`Program Files`，需管理员）；开始菜单快捷方式默认创建，桌面快捷方式可选；安装向导显示 **GPLv3** 协议，
   安装目录附带 `LICENSE`；可通过 Windows「应用和功能」卸载；历史与日志保存在安装目录的 `history/`、`tmp/`（安装包已确保可写）。

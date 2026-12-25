@@ -87,7 +87,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest, macos-15]
+        # macOS 暂时从发版测试矩阵移除：近期 GitHub macOS runner 容量不足，
+        # 排队超时被取消会让发版整体失败。恢复时加回 macos-latest。
+        os: [windows-latest, ubuntu-latest]
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -155,10 +157,12 @@ jobs:
             artifact: release-windows
           - os: ubuntu-latest
             artifact: release-linux
-          # 固定到 macos-15（arm64）：macos-latest 当前指向 macos-26，容量紧张时
-          # 任务可能 15 分钟拿不到 runner 被取消；macos-15 与产物架构一致。
-          - os: macos-15
-            artifact: release-macos
+          # macOS 暂时停用：近期 GitHub 的 macOS runner 长期容量不足，
+          # 排队 15 分钟仍拿不到机器会被自动取消，导致整个发版失败。
+          # 恢复时取消下面 3 行的注释，并同步 release-assets 的资产数量断言
+          # （tar.gz 3 / dmg 1）与 README 的平台支持说明。
+          # - os: macos-latest
+          #   artifact: release-macos
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
@@ -525,9 +529,10 @@ jobs:
           }
           require_count '\.zip$'        'Windows 便携版 zip' 4
           require_count '\-setup\.exe$' 'Windows 安装包 setup.exe' 4
-          require_count '\.tar\.gz$'    'Linux / macOS 便携版 tar.gz' 3
+          # macOS 打包已暂时停用（见 build 矩阵注释）：tar.gz 只剩 Linux 的 2 个，
+          # dmg 为 0。恢复 macOS 时改回 3 / 1。
+          require_count '\.tar\.gz$'    'Linux 便携版 tar.gz' 2
           require_count '\.AppImage$'   'Linux AppImage' 1
-          require_count '\.dmg$'        'macOS dmg' 1
 
           # 生成 SHA256SUMS.txt：客户端用它校验更新包完整性（fail-closed，见 core/updater.py）。
           # 必须在资产重命名之后计算，且每行只写文件名（不带目录），客户端按文件名查表。
