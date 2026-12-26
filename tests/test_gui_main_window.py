@@ -352,6 +352,23 @@ class TestResponsiveAndSidebar(_GuiTestBase):
             self.assertEqual(page.splitter.orientation().name, 'Vertical')
         self.assertEqual(window.sidebar._title.isHidden(), True)
 
+    def test_edit_page_usable_at_minimum_window_size(self):
+        """最小窗口下剪辑页仍保持可用：预览 / 参数 / 时间轴都不能被压没。"""
+        from gui import anim
+        anim.set_motion_enabled(False)
+        self.addCleanup(anim.set_motion_enabled, None)
+        window = self._window()
+        window.stack.setCurrentWidget(window.edit_page)
+        self._resize(window, D.MIN_WIDTH, D.MIN_HEIGHT)
+        self.app.processEvents()
+        edit = window.edit_page
+        # 侧栏已折叠为 rail，可用宽度足够，剪辑页无需上下堆叠
+        self.assertFalse(edit._stacked)
+        self.assertEqual(edit.bottom_splitter.orientation().name, 'Horizontal')
+        self.assertGreaterEqual(edit.preview_stack.height(), 120)
+        self.assertGreaterEqual(edit.params_scroll.height(), 120)
+        self.assertGreaterEqual(edit.timeline.height(), 100)
+
     def test_user_collapse_is_not_reverted_by_resize(self):
         window = self._window()
         self._resize(window, D.DEFAULT_WIDTH)

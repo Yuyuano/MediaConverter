@@ -321,7 +321,7 @@ class CommandBuilder:
         encoder = self._detected_encoder()
         if encoder is None:
             # 兼容只设置了 gpu_type 的旧调用方 / 测试替身
-            encoder = _LEGACY_GPU_ENCODERS.get(self._gpu_type)
+            encoder = _LEGACY_GPU_ENCODERS.get(self._gpu_type or '')
         return encoder or None
 
     def _gpu_family(self, codec: Optional[str] = None) -> Optional[str]:

@@ -11,7 +11,7 @@ from collections import deque
 from dataclasses import replace as dataclass_replace
 from pathlib import Path
 from queue import Queue, Empty
-from typing import Optional, List, Callable, Dict
+from typing import Any, Optional, List, Callable, Dict
 
 from .options import ConvertOptions
 from .ffmpeg import FFmpegManager, GPU_REASON_LABELS, vaapi_devices
@@ -45,9 +45,24 @@ _MAX_ERROR_LINES = 80
 _EMPTY_OUTPUT_MARKERS = ('Output file is empty', 'nothing was encoded')
 #: 允许的输出扩展名（白名单；未知后缀直接拒绝，不生成无意义命令）
 _ALLOWED_OUTPUT_EXTS = frozenset(ALL_MEDIA_EXTS | {'.gif'})
-#: 流复制（-c copy）安全的输出容器：这些容器能装下常见源编码。
-#: gif / webm 等容器装不下 H.264 等编码，流复制会直接报封装错误。
-_STREAM_COPY_SAFE_EXTS = frozenset({'.mp4', '.mkv', '.mov', '.avi', '.ts', '.m2ts', '.m4v', '.wmv'})
+#: 流复制（-c copy）的目标容器白名单：gif 等无法承载常见视频编码的容器直接拒绝；
+#: webm / flv 能力有限，再用下方的编码兼容表按源编码判断。
+_STREAM_COPY_SAFE_EXTS = frozenset({
+    '.mp4', '.mkv', '.mov', '.avi', '.ts', '.m2ts', '.m4v', '.wmv',
+    '.webm', '.flv',
+})
+#: 流复制时目标容器能承载的源编码（ffprobe ``codec_name`` 小写）。
+#: 只列能力受限的容器；源编码未知（无探测缓存）时保守放行，由 FFmpeg 最终判定。
+_STREAM_COPY_CONTAINER_CODECS = {
+    '.webm': (
+        frozenset({'vp8', 'vp9', 'av1'}),
+        frozenset({'', 'opus', 'vorbis'}),
+    ),
+    '.flv': (
+        frozenset({'h264', 'flv1', 'vp6f', 'vp6a'}),
+        frozenset({'', 'aac', 'mp3'}),
+    ),
+}
 
 _ANSI_ESCAPE_RE = re.compile(
     r'\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07]*(?:\x07|\x1b\\)')
@@ -1012,7 +1027,7 @@ class MediaConverter:
     def _get_gpu_quality_args(self, quality: int) -> List[str]:
         return self._cmd_builder.get_gpu_quality_args(quality)
 
-    def _map_gpu_preset(self, preset: str) -> str:
+    def _map_gpu_preset(self, preset: str) -> Optional[str]:
         return self._cmd_builder.map_gpu_preset(preset)
 
     def _build_video_opts(self, output_ext: str, opts: ConvertOptions,
@@ -1034,6 +1049,32 @@ class MediaConverter:
     def _build_stream_copy_cmd(self, opts: ConvertOptions) -> List[str]:
         return self._cmd_builder.build_stream_copy_cmd(opts)
 
+    def _stream_copy_container_ok(self, input_file: str, output_ext: str) -> bool:
+        """目标容器能否承载当前源文件的编码（流复制 ``-c copy``）。
+
+        白名单外的容器（gif）一律拒绝；webm / flv 按缓存的源编码判断，
+        编码未知时放行（保持旧行为，由 FFmpeg 报具体封装错误）。
+        """
+        if output_ext not in _STREAM_COPY_SAFE_EXTS:
+            return False
+        rules = _STREAM_COPY_CONTAINER_CODECS.get(output_ext)
+        if rules is None:
+            return True
+        try:
+            info = self.get_cached_info(input_file)
+        except (OSError, ValueError, TypeError):
+            info = {}
+        if not isinstance(info, dict) or not info:
+            return True
+        video_ok, audio_ok = rules
+        video = str(info.get('codec_name') or '').lower()
+        audio = str(info.get('audio_codec') or '').lower()
+        if video and video not in video_ok:
+            return False
+        if audio and audio not in audio_ok:
+            return False
+        return True
+
     def _build_img_to_video_cmd(self, input_file: str, opts: ConvertOptions, prefix: List[str]) -> List[str]:
         return self._cmd_builder.build_img_to_video_cmd(input_file, opts, prefix)
 
@@ -1049,7 +1090,7 @@ class MediaConverter:
 
     @staticmethod
     def _output_snapshot(path: str):
-        """记录输出文件的 (大小, mtime) 快照；文件不存在返回 None"""
+        """记录输出文件的 (大小, mtime) 快照；文件不存在返回 None（兼容旧调用 / 测试）"""
         try:
             st = os.stat(path)
         except OSError:
@@ -1085,7 +1126,7 @@ class MediaConverter:
 
     @staticmethod
     def _output_produced(path: str, snapshot) -> bool:
-        """判断本次运行是否真的写出了输出文件（大小合理且与运行前不同）"""
+        """判断本次运行是否真的写出了输出文件（兼容旧调用 / 测试；生产走 `_output_state`）"""
         if MediaConverter._output_state(path) != 'ok':
             return False
         st = os.stat(path)
@@ -1338,9 +1379,8 @@ class MediaConverter:
                     f"  声明输出: {_sanitize_log_text(output_file, 0)}\n"
                     f"  命令尾部: {_sanitize_log_text(str(cmd[-1]) if cmd else '', 0)}")
                 return False
-            temp_mode = temp_path is not None or segment_info is not None
-            # 旧行为（未改写到临时名）时记录运行前输出文件快照，用于失败清理判断
-            snapshot = None if temp_mode else self._output_snapshot(output_file)
+            # _prepare_exec_command() 已保证成功必定走临时输出（temp_path 或
+            # segment_info 二选一），不再有直接写最终路径的旧分支。
 
             with self._process_lock:
                 if (self._cancel_event.is_set()
@@ -1360,8 +1400,8 @@ class MediaConverter:
                     self._process_owners.pop(process, None)
                 started = True
 
-            error_lines = deque(maxlen=_MAX_ERROR_LINES)
-            tail_lines = deque(maxlen=80)
+            error_lines: deque[str] = deque(maxlen=_MAX_ERROR_LINES)
+            tail_lines: deque[str] = deque(maxlen=80)
 
             # 用独立读取线程消费 stdout 管道，主线程以非阻塞方式取行，
             # 这样 ffmpeg 挂起（管道保持打开、不再输出）时超时仍能触发。
@@ -1370,8 +1410,10 @@ class MediaConverter:
 
             def _drain_stdout():
                 try:
-                    for line in process.stdout:
-                        line_queue.put(line)
+                    stdout = process.stdout
+                    if stdout is not None:
+                        for line in stdout:
+                            line_queue.put(line)
                 except (OSError, ValueError):
                     pass
                 finally:
@@ -1523,12 +1565,10 @@ class MediaConverter:
                 return True
 
             # P2 #9：returncode 为 None（无法确认退出状态）一律按失败处理，
-            # 不能凭「输出文件存在」把截断 / 半成品文件记成成功。
-            produced = (False if temp_mode
-                        else self._output_produced(output_file, snapshot))
-
+            # 不能凭「输出文件存在」把截断 / 半成品文件记成成功；输出全部走
+            # 临时名，失败时绝不把未完成品当成产物。
             self._report_failure(cmd, output_file, returncode,
-                                 list(tail_lines) + list(error_lines), produced,
+                                 list(tail_lines) + list(error_lines), False,
                                  failure_sink=failure_sink, on_log=emit_log)
             return False
         except (OSError, subprocess.SubprocessError, ValueError, RuntimeError, TypeError, AttributeError) as e:
@@ -1572,8 +1612,6 @@ class MediaConverter:
                     self._remove_file(temp_path)
                 elif segment_info is not None:
                     self._remove_temp_segments(segment_info)
-                else:
-                    self._cleanup_partial_output(output_file, snapshot)
 
     def _record_history(self, input_file: str, output_ext: str,
                         opts: ConvertOptions, output_file: str) -> None:
@@ -1697,13 +1735,12 @@ class MediaConverter:
         cmd.extend(['-i', input_file])
 
         if opts.stream_copy and is_video_output and not is_image_input:
-            if output_ext not in _STREAM_COPY_SAFE_EXTS:
-                # gif / webm 等容器装不下源视频编码，流复制必然报
-                # "Could not write header (incorrect codec parameters ?)"。
-                # 明确拒绝并提示，而不是让 FFmpeg 抛难懂的封装错误。
+            if not self._stream_copy_container_ok(input_file, output_ext):
+                # gif 无法承载常见视频编码；webm / flv 也会拒绝与容器不兼容的
+                # 源编码（如 H.264 -> webm），避免让 FFmpeg 抛难懂的封装错误。
                 self._emit_log(
                     'error',
-                    f'目标容器 {output_ext} 不支持流复制（不重编码），'
+                    f'目标容器 {output_ext} 不支持当前源的流复制（不重编码），'
                     '请关闭「流复制」或改用 MP4 / MKV / MOV 等容器')
                 return None
             cmd.extend(self._strip_extra_args(
@@ -1832,7 +1869,7 @@ class MediaConverter:
             self._emit_log('error', '无法构建命令')
             return False
         failure: Dict = {}
-        run_kwargs = {'failure_sink': failure}
+        run_kwargs: Dict[str, Any] = {'failure_sink': failure}
         if owner is not None:
             run_kwargs['owner'] = owner
         ok = self._run_ffmpeg(cmd, input_abs, output_abs,

@@ -283,7 +283,9 @@ class FFmpegManager:
 
     def __init__(self):
         if getattr(sys, 'frozen', False):
-            self.base_dir = Path(sys._MEIPASS)
+            meipass = getattr(sys, '_MEIPASS', None)
+            self.base_dir = (Path(meipass) if meipass
+                             else Path(sys.executable).parent)
             self.app_dir = Path(sys.executable).parent
         else:
             self.base_dir = Path(__file__).parent.parent
@@ -626,6 +628,8 @@ class FFmpegManager:
 
     def _list_encoders(self) -> str:
         """读取 ffmpeg -encoders 输出（失败返回空串）"""
+        if not self.ffmpeg_path:
+            return ''
         try:
             r = subprocess.run(
                 [self.ffmpeg_path, '-encoders'], stdin=subprocess.DEVNULL,
@@ -1097,9 +1101,10 @@ class FFmpegManager:
         """
         if (encoder or '').lower().endswith('_vaapi'):
             return self._verify_vaapi_encoder(encoder)
+        ffmpeg = self.ffmpeg_path or ''
         try:
             r = subprocess.run(
-                [self.ffmpeg_path, '-hide_banner', '-loglevel', 'error',
+                [ffmpeg, '-hide_banner', '-loglevel', 'error',
                  '-f', 'lavfi', '-i', 'color=size=256x256:rate=1:duration=1',
                  '-frames:v', '1', '-c:v', encoder, '-f', 'null', '-'],
                 stdin=subprocess.DEVNULL, capture_output=True, text=True,
@@ -1132,10 +1137,11 @@ class FFmpegManager:
         if not devices:
             return False, 'no VA display found（未找到 /dev/dri/renderD128）'
         last_detail = ''
+        ffmpeg = self.ffmpeg_path or ''
         for device in devices:
             try:
                 r = subprocess.run(
-                    [self.ffmpeg_path, '-hide_banner', '-loglevel', 'error',
+                    [ffmpeg, '-hide_banner', '-loglevel', 'error',
                      '-vaapi_device', device,
                      '-f', 'lavfi', '-i', 'color=size=256x256:rate=1:duration=1',
                      '-vf', 'format=nv12,hwupload',
@@ -1159,4 +1165,4 @@ class FFmpegManager:
 
     @property
     def gpu_name(self) -> str:
-        return _GPU_DISPLAY_NAMES.get(self.gpu_type, '')
+        return _GPU_DISPLAY_NAMES.get(self.gpu_type or '', '')

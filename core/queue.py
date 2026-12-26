@@ -53,7 +53,7 @@ class ConversionQueue:
         self._task_keys: dict = {}
         self._running = False
         #: 当前 process() 的取消作用域（仅真 MediaConverter 使用）
-        self._scope = None
+        self._scope: Optional[object] = None
 
     # ── 能力探测 / 回调隔离 ──
 

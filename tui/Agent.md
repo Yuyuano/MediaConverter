@@ -49,7 +49,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 
 ## 布局（易回归，改前先看测试）
 
-侧栏固定 50 列（`#sidebar { width: 50 }`）：
+侧栏默认 50 列（`#sidebar { width: 50 }`）；终端宽度 < 90 列时由 `on_resize` 加 `.narrow` 类收窄到 34 列（`#sidebar.narrow { width: 34 }`），把宽度让给右侧主区：
 
 - 每个参数 `Select` 前必须有 `Label(classes='info param-label')`（`#lbl-codec` / `#lbl-preset` / `#lbl-v-audio-codec` / `#lbl-v-audio-bitrate` / `#lbl-rotate` / `#lbl-a-audio-codec` / `#lbl-a-audio-bitrate`），否则用户分不清「自动 / 默认」对应哪项；
 - 操作按钮分两行（`#btn-row` 是 `Vertical`，内部两个 `.button-row`）：开始转换/取消、批量/预览；四个按钮挤一行会超出右边界、「批量」被裁切；

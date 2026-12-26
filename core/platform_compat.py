@@ -24,7 +24,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger('MediaConverter')
 
@@ -204,7 +204,7 @@ def libmpv_names() -> tuple:
 
 # ---------------------------------------------------------------- 子进程
 
-def no_window_kwargs() -> Dict[str, object]:
+def no_window_kwargs() -> Dict[str, Any]:
     """
     子进程不弹控制台窗口的关键字参数（供 ``subprocess.Popen(**kwargs)``）
 
@@ -212,7 +212,7 @@ def no_window_kwargs() -> Dict[str, object]:
     （调用方统一写 ``**no_window_kwargs()``，避免直接引用 Windows 专有常量）。
 
     Returns:
-        Dict[str, object]: Popen 关键字参数
+        Dict[str, Any]: Popen 关键字参数
     """
     if not IS_WINDOWS:
         return {}
@@ -222,7 +222,7 @@ def no_window_kwargs() -> Dict[str, object]:
     return {'creationflags': flags}
 
 
-def detached_kwargs() -> Dict[str, object]:
+def detached_kwargs() -> Dict[str, Any]:
     """
     分离进程（父进程退出后继续运行）的关键字参数
 
@@ -235,7 +235,7 @@ def detached_kwargs() -> Dict[str, object]:
         静默退出（见 :func:`updater_launch_kwargs`）。
 
     Returns:
-        Dict[str, object]: Popen 关键字参数
+        Dict[str, Any]: Popen 关键字参数
     """
     if IS_WINDOWS:
         flags = 0
@@ -245,7 +245,7 @@ def detached_kwargs() -> Dict[str, object]:
     return {'start_new_session': True}
 
 
-def updater_launch_kwargs() -> Dict[str, object]:
+def updater_launch_kwargs() -> Dict[str, Any]:
     """
     启动更新器（PowerShell）进程的 Popen 关键字参数
 
@@ -261,7 +261,7 @@ def updater_launch_kwargs() -> Dict[str, object]:
     父进程退出后仍会继续运行。
 
     Returns:
-        Dict[str, object]: Popen 关键字参数（非 Windows 为空字典）
+        Dict[str, Any]: Popen 关键字参数（非 Windows 为空字典）
     """
     if not IS_WINDOWS:
         return {}
@@ -330,8 +330,11 @@ def open_path(path: str) -> bool:
     if not path:
         return False
     if IS_WINDOWS:
+        startfile = getattr(os, 'startfile', None)
+        if not callable(startfile):
+            return False
         try:
-            os.startfile(path)  # type: ignore[attr-defined]  # 仅 Windows 存在
+            startfile(path)
             return True
         except OSError as exc:
             logger.warning('打开路径失败: %s (%s)', path, exc)
@@ -519,8 +522,11 @@ def _windows_ui_language() -> str:
     Returns:
         str: ``zh`` / ``en``；失败返回空串
     """
+    windll = getattr(ctypes, 'windll', None)
+    if windll is None:
+        return ''
     try:
-        langid = ctypes.windll.kernel32.GetUserDefaultUILanguage()  # type: ignore[attr-defined]
+        langid = windll.kernel32.GetUserDefaultUILanguage()
     except (AttributeError, OSError):
         return ''
     # 主语言 ID 占低 10 位：0x04 = 中文，0x09 = 英文

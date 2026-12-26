@@ -76,6 +76,9 @@ class _VaapiConverter(_StubConverter):
     def __init__(self):
         self.command_builder = CommandBuilder(_VaapiMgr())
 
+    def _vaapi_device(self):
+        return '/dev/dri/renderD128'
+
 
 def _clip(source=None, duration=10.0, start=0.0, end=None,
           width=1280, height=720, fps=30.0, has_audio=True):
@@ -216,9 +219,16 @@ class TestCommandShape(unittest.TestCase):
                         'concat 必须在软件帧完成，之后才 hwupload')
         self.assertEqual(_value_after(gpu_plan.cmd, '-map'), '[vout_hw]')
         self.assertEqual(_value_after(gpu_plan.cmd, '-c:v'), 'h264_vaapi')
+        # VAAPI 设备必须在第一个输入前注入，否则 hwupload 会缺少硬件设备引用
+        self.assertIn('-vaapi_device', gpu_plan.cmd)
+        self.assertEqual(
+            _value_after(gpu_plan.cmd, '-vaapi_device'), '/dev/dri/renderD128')
+        self.assertLess(gpu_plan.cmd.index('-vaapi_device'),
+                        gpu_plan.cmd.index('-i'))
         cpu_plan = _plan(model=model, clips=clips,
                          converter=_VaapiConverter(), use_gpu=False)
         self.assertNotIn('hwupload', _value_after(cpu_plan.cmd, '-filter_complex'))
+        self.assertNotIn('-vaapi_device', cpu_plan.cmd)
 
 
 class TestAudio(unittest.TestCase):

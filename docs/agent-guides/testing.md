@@ -166,7 +166,7 @@ TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施
 - 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
   把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
 
-**耗时预算**：全量 `unittest discover tests` 当前 **约 2500 个用例**（2026-12-24 审查修复后 2492），Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
+**耗时预算**：全量 `unittest discover tests` 当前 **约 2530 个用例**（本次修复后 2533），Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
 
 ## 跨平台验证（已删除 POSIX 模拟层）
 

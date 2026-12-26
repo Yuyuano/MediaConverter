@@ -338,6 +338,27 @@ class TestAtomicOutputReplacement(_TempCase):
         self.assertEqual(self.conv.history.add_record.call_count, 1)
         self.assertEqual(self.conv.history.add_record.call_args.args[3], str(out))
 
+    def test_empty_output_with_rc0_preserves_existing_output(self):
+        """rc==0 但只写出容器头（stderr 报空输出）必须失败且不覆盖旧成品。"""
+        src = self._make('in.mp4', b'source')
+        out = self._make('out.mp4', b'OLD-CONTENT')
+        captured = []
+
+        def make_proc(cmd):
+            return _FakeProc(
+                returncode=0,
+                lines=['[out#0/mp4 @ 0x1] Output file is empty, nothing was encoded\n'],
+                on_wait=lambda: Path(cmd[-1]).write_bytes(b'\x00' * 262))
+
+        with patch('core.converter.subprocess.Popen',
+                   side_effect=self._popen_factory(make_proc, captured)), \
+                patch.object(self.conv, 'get_duration', return_value=10.0):
+            result = self.conv.convert(str(src), str(out), ConvertOptions())
+        self.assertFalse(result)
+        self.assertEqual(out.read_bytes(), b'OLD-CONTENT', '空壳输出不能覆盖旧成品')
+        self.assertEqual(list(self.dir.glob('.*mc-tmp*')), [])
+        self.conv.history.add_record.assert_not_called()
+
     def test_cancelled_conversion_preserves_existing_output(self):
         src = self._make('in.mp4', b'source')
         out = self._make('out.mp4', b'OLD-CONTENT')

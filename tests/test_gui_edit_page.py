@@ -171,10 +171,13 @@ class TestConstruction(_Base):
 
     def test_shortcuts_registered(self):
         keys = self._shortcut_keys()
-        for sequence in ('Ctrl+O', 'Ctrl+E', 'Ctrl+P', 'Space',
+        for sequence in ('Ctrl+O', 'Ctrl+E', 'Ctrl+P',
                          'Left', 'Right', 'Shift+Left', 'Shift+Right',
                          'Alt+I', 'Alt+O', 'Ctrl+K'):
             self.assertIn(QKeySequence(sequence).toString(), keys, sequence)
+        # Space 不能用 QShortcut（WindowShortcut 会抢走复选框 / 按钮的空格键），
+        # 改由 keyPressEvent 处理，见下面的行为测试。
+        self.assertNotIn('Space', keys)
         # 方向键必须只作用于时间轴（否则会抢走时间码输入框的光标移动）
         for shortcut in self.page.findChildren(QShortcut):
             if shortcut.key().toString() in ('Left', 'Right', 'Shift+Left',
@@ -182,6 +185,36 @@ class TestConstruction(_Base):
                 self.assertEqual(shortcut.context(),
                                  Qt.ShortcutContext.WidgetWithChildrenShortcut)
                 self.assertIs(shortcut.parent(), self.page.timeline)
+
+    def test_space_toggles_play_without_stealing_control_space(self):
+        """预览 / 时间轴聚焦时空格播放；复选框聚焦时空格仍切换自己。"""
+        self._load(duration=30.0)
+        self.page.show()
+        QApplication.processEvents()
+
+        self.page.preview_surface.setFocus()
+        QApplication.processEvents()
+        with patch.object(self.page, '_toggle_play') as toggle:
+            QTest.keyClick(self.page.preview_surface, Qt.Key.Key_Space)
+            QApplication.processEvents()
+            toggle.assert_called_once()
+
+        self.page.timeline.setFocus()
+        QApplication.processEvents()
+        with patch.object(self.page, '_toggle_play') as toggle:
+            QTest.keyClick(self.page.timeline, Qt.Key.Key_Space)
+            QApplication.processEvents()
+            toggle.assert_called_once()
+
+        checkbox = self.page.check_stream_copy
+        checkbox.setChecked(False)
+        checkbox.setFocus()
+        QApplication.processEvents()
+        with patch.object(self.page, '_toggle_play') as toggle:
+            QTest.keyClick(checkbox, Qt.Key.Key_Space)
+            QApplication.processEvents()
+            toggle.assert_not_called()
+        self.assertTrue(checkbox.isChecked())
 
     def test_stacked_orientation(self):
         self.page.set_stacked(True)

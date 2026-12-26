@@ -266,18 +266,17 @@ def build_export_plan(converter, input_file: str, output_file: str,
         opts.rate_control = rate_control
         opts.lookahead = lookahead
     # 简单路径：没有高级处理且不需要多轨/字幕时，完全交给既有的 build_command()
+    notes: List[str] = []
     if stream_copy or (not normalized.has_advanced_effects()
                        and normalized.audio_track is None):
-        cmd = converter.build_command(input_file, output_file, opts)
-        if cmd is None:
+        simple_cmd = converter.build_command(input_file, output_file, opts)
+        if simple_cmd is None:
             return None
-        notes = []
         if stream_copy and normalized.has_advanced_effects():
             notes.append('流复制模式已忽略高级处理参数（无损切割优先）')
-        return ExportPlan(cmd=cmd, output_file=output_file, notes=notes,
+        return ExportPlan(cmd=simple_cmd, output_file=output_file, notes=notes,
                           duration=_output_duration(normalized, source_duration))
 
-    notes: List[str] = []
     cleanup: List[str] = []
     extract_subtitle: Optional[Tuple[int, str]] = None
 
@@ -403,10 +402,9 @@ def build_export_plan(converter, input_file: str, output_file: str,
             audio_chain.append('loudnorm=I=-16:TP=-1.5:LRA=11')
             notes.append('响度归一化 loudnorm（I=-16 LUFS / TP=-1.5 dBTP）')
 
-    use_complex = watermark_index is not None
     audio_in = (f'[0:a:{int(normalized.audio_track)}]'
                 if normalized.audio_track is not None else '[0:a]')
-    if use_complex:
+    if watermark_index is not None:
         filters, video_out = _watermark_overlay_filters(
             normalized, watermark_index, video_chain,
             shortest=loop_watermark)
@@ -498,9 +496,9 @@ def build_export_plan(converter, input_file: str, output_file: str,
     segment_seconds = None
     if normalized.segment_seconds and is_video_output:
         segment_seconds = int(normalized.segment_seconds)
-        target = Path(output_file)
+        out_path = Path(output_file)
         segment_pattern = str(
-            target.with_name(f'{target.stem}_part_%03d{target.suffix}'))
+            out_path.with_name(f'{out_path.stem}_part_%03d{out_path.suffix}'))
         cmd.extend(['-f', 'segment',
                     '-segment_time', str(segment_seconds),
                     '-force_key_frames', f'expr:gte(t,n_forced*{segment_seconds})',

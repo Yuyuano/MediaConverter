@@ -239,7 +239,10 @@ def _try_acquire_os_lock(fd: int) -> None:
         msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
     else:
         import fcntl
-        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        flock = getattr(fcntl, 'flock')
+        lock_ex = int(getattr(fcntl, 'LOCK_EX'))
+        lock_nb = int(getattr(fcntl, 'LOCK_NB'))
+        flock(fd, lock_ex | lock_nb)
 
 
 def _release_os_lock(fd: int) -> None:
@@ -250,7 +253,7 @@ def _release_os_lock(fd: int) -> None:
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
             import fcntl
-            fcntl.flock(fd, fcntl.LOCK_UN)
+            getattr(fcntl, 'flock')(fd, int(getattr(fcntl, 'LOCK_UN')))
     except OSError as exc:
         logger.debug('释放文件锁失败（忽略）: %s', exc)
 
@@ -278,11 +281,11 @@ def file_lock(path: Path, *, timeout: Optional[float] = None,
     io_lock = extended_path(lock_file)
     wait = FILE_LOCK_TIMEOUT if timeout is None else max(0.0, float(timeout))
     thread_lock = _inproc_lock_for(io_lock)
+    # deadline 在等待线程锁之前计算：timeout 是总等待预算，线程锁与 OS 锁共用；
+    # 拿到线程锁后仍先尝试一次 OS 锁，不会因为线程锁等满预算就误判。
+    deadline = time.monotonic() + wait
     if not thread_lock.acquire(timeout=wait):
         raise TimeoutError(f'等待文件锁超时: {lock_file}')
-    # deadline 必须在拿到线程锁之后再计算：若在线程锁上已经等掉了大部分预算，
-    # 提前算好的 deadline 会让后面的 OS 锁循环立刻判超时（假 TimeoutError）。
-    deadline = time.monotonic() + wait
     fd: Optional[int] = None
     try:
         io_lock.parent.mkdir(parents=True, exist_ok=True)
@@ -298,9 +301,10 @@ def file_lock(path: Path, *, timeout: Optional[float] = None,
             except OSError as exc:
                 if not _is_lock_contention(exc):
                     raise
-                if time.monotonic() >= deadline:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
                     raise TimeoutError(f'等待文件锁超时: {lock_file}') from exc
-                time.sleep(_LOCK_POLL_INTERVAL)
+                time.sleep(min(_LOCK_POLL_INTERVAL, remaining))
         try:
             yield lock_file
         finally:

@@ -239,7 +239,8 @@ def make_tar_gz(src_dir: Path, tar_path: Path) -> None:
     """
     tar_path = Path(tar_path)
     tar_path.parent.mkdir(parents=True, exist_ok=True)
-    entries = sorted(src_dir.rglob('*'))
+    entries = [path for path in sorted(src_dir.rglob('*'))
+               if not _is_excluded(path.relative_to(src_dir))]
     partial = _partial_path(tar_path)
     _remove_quietly(partial)
     try:

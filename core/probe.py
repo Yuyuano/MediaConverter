@@ -56,6 +56,8 @@ def parse_keyframe_times(payload: str) -> List[float]:
             if not isinstance(frame, dict):
                 continue
             raw = frame.get('pts_time')
+            if raw is None:
+                continue
             try:
                 number = float(raw)
             except (TypeError, ValueError):
@@ -98,8 +100,11 @@ def parse_streams(payload: str) -> List[Dict]:
         tags = stream.get('tags') or {}
         if not isinstance(tags, dict):
             tags = {}
+        raw_index = stream.get('index')
+        if raw_index is None:
+            continue
         try:
-            index = int(stream.get('index'))
+            index = int(raw_index)
         except (TypeError, ValueError):
             continue
         streams.append({
@@ -464,7 +469,7 @@ class MediaProbe:
                     return None
                 total_bits = bitrate * duration
                 size_mb = (total_bits / 8) / (1024 * 1024)
-                audio_bitrate = 128000
+                audio_bitrate: float = 128000
                 if opts.audio_bitrate:
                     ab_str = opts.audio_bitrate.lower()
                     if ab_str.endswith('k'):

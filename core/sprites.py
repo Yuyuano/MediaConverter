@@ -302,7 +302,7 @@ class SpriteGenerator:
         self._process_end = process_end
         self._keyframe_provider = keyframe_provider
         self._lock = threading.Lock()
-        self._process = None
+        self._process: Optional[subprocess.Popen] = None
         self._cancelled = threading.Event()
 
     # ── 取消 ────────────────────────────────────────────

@@ -444,8 +444,12 @@ class MainWindow(QMainWindow):
         stacked = w < D.BP_STACK
         for page in self.pages.values():
             page.set_stacked(stacked)
-        # 剪辑页内容更宽，用独立（更早）的断点，避免页面被压到最小宽度以下。
-        self.edit_page.set_stacked(w < D.BP_STACK_EDIT)
+        # 剪辑页按「扣掉侧栏与页面边距后的可用宽度」决定是否堆叠：只看窗口
+        # 宽度会在侧栏折叠成 rail 时过早堆叠，反而把预览高度挤没。
+        sidebar_width = (D.SIDEBAR_RAIL if self.sidebar.collapsed
+                         else D.SIDEBAR_WIDE)
+        edit_available = w - sidebar_width - 2 * D.PAGE_MARGIN
+        self.edit_page.set_stacked(edit_available < D.EDIT_HORIZONTAL_MIN_W)
 
     # ══════════════════════════════════════════════════════
     #  硬件检测 / FFmpeg 安装

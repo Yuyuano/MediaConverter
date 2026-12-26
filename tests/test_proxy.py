@@ -436,6 +436,8 @@ class TestBuildProxyCommand(unittest.TestCase):
         self.assertEqual(self.value_after(command, '-threads'), '2')
         self.assertEqual(self.value_after(command, '-progress'), 'pipe:1')
         self.assertEqual(self.value_after(command, '-movflags'), '+faststart')
+        # 输出常为 ``*.part`` 临时名，必须显式指定 mp4 容器（FFmpeg 无法从扩展名推断）
+        self.assertEqual(self.value_after(command, '-f'), 'mp4')
         self.assertIn('720', self.value_after(command, '-vf'))
         self.assertEqual(PROXY_HEIGHT, 720)
 

@@ -289,11 +289,13 @@ class EditPage(QWidget):
         self.preview_surface.setAttribute(
             Qt.WidgetAttribute.WA_NativeWindow, True)
         self.preview_surface.setMinimumHeight(240)
+        self.preview_surface.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.preview_surface.setSizePolicy(QSizePolicy.Policy.Expanding,
                                            QSizePolicy.Policy.Expanding)
         # mpv 渲染进 preview_surface；preview_stage 按「显示比例」给它分配几何，
         # 不再把视频塞满矩形预览框而留出黑边。
         self.preview_stage = PreviewStage(self.preview_surface)
+        self.preview_stage.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.preview_stage.video_resized.connect(self._on_preview_video_resized)
         self.preview_stack.addWidget(self.preview_stage)
 
@@ -735,10 +737,8 @@ class EditPage(QWidget):
         bind("Ctrl+E", self._on_export)
         bind("Ctrl+P", self._on_preview_command)
         bind("Ctrl+L", self.progress_panel.toggle_log)
-        # Space 只绑在预览画面上（WidgetWithChildrenShortcut）：用 WindowShortcut
-        # 会抢走复选框 / 按钮的空格键（焦点在「流复制」上按空格不会切换）。
-        bind("Space", self._toggle_play,
-             Qt.ShortcutContext.WidgetWithChildrenShortcut, self.preview_surface)
+        # Space 不注册 QShortcut（WindowShortcut 会抢走复选框 / 按钮的空格键；
+        # 绑定到不可聚焦控件则永远不触发），改由 keyPressEvent 接收冒泡上来的空格。
         bind("Left", lambda: self._frame_step(-1),
              Qt.ShortcutContext.WidgetWithChildrenShortcut, self.timeline)
         bind("Right", lambda: self._frame_step(1),
@@ -770,20 +770,10 @@ class EditPage(QWidget):
         self.top_splitter.setOrientation(
             Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
         self.top_splitter.setSizes([320, 420] if stacked else [720, 420])
-        # 底部「视频池 + 时间轴」同样要处理：两者各自 minimumWidth=260，并排
-        # 在窄窗口里会被 QSplitter 压到 220/220（低于最小宽度）导致内容被裁。
-        # 堆叠时改为上下排列，并把池的最小宽度解除、高度封顶，让时间轴独占宽度。
-        if hasattr(self, 'bottom_splitter'):
-            self.bottom_splitter.setOrientation(
-                Qt.Orientation.Vertical if stacked else Qt.Orientation.Horizontal)
-            if stacked:
-                self.media_pool.setMinimumWidth(0)
-                self.media_pool.setMaximumHeight(D.POOL_MIN_W)
-                self.bottom_splitter.setSizes([D.POOL_MIN_W, 260])
-            else:
-                self.media_pool.setMinimumWidth(D.POOL_MIN_W)
-                self.media_pool.setMaximumHeight(16777215)
-                self.bottom_splitter.setSizes([D.POOL_DEFAULT_W, 640])
+        # 底部「视频池 + 时间轴」：两者各自 minimumWidth=260，并排在足够宽的
+        # 页面里并排显示；极窄页面（< 约 608px）并排会被压到 220/220 导致内容
+        # 被裁，此时改为上下排列并解除池的最小宽度 / 高度封顶。
+        self._update_bottom_layout()
         # 参数栏在堆叠态容易被预览卡挤到只剩几十像素（实测 70px，入点之后
         # 全部不可见）。给一个「至少三行输入」的最小高度，保证关键参数可见。
         if hasattr(self, 'params_scroll'):
@@ -791,6 +781,31 @@ class EditPage(QWidget):
                 self.params_scroll.setMinimumHeight(D.H_INPUT * 3 + D.SPACE_MD * 4)
             else:
                 self.params_scroll.setMinimumHeight(0)
+
+    def resizeEvent(self, event):  # noqa: N802 - Qt 接口
+        super().resizeEvent(event)
+        self._update_bottom_layout()
+
+    def _update_bottom_layout(self):
+        """底部视频池 / 时间轴按当前页面宽度决定并排或上下排列。"""
+        if not hasattr(self, 'bottom_splitter'):
+            return
+        vertical = self._stacked and self.width() < (
+            D.POOL_MIN_W + D.TIMELINE_MIN_W + 2 * D.CARD_PADDING
+            + D.SPACE_SM + 2 * D.PAGE_MARGIN)
+        wanted = (Qt.Orientation.Vertical if vertical
+                  else Qt.Orientation.Horizontal)
+        if self.bottom_splitter.orientation() == wanted:
+            return
+        self.bottom_splitter.setOrientation(wanted)
+        if vertical:
+            self.media_pool.setMinimumWidth(0)
+            self.media_pool.setMaximumHeight(D.POOL_MIN_W)
+            self.bottom_splitter.setSizes([D.POOL_MIN_W, 260])
+        else:
+            self.media_pool.setMinimumWidth(D.POOL_MIN_W)
+            self.media_pool.setMaximumHeight(16777215)
+            self.bottom_splitter.setSizes([D.POOL_DEFAULT_W, 640])
 
     def set_gpu_available(self, available: bool, gpu_name: str = '',
                           gpu_type: str = ''):
@@ -2001,6 +2016,23 @@ class EditPage(QWidget):
     @_play_armed.setter
     def _play_armed(self, value: bool):
         self._play_ctrl.armed = bool(value)
+
+    def keyPressEvent(self, event):
+        """空格播放 / 暂停（通过事件冒泡，不抢走控件的空格键）。
+
+        复选框 / 按钮 / 输入框等聚焦时会自行消费 Space，事件不会冒泡到这里；
+        焦点在预览画面、时间轴或页面其它不处理空格的控件上时触发播放切换。
+        """
+        modifiers = event.modifiers()
+        if (event.key() == Qt.Key.Key_Space
+                and not (modifiers & (
+                    Qt.KeyboardModifier.ControlModifier
+                    | Qt.KeyboardModifier.AltModifier
+                    | Qt.KeyboardModifier.MetaModifier))):
+            self._toggle_play()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def _toggle_play(self):
         return self._play_ctrl.toggle_play()

@@ -3,9 +3,9 @@
 """抓自定义背景（壁纸 + 玻璃表面）的截图，生成 README 用的
 ``docs/screenshots/gui-background.png`` 与其变体。
 
-README 里「自定义背景」那张图由本脚本生成。需要真实桌面会话（真实 Windows
-字体渲染中文；offscreen 会出 tofu 方块），窗口设 ``WA_DontShowOnScreen`` 后
-直接 ``grab()``，不会闪现也不会抢焦点。
+脚本只依赖当前桌面会话的原生平台插件（不强制 ``QT_QPA_PLATFORM``）；
+需要真实桌面会话（真实 Windows 字体渲染中文；offscreen 会出 tofu 方块），窗口设
+``WA_DontShowOnScreen`` 后直接 ``grab()``，不会闪现也不会抢焦点。
 
 用法::
 
@@ -21,12 +21,10 @@ README 里「自定义背景」那张图由本脚本生成。需要真实桌面�
 ``MainWindow``，否则会把本机历史 / 日志写进仓库根。
 """
 import argparse
-import os
 import sys
 import time
 from pathlib import Path
 
-os.environ.setdefault('QT_QPA_PLATFORM', 'windows')
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 

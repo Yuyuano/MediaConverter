@@ -179,6 +179,10 @@ def build_proxy_command(ffmpeg_path, source, output, *,
         '-threads', str(_thread_count(threads)),
         '-progress', 'pipe:1',
         '-nostats',
+        # worker 先写 ``.<key>.mp4.<随机>.part`` 临时文件再原子发布；FFmpeg 按
+        # 扩展名推断容器会因 ``.part`` 报“Unable to choose an output format”，
+        # 必须显式指定 mp4 muxer（输出代理固定为 MP4）。
+        '-f', 'mp4',
         str(output),
     ])
     return command

@@ -1307,6 +1307,8 @@ class TestDevScriptsReview(unittest.TestCase):
         self.assertIn('--out', source)
         self.assertIn("'tmp' / 'inspect' / 'data'", source,
                       '构造 MainWindow 前必须把数据根隔离到 tmp/inspect/data')
+        self.assertNotIn("QT_QPA_PLATFORM', 'windows'", source,
+                         '不得把跨平台截图脚本强制到 Windows 平台插件')
         for forbidden in ('C:\\Users', 'C:/Users', 'Desktop', 'angel-beats'):
             self.assertNotIn(forbidden, source, f'不得写死个人路径: {forbidden}')
 

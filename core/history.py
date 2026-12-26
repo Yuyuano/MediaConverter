@@ -4,7 +4,7 @@ import logging
 from contextlib import contextmanager
 from dataclasses import asdict
 from datetime import datetime
-from typing import Optional, List, Dict
+from typing import Any, Optional, List, Dict, cast
 
 from .atomic import MAX_JSON_FILE_BYTES, atomic_write_text, file_lock, read_json_limited
 from .options import ConvertOptions
@@ -38,7 +38,7 @@ class HistoryManager:
     @staticmethod
     def _clamp_limit(limit: object) -> int:
         try:
-            value = int(limit)  # type: ignore[arg-type]
+            value = int(cast(Any, limit))
         except (TypeError, ValueError):
             return MAX_HISTORY_RECORDS
         return max(1, min(MAX_HISTORY_FILE_RECORDS, value))

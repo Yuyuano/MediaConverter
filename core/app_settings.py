@@ -32,7 +32,7 @@ import os
 import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Optional
+from typing import Any, Dict, Optional, cast
 
 from core import paths
 from core.atomic import atomic_write_text, file_lock, read_json_limited
@@ -85,7 +85,7 @@ def _as_text(value: object, default: str = '') -> str:
 
 def _as_history_limit(value: object, default: int = DEFAULT_HISTORY_LIMIT) -> int:
     try:
-        number = int(value)
+        number = int(cast(Any, value))
     except (TypeError, ValueError):
         return default
     return max(MIN_HISTORY_LIMIT, min(MAX_HISTORY_LIMIT, number))
@@ -93,7 +93,7 @@ def _as_history_limit(value: object, default: int = DEFAULT_HISTORY_LIMIT) -> in
 
 def _as_clamped_int(value: object, default: int, low: int, high: int) -> int:
     try:
-        number = int(value)
+        number = int(cast(Any, value))
     except (TypeError, ValueError):
         return default
     return max(low, min(high, number))

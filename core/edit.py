@@ -22,7 +22,7 @@ from typing import List, Optional, Tuple
 
 from .options import ConvertOptions
 from .command_builder import build_filter_chain
-from .sequence import _to_pixels, _to_rate, _to_seconds
+from .sequence import _to_pixels, _to_rate
 
 #: 选区最短时长（秒）。小于一帧的选区没有意义，UI 层作钳制用。
 MIN_CLIP_SECONDS = 0.05
@@ -190,7 +190,9 @@ def _fit_preview(width: Optional[int], height: Optional[int],
                 max(_MIN_PREVIEW_EDGE, int(round(height * scale))))
     if width:
         return max(_MIN_PREVIEW_EDGE, min(int(width), max_width)), None
-    return None, max(_MIN_PREVIEW_EDGE, min(int(height), max_height))
+    if height:
+        return None, max(_MIN_PREVIEW_EDGE, min(int(height), max_height))
+    return None, None
 
 
 @dataclass
@@ -250,7 +252,7 @@ class EditModel:
         ``_deferred_problems``：``validate()`` 在对应字段未被后续改成其它值时会把
         它们作为问题返回（字段被修正后自动失效），这样既完成清洗又保留校验语义。
         """
-        deferred = []
+        deferred: List[Tuple[str, object, str]] = []
 
         raw_start = self.start
         self.start = _to_seconds(raw_start)
@@ -396,6 +398,7 @@ class EditModel:
                 problems.append('帧率必须大于 0')
 
         raw_speed = self.speed
+        speed_value: Optional[float] = 1.0
         if raw_speed is None:
             speed_value = 1.0
         elif raw_speed == 0:
@@ -480,9 +483,8 @@ class EditModel:
         if raw_speed is None or raw_speed == 0:
             speed_value = 1.0
         else:
-            speed_value = _optional_number(raw_speed)
-            if speed_value is None:
-                speed_value = 1.0
+            parsed_speed = _optional_number(raw_speed)
+            speed_value = 1.0 if parsed_speed is None else parsed_speed
         speed = min(SPEED_RANGE[1], max(SPEED_RANGE[0], speed_value))
         denoise = _text(self.denoise)
         denoise = denoise if denoise in DENOISE_MODES else ''
@@ -593,7 +595,7 @@ class EditModel:
                 超大的滤镜链
 
         Returns:
-            str: 形如 ``crop=800:600:100:50,transpose=1,scale=1280:-1``；
+            str: 形如 ``crop=800:600:100:50,transpose=1,scale=1280:-2``；
                 无滤镜时返回空串
         """
         model = self.normalized()

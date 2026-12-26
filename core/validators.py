@@ -65,13 +65,12 @@ def validate_extra_args(extra_args: Optional[List[str]]) -> List[str]:
             continue
         if arg in SAFE_FFMPEG_FLAGS:
             value = extra_args[index + 1] if index + 1 < total else None
-            valid_value = (
+            if (
                 isinstance(value, str)
                 and bool(value.strip())
                 and not value.startswith('-')
                 and not _EXTRA_ARG_DENY_RE.search(value)
-            )
-            if valid_value:
+            ):
                 safe_args.extend([arg, value])
                 index += 2
             else:

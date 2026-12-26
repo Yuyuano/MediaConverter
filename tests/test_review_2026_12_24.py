@@ -6,11 +6,11 @@
 - **P0 空输出覆盖**：FFmpeg rc==0 但只写容器头时必须判失败，不得覆盖既有成品；
 - **core**：`ffmpeg.sha256` 解码异常、`_as_float` 溢出、`scale=-2` 偶数尺寸、
   VAAPI `-vaapi_device` 注入、`run_command` 拒绝路径不一致、probe 顶层非 dict、
-  Windows 保留名仅 Windows 生效、`file_lock` 超时预算、`split_segments` 不返回残留、
-  `stream_copy` 容器白名单、`speed=0` 报错、`prune_lru` mtime 复核；
-- **仓库**：`pack_release` 排除运行时残留、`.gitignore` 收窄备份规则与补齐产物；
+  Windows 保留名跨平台拒绝、`file_lock` 总等待预算、`split_segments` 不返回残留、
+  `stream_copy` 容器/编码兼容、`speed=0` 报错、`prune_lru` mtime 复核；
+- **仓库**：`pack_release` 排除运行时残留（zip 与 tar.gz）、`.gitignore` 收窄备份规则与补齐产物；
 - **UI/TUI**：TUI 进度条不溢出、窄终端侧栏收窄、Footer 隐藏低频键、
-  窗口最小宽度与断点一致。
+  最小窗口下剪辑页可用、窗口最小尺寸与断点自洽。
 
 全部为纯逻辑 / 静态断言，无需真实 FFmpeg 或网络。
 """
@@ -159,6 +159,18 @@ class TestRunCommandRejectsMismatch(unittest.TestCase):
             ok = conv.run_command(cmd, 'in.mp4', declared)
             self.assertFalse(ok)
 
+    def test_normalize_keeps_equals_filename_absolute(self):
+        cmd = ['/fake/ffmpeg', '-i', 'a=b.mp4', 'out.mp4']
+        norm = converter_mod.MediaConverter._normalize_command_paths(
+            cmd, '/tmp/out.mp4')
+        self.assertEqual(norm[2], os.path.abspath('a=b.mp4'))
+        self.assertEqual(norm[-1], '/tmp/out.mp4')
+        # lavfi 伪输入保持原样（不当成文件路径加绝对路径）
+        lavfi_cmd = ['/fake/ffmpeg', '-i', 'lavfi=testsrc=size=16x16', 'out.mp4']
+        lavfi = converter_mod.MediaConverter._normalize_command_paths(
+            lavfi_cmd, '/tmp/out.mp4')
+        self.assertEqual(lavfi[2], 'lavfi=testsrc=size=16x16')
+
 
 class TestProbeNonDictPayload(unittest.TestCase):
     """ffprobe 返回顶层非对象时必须返回空列表，而不是抛异常。"""
@@ -192,17 +204,44 @@ class TestReservedNamesCrossPlatform(unittest.TestCase):
             validators._has_reserved_segment('/home/u/videos/out.mp4'))
 
 
-class TestFileLockDeadlineAfterThreadLock(unittest.TestCase):
-    """deadline 必须在拿到线程锁之后计算，否则线程锁争用会误判超时。"""
+class TestFileLockTimeoutBudget(unittest.TestCase):
+    """timeout 是总等待预算：线程锁等待与 OS 锁等待共用同一 deadline。"""
 
-    def test_source_orders_deadline_after_acquire(self):
-        import inspect
+    class _Clock:
+        def __init__(self):
+            self.now = 100.0
+
+        def monotonic(self):
+            return self.now
+
+        def sleep(self, seconds):
+            self.now += max(0.0, float(seconds))
+
+    def test_thread_lock_wait_counted_in_total_timeout(self):
         import core.atomic as atomic_mod
-        src = inspect.getsource(atomic_mod.file_lock)
-        acquire_at = src.index('thread_lock.acquire')
-        deadline_at = src.index('deadline = time.monotonic()')
-        self.assertLess(acquire_at, deadline_at,
-                        'deadline 必须在 thread_lock.acquire 之后计算')
+        clock = self._Clock()
+
+        class _Lock:
+            def acquire(self, timeout=None):
+                # 模拟线程锁等掉 80% 预算后拿到
+                clock.now += float(timeout or 0.0) * 0.8
+                return True
+
+            def release(self):
+                pass
+
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.object(atomic_mod.time, 'monotonic', clock.monotonic), \
+                patch.object(atomic_mod.time, 'sleep', clock.sleep), \
+                patch.object(atomic_mod, '_inproc_lock_for',
+                             return_value=_Lock()), \
+                patch.object(atomic_mod, '_try_acquire_os_lock',
+                             side_effect=BlockingIOError('busy')):
+            with self.assertRaises(TimeoutError):
+                with atomic_mod.file_lock(Path(tmp) / 'x.json', timeout=1.0):
+                    pass
+        # 旧实现会在 OS 锁循环重新加满 1.0s（到 101.8）；总预算约束下不应超过 101.0
+        self.assertLessEqual(clock.now, 101.05)
 
 
 class TestSplitSegmentsNoStaleFiles(unittest.TestCase):
@@ -250,11 +289,16 @@ class TestSplitSegmentsNoStaleFiles(unittest.TestCase):
 
 
 class TestStreamCopyContainerWhitelist(unittest.TestCase):
-    """不支持的容器（gif/webm）开启流复制时必须拒绝，而不是让 FFmpeg 报封装错误。"""
+    """流复制容器：gif 一律拒绝；webm / flv 按源编码判断，合法组合必须放行。"""
 
-    def test_gif_stream_copy_rejected(self):
+    @staticmethod
+    def _converter():
         conv = converter_mod.MediaConverter()
         conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+        return conv
+
+    def test_gif_stream_copy_rejected(self):
+        conv = self._converter()
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'in.mp4'
             src.write_bytes(b'x')
@@ -263,13 +307,55 @@ class TestStreamCopyContainerWhitelist(unittest.TestCase):
             self.assertIsNone(cmd)
 
     def test_mp4_stream_copy_allowed(self):
-        conv = converter_mod.MediaConverter()
-        conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
+        conv = self._converter()
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / 'in.mp4'
             src.write_bytes(b'x')
             opts = ConvertOptions(stream_copy=True)
             cmd = conv.build_command(str(src), str(Path(tmp) / 'out.mp4'), opts)
+            self.assertIsNotNone(cmd)
+            self.assertIn('copy', cmd)
+
+    def test_webm_stream_copy_allowed_when_codec_compatible_or_unknown(self):
+        conv = self._converter()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'in.webm'
+            src.write_bytes(b'x')
+            out = str(Path(tmp) / 'out.webm')
+            opts = ConvertOptions(stream_copy=True)
+            # 无探测缓存（编码未知）时放行，保持旧行为
+            self.assertIsNotNone(conv.build_command(str(src), out, opts))
+            with patch.object(conv, 'get_cached_info',
+                              return_value={'codec_name': 'vp9',
+                                            'audio_codec': 'opus'}):
+                cmd = conv.build_command(str(src), out, opts)
+            self.assertIsNotNone(cmd)
+            self.assertIn('copy', cmd)
+
+    def test_webm_stream_copy_rejects_incompatible_source_codec(self):
+        conv = self._converter()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'in.mp4'
+            src.write_bytes(b'x')
+            with patch.object(conv, 'get_cached_info',
+                              return_value={'codec_name': 'h264',
+                                            'audio_codec': 'aac'}):
+                cmd = conv.build_command(
+                    str(src), str(Path(tmp) / 'out.webm'),
+                    ConvertOptions(stream_copy=True))
+            self.assertIsNone(cmd)
+
+    def test_flv_stream_copy_allowed_for_h264_aac(self):
+        conv = self._converter()
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / 'in.mp4'
+            src.write_bytes(b'x')
+            with patch.object(conv, 'get_cached_info',
+                              return_value={'codec_name': 'h264',
+                                            'audio_codec': 'aac'}):
+                cmd = conv.build_command(
+                    str(src), str(Path(tmp) / 'out.flv'),
+                    ConvertOptions(stream_copy=True))
             self.assertIsNotNone(cmd)
             self.assertIn('copy', cmd)
 
@@ -287,12 +373,24 @@ class TestEditSpeedZeroReported(unittest.TestCase):
 class TestPruneLruRechecksMtime(unittest.TestCase):
     """prune_lru 删除前必须复核 mtime，避免删掉刚被使用 / 刚发布的代理。"""
 
-    def test_source_rechecks_mtime(self):
-        import inspect
+    def test_changed_mtime_is_skipped(self):
         import core.proxy_cache as proxy_cache
-        src = inspect.getsource(proxy_cache.prune_lru)
-        self.assertIn('st_mtime', src)
-        self.assertIn('continue', src)
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            stale = directory / 'stale.mp4'
+            fresh = directory / 'fresh.mp4'
+            stale.write_bytes(b'a' * 10)
+            fresh.write_bytes(b'b' * 10)
+            entries = [
+                (stale, 10, stale.stat().st_mtime - 100.0),  # 快照过期（模拟刚被 touch）
+                (fresh, 10, fresh.stat().st_mtime),          # 未变，可淘汰
+            ]
+            with patch.object(proxy_cache, 'list_entries', return_value=entries), \
+                    patch.object(proxy_cache, 'proxy_dir', return_value=directory):
+                freed = proxy_cache.prune_lru(limit_bytes=10)
+            self.assertTrue(stale.exists(), 'mtime 已变的条目必须跳过')
+            self.assertFalse(fresh.exists(), 'mtime 未变的旧条目应被淘汰')
+            self.assertEqual(freed, 10)
 
 
 class TestTargetSizeUnchangedContract(unittest.TestCase):
@@ -327,6 +425,33 @@ class TestPackReleaseExcludesRuntimeData(unittest.TestCase):
             self.assertNotIn('converter.log', names)
             self.assertNotIn('.DS_Store', names)
 
+    def test_tar_gz_excludes_runtime_residue(self):
+        """tar.gz（Linux / macOS 便携包）同样不能打进 history / 日志等残留。"""
+        import tarfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            product = root / 'MediaConverter'
+            product.mkdir()
+            (product / 'app').write_bytes(b'bin')
+            (product / 'history').mkdir()
+            (product / 'history' / 'history.json').write_text('{}')
+            (product / 'tmp').mkdir()
+            (product / 'tmp' / 'cache.bin').write_bytes(b'x')
+            (product / 'converter.log').write_text('log')
+            (product / '.DS_Store').write_bytes(b'x')
+            out = root / 'out.tar.gz'
+            pack_release.make_tar_gz(product, out)
+            with tarfile.open(out) as archive:
+                names = set(archive.getnames())
+            self.assertIn('MediaConverter/app', names)
+            for leaked in ('MediaConverter/history',
+                           'MediaConverter/history/history.json',
+                           'MediaConverter/tmp',
+                           'MediaConverter/tmp/cache.bin',
+                           'MediaConverter/converter.log',
+                           'MediaConverter/.DS_Store'):
+                self.assertNotIn(leaked, names)
+
 
 class TestGitignoreHygiene(unittest.TestCase):
     """`.gitignore`：收窄备份规则、补齐产物忽略。"""
@@ -355,14 +480,16 @@ class TestGitignoreHygiene(unittest.TestCase):
 
 
 class TestDesignBreakpointsConsistent(unittest.TestCase):
-    """窗口最小宽度必须 ≥ 断点，保证「最小窗口」处于堆叠 + rail 状态。"""
+    """最小窗口必须处于 rail + 堆叠态，且断点本身自洽。"""
 
-    def test_min_width_at_least_breakpoints(self):
+    def test_min_width_triggers_stacked_rail_state(self):
         from gui import design as D
-        # 最小窗口宽度必须 ≥ 断点，保证「最小窗口」一定处于堆叠 + rail 状态
-        self.assertGreaterEqual(D.MIN_WIDTH, D.BP_STACK - 40)
+        # 最小窗口宽度必须小于两个断点，保证最小窗口一定处于堆叠 + rail 状态
+        self.assertLess(D.MIN_WIDTH, D.BP_STACK)
+        self.assertLess(D.MIN_WIDTH, D.BP_RAIL)
         self.assertGreaterEqual(D.BP_RAIL, D.BP_STACK)
-        self.assertGreater(D.BP_STACK_EDIT, 0)
+        self.assertGreater(D.EDIT_HORIZONTAL_MIN_W, 0)
+        self.assertGreaterEqual(D.MIN_HEIGHT, 720)
 
 
 class TestTuiCssProgressWidth(unittest.TestCase):

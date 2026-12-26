@@ -19,7 +19,7 @@ import logging
 from dataclasses import asdict, fields, is_dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple, cast
 
 from core import paths
 from core.atomic import (
@@ -68,7 +68,7 @@ def options_to_dict(options: object) -> Dict[str, object]:
     与历史记录一致：``None`` 与空串不下发，避免预设文件被无用键撑大。
     """
     if is_dataclass(options):
-        raw = asdict(options)
+        raw = asdict(cast(Any, options))
     elif isinstance(options, dict):
         raw = dict(options)
     else:

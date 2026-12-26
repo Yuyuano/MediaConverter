@@ -31,7 +31,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from . import platform_compat as pc
 from .atomic import atomic_write_text
@@ -482,9 +482,9 @@ def _terminate_process_tree(process) -> None:
         pass
 
 
-def _winget_launch_kwargs() -> Dict[str, object]:
+def _winget_launch_kwargs() -> Dict[str, Any]:
     """启动 winget 的 Popen 关键字：无窗口 + 新进程组（便于整棵树收尸）。"""
-    kwargs: Dict[str, object] = dict(pc.no_window_kwargs())
+    kwargs: Dict[str, Any] = dict(pc.no_window_kwargs())
     if pc.IS_WINDOWS:
         flags = int(kwargs.get('creationflags', 0) or 0)
         kwargs['creationflags'] = flags | int(
