@@ -62,7 +62,7 @@ python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 ```
 
 - 产物：`dist-release/installer/MediaConverter[-TUI]-v<版本>-<full|slim>-setup.exe`；非 Windows 直接提示并 `return 0`。
-- **Release 必须包含 setup.exe**：`release.yml` 找不到/装不上 Inno Setup 时直接让 job 失败（不再静默跳过），并断言 4 个 zip / 4 个 setup / 1 个 AppImage / 1 个 dmg / 3 个 tar.gz。CI 用 Chocolatey **固定版本** `choco install innosetup --version=6.7.1 --no-progress -y`（6.4.3 已不在源中）。
+- **Release 必须包含 setup.exe**：`release.yml` 找不到/装不上 Inno Setup 时直接让 job 失败（不再静默跳过），并按当前生效矩阵断言 4 个 zip / 4 个 setup / 2 个 tar.gz / 1 个 AppImage（macOS 发版暂停，无 dmg；以 `release.yml` 的 `require_count` 为准）。CI 用 Chocolatey **固定版本** `choco install innosetup --version=6.7.1 --no-progress -y`（6.4.3 已不在源中）。
 - `installer/common.iss` 集中维护发布者 / 网址 / 版权 / 许可页 / 图标 / 安装范围 / 快捷方式；四个变体各自独立 `AppId`（可并存）。新增 `[UninstallDelete] Type: filesandordirs; Name: "{app}\tmp"`：卸载清理运行期临时目录（`history/` 有意保留）。`tests/test_build_installer.py` 会校验 BOM、AppId 唯一性、`users-modify`、语言文件路径、卸载清理与可选签名等静态契约。
 - **可选代码签名（Windows）**：`build_installer.py` 的 `signing_iscc_args()` 读取 `WINDOWS_CERT_PFX` / `WINDOWS_CERT_PASSWORD`（+ 可选 `WINDOWS_SIGNTOOL` / `WINDOWS_TIMESTAMP_URL`），生成 Inno `/Smediaconverter=$q<signtool>$q sign /fd sha256 /f $q<pfx>$q /p $q<pw>$q /tr $q<url>$q /td sha256 $f` 与 `/DSIGNTOOL_NAME=mediaconverter`；`common.iss` 用 `#ifdef SIGNTOOL_NAME` → `SignTool=...`。证书缺失时清晰提示并照常出未签名包；密码在命令打印与 ISCC 失败输出中脱敏。`release.yml` 从 `WINDOWS_CERT_PFX_BASE64` 解码 PFX 到 `RUNNER_TEMP`、定位 signtool、用完删除；缺 secret 时记录并跳过。**真实签名仍需仓库 secrets + 证书**。
 - 硬约束：
@@ -79,11 +79,12 @@ python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 
 | job | 平台 | 内容 |
 |---|---|---|
-| `lint` | windows + ubuntu | `ruff check .` |
+| `lint` | windows + ubuntu | `ruff check .` + 生产路径 `--select F401,F841`（未使用导入 / 变量） |
 | `test` | windows + ubuntu + macos | 全量 unittest + `build.py --dry-run`；**失败时不再上传 `history/*.json` / `*.log`**（含本机绝对路径与媒体路径，改看 job 日志） |
 | `package` | windows + ubuntu + macos（仅 main push） | Windows onedir、Linux AppImage、macOS `.app` + dmg，产物存 7 天；**打包后真实执行产物冒烟**（`MC_GUI_SMOKE=1` / `MC_TUI_SMOKE=1`） |
 
 - `ci.yml` 顶层声明最小权限 `permissions: contents: read`（与 `release.yml` / `docs.yml` 一致；不申请写权限）。
+- CI 不运行 mypy：`pyproject.toml` 的 `[tool.mypy]` 仅用于本地可选类型检查（当前覆盖 `core`），门禁以 ruff + unittest 为准。
 - **依赖锁定**：CI 统一 `python -m pip install --require-hashes -r requirements.lock`（22 包 / 106 条哈希，覆盖三平台 wheel+sdist；`requirements.txt` / `requirements-dev.txt` 保留给本地开发）。升级 `requirements*.txt` 后用 `python scripts/gen_requirements_lock.py --prefer-installed` 重新生成锁文件并提交（`--check` 校验、`--verify` 预演安装）；删除所有裸 `pip install --upgrade pip`，避免工具漂移。
 - **锁文件离线门禁**：`ci.yml` 的 `lint` job 在安装依赖前运行 `python scripts/gen_requirements_lock.py --check-direct`（不联网、不调 pip：解析 `requirements-dev.txt` 含 `-r requirements.txt` 的直接 `name==version` pin，与 `requirements.lock` 逐包比对版本），同时 `tests/test_review_build.py::TestRequirementsLock` 在 `test` job 的三平台 unittest 里再跑同一校验与篡改样例。Dependabot 只改 `requirements*.txt` 不会更新 lock，只改声明的 PR 会直接失败；收到 PR 需本地执行 `--prefer-installed` 重新生成 `requirements.lock` 并提交。
 - 依赖安装与 `build.py` 白名单、AppImage 固定工具版本均见上；workflow 里的第三方 action 保持 40 位 SHA 钉版本。
@@ -104,7 +105,7 @@ python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 
 `.github/workflows/release.yml`（`v*` 标签 / 手动）：版本号用 `python -c` 读取 → 测试闸门 → build 矩阵（Windows 四件套 + Inno Setup；Linux tar.gz + AppImage）→ `release-assets` job 汇总并校验资产齐全（当前 **4 类**：4 zip / 4 setup.exe / 2 tar.gz / 1 AppImage）→ 用 `scripts/release_notes.py` 生成说明 → `gh release create/upload --clobber`。
 
-> **macOS 发版暂时停用**：GitHub 的 macOS runner 近期长期容量不足，测试闸门排队 15 分钟拿不到机器会被取消，连带整个发版失败。macOS 的打包 / 签名 / dmg 步骤仍在 workflow 里（`if: runner.os == 'macOS'`），恢复时需：① build 与 test 矩阵加回 `macos-latest`；② 资产断言改回 tar.gz 3 / dmg 1；③ 同步 README 的平台说明。
+> **macOS 发版暂时停用**：GitHub 的 macOS runner 近期长期容量不足，测试闸门排队 15 分钟拿不到机器会被取消，连带整个发版失败。macOS 的打包 / 签名 / dmg 步骤仍在 workflow 里（`if: runner.os == 'macOS'`），恢复时需：① build 与 test 矩阵加回 `macos-latest`；② 资产断言改回 tar.gz 3 / dmg 1；③ 同步本文件 setup 段的资产断言与 README 的平台说明。
 
 **`SHA256SUMS.txt` 硬断言**：汇总 job 在资产重命名之后生成校验文件，并逐个断言「每个 zip / setup.exe / tar.gz / AppImage / dmg 都能在文件里查到」。客户端校验是 fail-closed（拿不到校验值就拒绝安装），CI 漏传一条等于该变体的自动更新全部失效，所以这里必须 `::error::` 失败而不是告警。
 
@@ -131,4 +132,4 @@ CI 环境要点：
 1. 改 `core/constants.py` 的 `APP_VERSION` 与 `CHANGELOG.md`；
 2. 本地 `ruff check .` + 全量测试（跨平台以 CI 的 ubuntu / macos job 为准）；
 3. `git tag v<版本> && git push origin v<版本>` 触发 release 流水线；
-4. 在 Actions 页面核对三平台资产（zip / tar.gz / AppImage / dmg / setup.exe）。
+4. 在 Actions 页面核对当前生效平台的资产（zip / tar.gz / AppImage / setup.exe；恢复 macOS 后含 dmg）。

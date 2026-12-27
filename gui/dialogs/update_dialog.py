@@ -20,7 +20,6 @@ from PyQt6.QtWidgets import (
 )
 
 from core import updater
-from core.constants import APP_VERSION
 from gui import design as D
 from gui.widgets.card import Card
 from gui.workers.update_worker import UpdateCacheWorker, UpdateDownloadWorker, stop_worker

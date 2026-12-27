@@ -19,12 +19,9 @@ from PyQt6.QtCore import pyqtSignal, Qt
 from pathlib import Path
 
 from core import presets as preset_store
-from core.options import ConvertOptions, MAX_LOOKAHEAD, RATE_CONTROLS
+from core.options import ConvertOptions
 from core.validators import parse_size
 
-#: 码率控制的中文显示文案（取值与顺序来自 core.options.RATE_CONTROLS）。
-#: 标签表收敛到 gui.labels，避免与剪辑页 / 批量对话框各写一份。
-from gui.labels import RATE_CONTROL_LABELS as _RATE_CONTROL_LABELS
 from gui import design as D
 from gui.helpers import escape_rich_text
 from gui.widgets.responsive import ResponsiveRow
@@ -780,9 +777,11 @@ class ParamPanel(QWidget):
         try:
             target = preset_store.export_presets(Path(path))
         except OSError as exc:
-            QMessageBox.warning(self, "导出失败", f"无法导出预设：{exc}")
+            QMessageBox.warning(
+                self, "导出失败", escape_rich_text(f"无法导出预设：{exc}"))
             return
-        QMessageBox.information(self, "导出完成", f"已导出到：\n{target}")
+        QMessageBox.information(
+            self, "导出完成", escape_rich_text(f"已导出到：\n{target}"))
 
     # ═══════ 分辨率 ═══════
     def _on_res_btn(self, clicked):

@@ -38,7 +38,6 @@ from gui import design as D
 from gui.helpers import (
     escape_rich_text, format_command_preview, resolve_output_dir, unique_path,
 )
-from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader, field_label
 from gui.widgets.responsive import ResponsiveRow
 from gui.widgets.file_drop import FileDropWidget

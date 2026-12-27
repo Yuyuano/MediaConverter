@@ -1,5 +1,4 @@
 import os
-import json
 import math
 import re
 import time
@@ -1341,7 +1340,6 @@ class MediaConverter:
             segments_out.clear()
         process = None
         reader_thread = None
-        snapshot = None
         keep_output = False
         started = False
         temp_path: Optional[str] = None

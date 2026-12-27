@@ -320,6 +320,28 @@ class TestWinget(unittest.TestCase):
             self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget(timeout=1))
         process.kill.assert_called_once()
 
+    @patch('subprocess.Popen')
+    def test_install_launch_flags_come_from_platform_compat(self, mock_popen):
+        """F-009：winget 启动参数经 platform_compat helper，不在业务层拼 CREATE_*。"""
+        process = MagicMock()
+        process.stdout = iter(['done\n'])
+        process.wait.return_value = 0
+        mock_popen.return_value = process
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
+                patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200, create=True), \
+                patch.object(subprocess, 'DETACHED_PROCESS', 0x8, create=True), \
+                patch.object(ffmpeg_setup, 'winget_available', return_value=True), \
+                patch.object(ffmpeg_setup, 'winget_executable',
+                             return_value='C:/Users/Test/AppData/Local/Microsoft/WindowsApps/winget.exe'), \
+                patch.object(ffmpeg_setup, 'detect_ffmpeg',
+                             return_value={'path': 'C:/ffmpeg/bin/ffmpeg.exe'}):
+            ok = ffmpeg_setup.install_ffmpeg_via_winget()
+        self.assertTrue(ok)
+        flags = mock_popen.call_args.kwargs.get('creationflags', 0)
+        self.assertEqual(flags, 0x08000200)
+        self.assertFalse(flags & 0x8, 'winget 不能带 DETACHED_PROCESS')
+
     def test_install_without_winget(self):
         with patch.object(ffmpeg_setup, 'winget_available', return_value=False):
             self.assertFalse(ffmpeg_setup.install_ffmpeg_via_winget())

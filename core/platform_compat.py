@@ -245,6 +245,26 @@ def detached_kwargs() -> Dict[str, Any]:
     return {'start_new_session': True}
 
 
+def no_window_new_process_group_kwargs() -> Dict[str, Any]:
+    """
+    无窗口 + 独立进程组的子进程 Popen 关键字参数
+
+    Windows 用 ``CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP``（隐藏控制台
+    并便于按进程树收尸 / 独立于父进程存活）；POSIX 返回空字典。**不能带
+    ``DETACHED_PROCESS``**：PowerShell 更新器带它会静默退出（见
+    :func:`updater_launch_kwargs`）。
+
+    Returns:
+        Dict[str, Any]: Popen 关键字参数（非 Windows 为空字典）
+    """
+    if not IS_WINDOWS:
+        return {}
+    flags = 0
+    flags |= getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    flags |= getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
+    return {'creationflags': flags} if flags else {}
+
+
 def updater_launch_kwargs() -> Dict[str, Any]:
     """
     启动更新器（PowerShell）进程的 Popen 关键字参数
@@ -263,12 +283,7 @@ def updater_launch_kwargs() -> Dict[str, Any]:
     Returns:
         Dict[str, Any]: Popen 关键字参数（非 Windows 为空字典）
     """
-    if not IS_WINDOWS:
-        return {}
-    flags = 0
-    flags |= getattr(subprocess, 'CREATE_NO_WINDOW', 0)
-    flags |= getattr(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0)
-    return {'creationflags': flags} if flags else {}
+    return no_window_new_process_group_kwargs()
 
 
 def decode_console_output(data: bytes) -> str:

@@ -124,6 +124,21 @@ class SubprocessFlagsTest(unittest.TestCase):
         with patch.object(pc, 'IS_WINDOWS', False):
             self.assertEqual(pc.updater_launch_kwargs(), {})
 
+    def test_no_window_new_process_group_kwargs_on_windows(self):
+        """F-009：通用「无窗口 + 新进程组」helper 禁用 DETACHED_PROCESS。"""
+        with patch.object(pc, 'IS_WINDOWS', True), \
+                patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
+                patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200, create=True), \
+                patch.object(subprocess, 'DETACHED_PROCESS', 0x8, create=True):
+            kwargs = pc.no_window_new_process_group_kwargs()
+        self.assertEqual(kwargs, {'creationflags': 0x08000200})
+        self.assertFalse(kwargs['creationflags'] & 0x8,
+                         '不能带 DETACHED_PROCESS（会让 PowerShell 静默退出）')
+
+    def test_no_window_new_process_group_kwargs_on_posix(self):
+        with patch.object(pc, 'IS_WINDOWS', False):
+            self.assertEqual(pc.no_window_new_process_group_kwargs(), {})
+
     def test_decode_console_output(self):
         self.assertEqual(pc.decode_console_output(b'hello'), 'hello')
         self.assertEqual(pc.decode_console_output(b''), '')

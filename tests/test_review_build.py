@@ -246,6 +246,16 @@ class TestWorkflowHardening(unittest.TestCase):
         self.assertNotIn('gen_requirements_lock.py --check\n', self.ci)
         self.assertNotIn('gen_requirements_lock.py --verify', self.ci)
 
+    def test_ci_checks_production_unused_imports_and_vars(self):
+        """F-007：CI 对生产路径启用 F401/F841，阻止死导入/死变量回归（不含 tests/）。"""
+        command = (
+            'ruff check core gui tui scripts packaging main.py tui.py '
+            'build.py pack_release.py build_installer.py --select F401,F841 --no-cache'
+        )
+        self.assertIn(command, self.ci)
+        lint_job = self.ci.split('\n  test:\n', 1)[0]
+        self.assertIn(command, lint_job, 'F401/F841 检查必须在 lint job')
+
     def test_appimagetool_is_pinned_and_verified(self):
         for name, text in (('ci.yml', self.ci), ('release.yml', self.release)):
             with self.subTest(workflow=name):

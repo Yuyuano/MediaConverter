@@ -9,10 +9,9 @@ from PyQt6.QtWidgets import (
     QComboBox, QSpinBox, QGroupBox, QMessageBox, QProgressBar,
     QAbstractItemView, QCheckBox, QTextEdit, QLineEdit, QSizePolicy
 )
-from PyQt6.QtCore import Qt, pyqtSignal, QThread
+from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QDragEnterEvent, QDropEvent
 
-from core.options import MAX_LOOKAHEAD, RATE_CONTROLS, ConvertOptions
 from core.converter import MediaConverter
 from core.constants import ALL_MEDIA_EXTS, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS
 from core.validators import validate_output_dir

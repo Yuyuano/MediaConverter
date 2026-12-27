@@ -131,7 +131,7 @@ def image_to_png_bytes(image) -> bytes:
     Raises:
         RuntimeError: Qt 编码失败
     """
-    from PyQt6.QtCore import QBuffer, QByteArray, QIODevice
+    from PyQt6.QtCore import QBuffer, QIODevice
 
     buffer = QBuffer()
     buffer.open(QIODevice.OpenModeFlag.WriteOnly)

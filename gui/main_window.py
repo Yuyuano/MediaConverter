@@ -13,8 +13,7 @@ import threading
 from pathlib import Path
 
 from PyQt6.QtWidgets import (
-    QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
-    QStackedWidget, QMessageBox, QLabel, QApplication,
+    QMainWindow, QHBoxLayout, QStackedWidget, QMessageBox, QLabel, QApplication,
     QSystemTrayIcon, QMenu, QCheckBox,
 )
 from PyQt6.QtCore import Qt, QTimer

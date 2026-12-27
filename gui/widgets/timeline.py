@@ -347,7 +347,6 @@ class TimelineView(QGraphicsView):
         序列模式下把全局时间换算成当前选段的源内入/出点。
         """
         if self._clips and self._selected >= 0:
-            clip = self._clips[self._selected]
             offset = self._clip_global_start(self._selected)
             local_start = max(0.0, float(start) - offset)
             local_end = max(local_start + 0.01, float(end) - offset)

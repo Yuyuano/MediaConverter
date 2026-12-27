@@ -35,7 +35,6 @@ from core.app_settings import (
 from core.preview_pipeline import PreviewPipeline
 from gui import design as D
 from gui.helpers import escape_rich_text
-from gui.theme import get_theme
 from gui.widgets.card import Card, PageHeader, field_label
 from gui.widgets.responsive import FieldRow
 

@@ -9,8 +9,9 @@
 | `IS_WINDOWS` / `IS_MACOS` / `IS_LINUX`、`current_platform()` | 平台标志（测试用 `tests/platform_fixtures.py` patch） |
 | `EXE_SUFFIX` / `FFMPEG_EXE` / `FFPROBE_EXE` | `.exe` 后缀与可执行名，禁止手写 `ffmpeg.exe` |
 | `no_window_kwargs()` | `Popen(..., **pc.no_window_kwargs())`；Windows 加 `CREATE_NO_WINDOW`，POSIX 返回 `{}` |
+| `no_window_new_process_group_kwargs()` | 无窗口 + 独立进程组（winget 安装 / 更新器等）：Windows `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`，**禁用 `DETACHED_PROCESS`**；POSIX 返回 `{}` |
 | `detached_kwargs()` | 分离进程（仅打开文件管理器 / 外部程序）：Windows `DETACHED_PROCESS`，POSIX `start_new_session` |
-| `updater_launch_kwargs()` | 拉起更新器（PowerShell）：Windows `CREATE_NO_WINDOW \| CREATE_NEW_PROCESS_GROUP`，**禁用 `DETACHED_PROCESS`**（会启动即静默退出）；POSIX 返回 `{}` |
+| `updater_launch_kwargs()` | 拉起更新器（PowerShell）：复用 `no_window_new_process_group_kwargs()`（**禁用 `DETACHED_PROCESS`**，会启动即静默退出）；POSIX 返回 `{}` |
 | `open_path()` / `reveal_path()` | `os.startfile` / `open` / `xdg-open` / `explorer /select` |
 | `package_manager()` / `ffmpeg_install_command()` / `ffmpeg_install_hint(lang)` / `system_ffmpeg_dirs()` | 包管理器识别与 FFmpeg 安装指引 |
 | `auto_update_supported()` | 仅 Windows 支持应用内自动更新 |

@@ -299,6 +299,38 @@ class TestParamPanel(unittest.TestCase):
             self.assertEqual(panel.spin_crop_w.value(), 0)
             self.assertEqual(captured[0]['name'], '损坏预设')
 
+    def test_export_failure_message_escapes_rich_text(self):
+        """F-012：导出失败提示里的路径 / 异常必须转义，不能被 Qt 当富文本解析。"""
+        panel = self._panel('video')
+        bad = '/tmp/<b>bad</b>/<img src=x>.json'
+        with patch('gui.widgets.param_panel.QFileDialog.getSaveFileName',
+                   return_value=(bad, '')), \
+                patch.object(preset_store, 'export_presets', side_effect=OSError(bad)), \
+                patch('gui.widgets.param_panel.QMessageBox.warning') as warning:
+            panel._export_presets()
+        warning.assert_called_once()
+        message = warning.call_args.args[2]
+        self.assertIn('&lt;b&gt;bad&lt;/b&gt;', message)
+        self.assertIn('&lt;img src=x&gt;.json', message)
+        self.assertNotIn('<b>', message)
+        self.assertNotIn('<img', message)
+
+    def test_export_success_message_escapes_rich_text(self):
+        """F-012：导出完成提示里的目标路径同样必须转义。"""
+        panel = self._panel('video')
+        target = Path('/tmp/<b>out</b>/<img src=x>.json')
+        with patch('gui.widgets.param_panel.QFileDialog.getSaveFileName',
+                   return_value=(str(target), '')), \
+                patch.object(preset_store, 'export_presets', return_value=target), \
+                patch('gui.widgets.param_panel.QMessageBox.information') as info:
+            panel._export_presets()
+        info.assert_called_once()
+        message = info.call_args.args[2]
+        self.assertIn('&lt;b&gt;out', message)
+        self.assertIn('&lt;img src=x&gt;.json', message)
+        self.assertNotIn('<b>', message)
+        self.assertNotIn('<img', message)
+
 
 if __name__ == '__main__':
     unittest.main()

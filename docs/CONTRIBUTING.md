@@ -47,7 +47,7 @@ MediaConverter/
 ├── tests/                        # unittest（GUI 用例需 QT_QPA_PLATFORM=offscreen）
 ├── docs/agent-guides/            # platform / ffmpeg-and-gpu / build-and-release / testing / video-editing
 ├── .github/workflows/            # CI（ci.yml）、文档契约（docs.yml）、发布（release.yml）
-├── ruff.toml / pyproject.toml    # 静态检查与 mypy / coverage 配置
+├── ruff.toml / pyproject.toml    # ruff 配置 / 本地可选 mypy 与 coverage 配置
 ├── requirements.txt              # 运行期依赖（精确版本）
 └── requirements-dev.txt          # 开发期依赖（ruff / pyinstaller，精确版本）
 ```
@@ -62,10 +62,12 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 # Linux / macOS：
 # QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover tests -v
 
-# 静态检查（与 CI 同一配置）
+# 静态检查（ruff 配置与 CI 相同；CI 另对生产路径查 F401/F841）
 .venv\Scripts\ruff check .
 ```
 
+- 门禁以 `ruff check .` + 全量 `unittest` 为准；CI 的 `lint` job 还会对生产代码路径（`core gui tui scripts packaging main.py tui.py build.py pack_release.py build_installer.py`）追加 `--select F401,F841`（未使用导入 / 变量）检查（`tests/` 暂不纳入）。
+- `pyproject.toml` 的 `[tool.mypy]` 仅用于本地可选类型检查（当前 `files = ["core"]`），CI 不执行 mypy，依赖清单也不包含 mypy；它不是项目门禁。
 - 用例覆盖 `core/` 逻辑、GUI worker、TUI 分层/线程约束/布局回归（headless `App.run_test()`）、
   FFmpeg 探测与安装（mock，不真的调用 winget）、打包 / 发布命名与安装包构建参数。
 - 单跑某个模块：`.venv\Scripts\python -m unittest tests.test_param_panel -v`。
@@ -75,7 +77,7 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 
 ## 提交前检查清单
 
-1. `.venv\Scripts\ruff check .` 无输出；
+1. `.venv\Scripts\ruff check .` 无输出（CI 另查生产路径 F401/F841）；
 2. `QT_QPA_PLATFORM=offscreen` 下全量 `unittest discover tests` 全绿；
 3. 新增/修改的行为有对应用例（纯文档改动除外）；
 4. TUI 改动保持分层约束与 `t()` 成对，GUI 改动不引入内联样式与硬编码颜色；

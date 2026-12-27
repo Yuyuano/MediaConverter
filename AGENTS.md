@@ -17,7 +17,7 @@ MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与
 # 测试（改代码后必须跑；GUI 用例需要 offscreen）
 $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
 
-# 静态检查（与 CI 同一配置：语法错误 + 未定义名称）
+# 静态检查（ruff 基础规则：语法错误 + 未定义名称；CI 另查生产代码 F401/F841）
 .venv\Scripts\ruff check .
 
 # 打包（--ui gui|tui|both × --variant full|slim|both）

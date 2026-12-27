@@ -46,6 +46,7 @@ from gui.pages.edit_page import EditPage  # noqa: E402
 from gui.pages.settings_page import SettingsPage  # noqa: E402
 from gui.widgets.background import BackgroundHost, _max_wallpaper_size  # noqa: E402
 from gui.widgets.crop_overlay import CropOverlay  # noqa: E402
+from gui.widgets.history_table import HistoryTable  # noqa: E402
 from gui.widgets.progress_panel import ProgressPanel  # noqa: E402
 from gui.widgets.timeline import TimelineClip, TimelineView  # noqa: E402
 from gui.workers.edit_workers import KeyframeWorker  # noqa: E402
@@ -227,6 +228,24 @@ class TestPlainTextSafety(_GuiBase):
         box = box_cls.return_value
         box.setTextFormat.assert_called_once_with(Qt.TextFormat.PlainText)
         page.cleanup()
+
+    def test_history_table_tooltip_escapes_rich_text(self):
+        """F-012：历史文件路径（用户可控）放进 tooltip 前必须转义。"""
+        history = MagicMock()
+        history.get_recent.return_value = [{
+            'time': '2026-12-27 10:00:00',
+            'file': '/tmp/<b>clip</b><img src=x>.mp4',
+            'format': 'mp4',
+            'output': '/tmp/out.mp4',
+        }]
+        with patch('gui.widgets.history_table.get_theme', return_value=None):
+            table = HistoryTable(history)
+            self.addCleanup(table.deleteLater)
+            tip = table.table.item(0, 1).toolTip()
+        self.assertIn('&lt;b&gt;clip&lt;/b&gt;', tip)
+        self.assertIn('&lt;img src=x&gt;.mp4', tip)
+        self.assertNotIn('<b>', tip)
+        self.assertNotIn('<img', tip)
 
     def test_output_preview_label_is_plain_text(self):
         converter = _ConvertConverter()

@@ -9,7 +9,6 @@
 超时 / 失败诊断 / 半成品清理与普通转换完全一致。
 """
 import logging
-import os
 from pathlib import Path
 
 from PyQt6.QtCore import pyqtSignal

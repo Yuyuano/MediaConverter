@@ -177,7 +177,7 @@ class HistoryTable(QWidget):
             self.table.setItem(row, 0, QTableWidgetItem(rec.get('time', '')))
             name = Path(rec.get('file', '')).name
             item = QTableWidgetItem(name)
-            item.setToolTip(rec.get('file', ''))
+            item.setToolTip(escape_rich_text(rec.get('file', '')))
             self.table.setItem(row, 1, item)
             fmt_item = QTableWidgetItem(rec.get('format', '').upper())
             fmt_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)

@@ -6,11 +6,13 @@
 # 全量（GUI 用例需要 offscreen）
 $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
 
-# 静态检查（CI 同一配置）
+# 静态检查（ruff 基础规则；CI 另对生产路径查 F401/F841）
 .venv\Scripts\ruff check .
 ```
 
 改完代码必须跑「ruff + 全量测试」；**跨平台正确性以 CI 的 ubuntu / macos job 为唯一权威**（本机不再有 POSIX 模拟层，见文末说明）。
+
+`pyproject.toml` 的 `[tool.mypy]` 仅用于本地可选类型检查（当前 `files = ["core"]`），CI 不执行 mypy；项目门禁以 `ruff` + 全量 `unittest` 为准（`ruff` 在 CI 的 `lint` job 中另对生产代码路径启用 `F401/F841`）。
 
 ## 用例布局
 
