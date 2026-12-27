@@ -5,7 +5,7 @@ import unittest
 import subprocess
 from pathlib import Path
 from queue import Empty
-from unittest.mock import patch, MagicMock, PropertyMock
+from unittest.mock import patch, MagicMock
 
 sys.path.insert(0, str(Path(__file__).parent))
 

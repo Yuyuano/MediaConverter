@@ -16,7 +16,7 @@ python -m venv .venv
 
 # 3) 装依赖（Windows 用 .venv\Scripts\...，Linux / macOS 用 .venv/bin/...）
 .venv\Scripts\pip install -r requirements.txt        # 仅运行 GUI / TUI
-.venv\Scripts\pip install -r requirements-dev.txt    # 加 ruff + pyinstaller（开发/打包用）
+.venv\Scripts\pip install -r requirements-dev.txt    # 加 ruff + mypy + pyinstaller（开发/打包用）
 ```
 
 - **直接跑**：`.venv\Scripts\python main.py`（GUI）/ `.venv\Scripts\python tui.py`（TUI）。
@@ -47,9 +47,9 @@ MediaConverter/
 ├── tests/                        # unittest（GUI 用例需 QT_QPA_PLATFORM=offscreen）
 ├── docs/agent-guides/            # platform / ffmpeg-and-gpu / build-and-release / testing / video-editing
 ├── .github/workflows/            # CI（ci.yml）、文档契约（docs.yml）、发布（release.yml）
-├── ruff.toml / pyproject.toml    # ruff 配置 / 本地可选 mypy 与 coverage 配置
+├── ruff.toml / pyproject.toml    # ruff 配置 / mypy（core + scripts 纯脚本）与 coverage 配置
 ├── requirements.txt              # 运行期依赖（精确版本）
-└── requirements-dev.txt          # 开发期依赖（ruff / pyinstaller，精确版本）
+└── requirements-dev.txt          # 开发期依赖（ruff / mypy / pyinstaller，精确版本）
 ```
 
 > 各模块的文件清单与职责以 `core/Agent.md`、`gui/Agent.md`、`tui/Agent.md` 为准，**不要在本文件重复维护**（容易漂移）。
@@ -62,12 +62,12 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 # Linux / macOS：
 # QT_QPA_PLATFORM=offscreen .venv/bin/python -m unittest discover tests -v
 
-# 静态检查（ruff 配置与 CI 相同；CI 另对生产路径查 F401/F841）
+# 静态检查（ruff 配置与 CI 相同，全仓含未使用导入/变量；mypy 检查 core + scripts 纯脚本）
 .venv\Scripts\ruff check .
+.venv\Scripts\python -m mypy
 ```
 
-- 门禁以 `ruff check .` + 全量 `unittest` 为准；CI 的 `lint` job 还会对生产代码路径（`core gui tui scripts packaging main.py tui.py build.py pack_release.py build_installer.py`）追加 `--select F401,F841`（未使用导入 / 变量）检查（`tests/` 暂不纳入）。
-- `pyproject.toml` 的 `[tool.mypy]` 仅用于本地可选类型检查（当前 `files = ["core"]`），CI 不执行 mypy，依赖清单也不包含 mypy；它不是项目门禁。
+- 门禁以 `ruff check .` + `python -m mypy` + 全量 `unittest` 为准。`ruff.toml` 的规则集（E9/F63/F7/F82/F401/F841）全仓生效（含 `tests/`）；`mypy` 当前覆盖 `core/` 与 `scripts/` 的 6 个纯脚本（`gen_requirements_lock.py` / `release_notes.py` / `fetch_libmpv.py` / `mpv_smoke.py` / `verify_release.py` / `e2e_smoke.py`），`gui/`、`tui/`、入口脚本与 `build.py` 存量尚未纳入。CI 的 `lint` job 与 `release.yml` 的测试闸门都会运行 `python -m mypy`。
 - 用例覆盖 `core/` 逻辑、GUI worker、TUI 分层/线程约束/布局回归（headless `App.run_test()`）、
   FFmpeg 探测与安装（mock，不真的调用 winget）、打包 / 发布命名与安装包构建参数。
 - 单跑某个模块：`.venv\Scripts\python -m unittest tests.test_param_panel -v`。
@@ -77,7 +77,7 @@ $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover test
 
 ## 提交前检查清单
 
-1. `.venv\Scripts\ruff check .` 无输出（CI 另查生产路径 F401/F841）；
+1. `.venv\Scripts\ruff check .` 无输出、`.venv\Scripts\python -m mypy` 无错误；
 2. `QT_QPA_PLATFORM=offscreen` 下全量 `unittest discover tests` 全绿；
 3. 新增/修改的行为有对应用例（纯文档改动除外）；
 4. TUI 改动保持分层约束与 `t()` 成对，GUI 改动不引入内联样式与硬编码颜色；

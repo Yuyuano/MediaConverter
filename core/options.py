@@ -43,7 +43,11 @@ RATE_CONTROLS: Tuple[str, ...] = ('vbr', 'cbr', 'cq', 'cqp')
 #: lookahead 帧数上限（UI 的 SpinBox / 输入框校验都取这个值）
 MAX_LOOKAHEAD = 250
 
+#: 合法旋转角度（度）。编辑模型与预设校验共用这份唯一定义。
+ROTATIONS: Tuple[int, ...] = (0, 90, 180, 270)
+
 _VALID_RATE_CONTROLS = frozenset(RATE_CONTROLS)
+_VALID_ROTATIONS = frozenset(ROTATIONS)
 
 # AV1 / H.265 的 lookahead 深度可配范围较宽，统一限制在 0-MAX_LOOKAHEAD 之间
 
@@ -229,7 +233,6 @@ _BOOL_FIELDS = frozenset({
     'use_gpu', 'stream_copy', 'remove_audio', 'flip_h', 'flip_v',
 })
 _STR_FIELDS = frozenset({'output_dir', 'replace_audio_file'})
-_ROTATIONS = frozenset({0, 90, 180, 270})
 
 
 def sanitize_option_value(name: str, value: object) -> object:
@@ -280,5 +283,5 @@ def sanitize_option_value(name: str, value: object) -> object:
         if number is None or not number.is_integer():
             return None
         rotate = int(number)
-        return rotate if rotate in _ROTATIONS else None
+        return rotate if rotate in _VALID_ROTATIONS else None
     return None

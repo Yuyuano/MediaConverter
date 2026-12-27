@@ -1344,6 +1344,7 @@ class MediaConverter:
         started = False
         temp_path: Optional[str] = None
         segment_info: Optional[dict] = None
+        promoted_segments: List[str] = []
         on_log, on_progress, on_progress_pct, on_eta = self._snapshot_callbacks()
 
         def emit_log(level: str, message: str) -> None:
@@ -1576,8 +1577,7 @@ class MediaConverter:
                             list(tail_lines) + ['No segment output files were created'],
                             False, failure_sink=failure_sink, on_log=emit_log)
                         return False
-                    if segments_out is not None:
-                        segments_out.extend(promoted)
+                    promoted_segments = promoted
                     self._remove_temp_segments(segment_info)
                 try:
                     size = os.path.getsize(output_file) / 1024 / 1024
@@ -1601,6 +1601,8 @@ class MediaConverter:
                 keep_output = True
                 if add_to_history:
                     self._record_history(exec_input, output_ext, opts, output_file)
+                if segments_out is not None:
+                    segments_out.extend(promoted_segments)
                 return True
 
             # P2 #9：returncode 为 None（无法确认退出状态）一律按失败处理，

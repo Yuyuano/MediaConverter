@@ -40,7 +40,7 @@ from textual.widgets import (  # noqa: E402
 )
 from textual.widgets._select import InvalidSelectValueError  # noqa: E402
 
-from core import export_plan, paths as app_paths, presets as preset_store  # noqa: E402
+from core import export_plan, paths as app_paths  # noqa: E402
 from core import platform_compat as pc  # noqa: E402
 from core import sprites, updater  # noqa: E402
 from core.constants import APP_VERSION  # noqa: E402
@@ -63,7 +63,6 @@ from tests.fakes import (  # noqa: E402
     close_screens,
     restore_screen_state,
     settle,
-    snapshot_screen_state,
     wait_until,
 )
 

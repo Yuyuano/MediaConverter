@@ -1,5 +1,4 @@
 import unittest
-import threading
 from unittest.mock import MagicMock
 
 from core.queue import ConversionQueue, ConversionTask
@@ -34,6 +33,7 @@ class TestConversionQueue(unittest.TestCase):
         q = ConversionQueue(self.converter)
         for i in range(5):
             tid = q.add_task(f"in_{i}.mp4", f"out_{i}.mp4", ConvertOptions())
+            self.assertEqual(tid, i + 1)
         self.assertEqual(len(q.tasks), 5)
 
     def test_reset(self):

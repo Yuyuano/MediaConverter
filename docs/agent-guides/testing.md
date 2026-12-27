@@ -6,13 +6,14 @@
 # 全量（GUI 用例需要 offscreen）
 $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
 
-# 静态检查（ruff 基础规则；CI 另对生产路径查 F401/F841）
+# 静态检查（ruff 全仓含未使用导入/变量；mypy 检查 core + scripts 纯脚本）
 .venv\Scripts\ruff check .
+.venv\Scripts\python -m mypy
 ```
 
-改完代码必须跑「ruff + 全量测试」；**跨平台正确性以 CI 的 ubuntu / macos job 为唯一权威**（本机不再有 POSIX 模拟层，见文末说明）。
+改完代码必须跑「ruff + mypy + 全量测试」；**跨平台正确性以 CI 的 ubuntu / macos job 为唯一权威**（本机不再有 POSIX 模拟层，见文末说明）。
 
-`pyproject.toml` 的 `[tool.mypy]` 仅用于本地可选类型检查（当前 `files = ["core"]`），CI 不执行 mypy；项目门禁以 `ruff` + 全量 `unittest` 为准（`ruff` 在 CI 的 `lint` job 中另对生产代码路径启用 `F401/F841`）。
+`ruff.toml` 的 `select = ["E9","F63","F7","F82","F401","F841"]` 在本地与 CI 全仓生效（含 `tests/`）；`pyproject.toml` 的 `[tool.mypy]` 覆盖 `core/` 与 `scripts/` 的 6 个纯脚本（`gen_requirements_lock.py` / `release_notes.py` / `fetch_libmpv.py` / `mpv_smoke.py` / `verify_release.py` / `e2e_smoke.py`），由 CI 的 `lint` job 与 `release.yml` 的测试闸门执行；`gui/`、`tui/`、入口脚本与 `build.py` 存量尚未纳入。
 
 ## 用例布局
 
@@ -168,7 +169,7 @@ TUI 侧（`test_tui_app.py` / `test_tui_update.py`）的公共测试基础设施
 - 回退预案：若 CI 上出现 flake，最小回退是保留 `FakeConverter` + `wait_until`/`settle`，
   把 `_app()` 改回逐用例 `run_test()`（回到约 2.4s/用例），不需要改任何断言。
 
-**耗时预算**：全量 `unittest discover tests` 当前 **约 2530 个用例**（本次修复后 2533），Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
+**耗时预算**：全量 `unittest discover tests` 当前 **2576 个用例**，Windows 本机约 1.5–3 分钟（GUI offscreen 用例占大头）；明显超过此范围先看是不是有人又在 TUI 用例里逐用例新建 App、加固定睡眠，或 GUI 用例没 mock 掉真实子进程 / 线程。
 
 ## 跨平台验证（已删除 POSIX 模拟层）
 

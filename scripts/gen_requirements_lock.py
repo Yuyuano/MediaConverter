@@ -29,7 +29,7 @@ PyPI 上游被投毒或依赖漂移时，CI 会无感知地把未经校验的代
     # 只校验仓库里的 requirements.lock 是否与当前解析结果一致（不写文件；需网络）
     python scripts/gen_requirements_lock.py --check
 
-    # 离线校验：requirements 直接依赖 pin 是否都已在锁文件里且版本一致（不联网、不调 pip）
+    # 离线校验：requirements 直接依赖 pin 是否都已在锁文件里且版本/清单一致（不联网、不调 pip）
     python scripts/gen_requirements_lock.py --check-direct
 
     # 生成后再用 pip --require-hashes 预演安装（校验锁文件结构；需网络）
@@ -37,6 +37,8 @@ PyPI 上游被投毒或依赖漂移时，CI 会无感知地把未经校验的代
 
 维护约定：
 - 升级 ``requirements.txt`` / ``requirements-dev.txt`` 后必须重新生成本文件并提交；
+- 锁文件头部写入确定性的直接依赖清单注释（``# 直接依赖清单（--check-direct 校验）:``），
+  ``--check-direct`` 同时比对直接 pin 版本与清单集合，覆盖「新增 / 升级 / 删除直接依赖」三种漂移；
 - CI 在安装依赖前运行 ``--check-direct`` 离线门禁，并跑 ``tests/test_review_build.py``
   的离线一致性用例 —— Dependabot 只改 requirements*.txt 而不更新 lock 会直接失败；
 - CI 用 ``python -m pip install --require-hashes -r requirements.lock`` 安装；
@@ -68,10 +70,11 @@ HTTP_TIMEOUT_SECONDS = 90
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _REQ_NAME = re.compile(r'^\s*([A-Za-z0-9][A-Za-z0-9._-]*)')
 _PIN_LINE = re.compile(
-    r'^([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)(?:\s*;.*)?$')
+    r'^([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)(?:\s*;\s*(.*))?$')
 _LOCK_LINE = re.compile(
     r'^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)(?:\s*;\s*(.*))?$')
 _MARKER_QUOTES = str.maketrans({"'": '"'})
+DIRECT_MANIFEST_PREFIX = '# 直接依赖清单（--check-direct 校验）: '
 
 
 class LockError(RuntimeError):
@@ -133,9 +136,14 @@ def collect_direct_requirements(requirements_file: Path, seen: Optional[Set[Path
     return entries
 
 
-def collect_direct_pins(requirements_file: Path,
-                        seen: Optional[Set[Path]] = None) -> List[Tuple[str, str]]:
-    """收集 requirements 文件（含 ``-r`` 递归）里直接依赖的 ``name==version`` 精确 pin。
+def _normalize_marker(marker: str) -> str:
+    """规范化环境标记（压缩空白、单引号转双引号），供清单比对稳定。"""
+    return ' '.join(marker.split()).translate(_MARKER_QUOTES)
+
+
+def collect_direct_pin_entries(requirements_file: Path,
+                               seen: Optional[Set[Path]] = None) -> List[Tuple[str, str, str]]:
+    """收集 requirements 文件（含 ``-r`` 递归）里的直接依赖 ``(包名, 版本, 环境标记)``。
 
     Raises:
         LockError: 直接依赖没有使用 ``==`` 精确版本（无法与锁文件逐版本比对）
@@ -145,14 +153,14 @@ def collect_direct_pins(requirements_file: Path,
     if path in seen or not path.is_file():
         return []
     seen.add(path)
-    pins: List[Tuple[str, str]] = []
+    pins: List[Tuple[str, str, str]] = []
     for raw in path.read_text(encoding='utf-8').splitlines():
         text = raw.split('#', 1)[0].strip()
         if not text:
             continue
         if text.startswith(('-r ', '--requirement ')):
             nested = text.split(maxsplit=1)[1].strip()
-            pins.extend(collect_direct_pins(path.parent / nested, seen))
+            pins.extend(collect_direct_pin_entries(path.parent / nested, seen))
             continue
         if text.startswith('-'):
             continue
@@ -160,8 +168,52 @@ def collect_direct_pins(requirements_file: Path,
         if not match:
             raise LockError(
                 f'{path.name} 的直接依赖必须使用 name==version 精确 pin: {text}')
-        pins.append((match.group(1), match.group(2)))
+        pins.append((match.group(1), match.group(2),
+                     _normalize_marker(match.group(3) or '')))
     return pins
+
+
+def collect_direct_pins(requirements_file: Path,
+                        seen: Optional[Set[Path]] = None) -> List[Tuple[str, str]]:
+    """收集 requirements 文件（含 ``-r`` 递归）里的直接依赖 ``name==version`` pin。"""
+    return [(name, version) for name, version, _marker
+            in collect_direct_pin_entries(requirements_file, seen)]
+
+
+def format_direct_manifest(pins: Sequence[Tuple[str, str, str]]) -> str:
+    """把直接依赖 pin 序列化为确定性的 JSON 清单（写入锁文件头部注释）。"""
+    rows = sorted(
+        ((normalize_name(name), version, _normalize_marker(marker))
+         for name, version, marker in pins),
+        key=lambda row: (row[0], row[1], row[2]))
+    return json.dumps(rows, ensure_ascii=False, separators=(',', ':'))
+
+
+def parse_direct_manifest(lock_text: str) -> Optional[List[Tuple[str, str, str]]]:
+    """解析锁文件头部的直接依赖清单；旧格式锁文件没有该行时返回 ``None``。
+
+    Raises:
+        LockError: 清单行存在但 JSON / 条目结构损坏
+    """
+    for raw in lock_text.splitlines():
+        if not raw.startswith(DIRECT_MANIFEST_PREFIX):
+            continue
+        payload = raw[len(DIRECT_MANIFEST_PREFIX):].strip()
+        try:
+            data = json.loads(payload)
+        except ValueError as exc:
+            raise LockError(f'锁文件直接依赖清单损坏: {exc}') from exc
+        if not isinstance(data, list):
+            raise LockError('锁文件直接依赖清单格式无效')
+        records: List[Tuple[str, str, str]] = []
+        for item in data:
+            if (not isinstance(item, list) or len(item) != 3
+                    or not all(isinstance(part, str) for part in item)):
+                raise LockError('锁文件直接依赖清单条目格式无效')
+            name, version, marker = item
+            records.append((normalize_name(name), version, _normalize_marker(marker)))
+        return records
+    return None
 
 
 def parse_lock_entries(lock_text: str) -> Dict[str, Tuple[str, str]]:
@@ -195,27 +247,65 @@ def parse_lock_entries(lock_text: str) -> Dict[str, Tuple[str, str]]:
 
 
 def check_lock_matches_direct_pins(requirements_file: Path, lock_file: Path) -> None:
-    """离线校验锁文件包含每个直接依赖且版本与 requirements 精确 pin 一致。
+    """离线校验锁文件包含每个直接依赖且版本 / 直接依赖清单与 requirements 一致。
 
-    不联网、不调用 pip：Dependabot 改了 ``requirements*.txt`` 却没重新生成
-    ``requirements.lock`` 时立即失败，避免「CI 绿但实际装的还是旧版本」。
+    不联网、不调用 pip：Dependabot 改了 ``requirements*.txt``（升级、新增或删除
+    直接依赖）却没重新生成 ``requirements.lock`` 时立即失败，避免「CI 绿但实际
+    装的还是旧版本 / 已移除的包」。
 
     Raises:
-        LockError: 锁文件缺失 / 直接依赖未精确 pin / 直接依赖缺失或版本不一致
+        LockError: 锁文件缺失 / 缺少直接依赖清单 / 直接依赖未精确 pin /
+            直接依赖缺失、版本不一致或清单集合漂移
     """
     if not lock_file.is_file():
         raise LockError(f'锁文件不存在: {lock_file}')
-    pins = collect_direct_pins(requirements_file)
-    if not pins:
+    pin_entries = collect_direct_pin_entries(requirements_file)
+    if not pin_entries:
         raise LockError(f'未找到直接依赖: {requirements_file}')
-    entries = parse_lock_entries(lock_file.read_text(encoding='utf-8'))
+    lock_text = lock_file.read_text(encoding='utf-8')
+    entries = parse_lock_entries(lock_text)
+    manifest = parse_direct_manifest(lock_text)
+    if manifest is None:
+        raise LockError(
+            f'{lock_file.name} 缺少直接依赖清单（旧格式锁文件），请运行 '
+            'python scripts/gen_requirements_lock.py --prefer-installed '
+            '重新生成并提交')
     problems: List[str] = []
-    for name, version in pins:
-        entry = entries.get(normalize_name(name))
+    direct_by_name: Dict[str, Tuple[str, str, str]] = {}
+    for name, version, marker in pin_entries:
+        norm = normalize_name(name)
+        existing_pin = direct_by_name.get(norm)
+        if existing_pin is not None:
+            if existing_pin[1] != version or existing_pin[2] != marker:
+                problems.append(
+                    f'{name} 在 requirements 中出现冲突声明: '
+                    f'{existing_pin[1]} / {version}')
+            continue
+        direct_by_name[norm] = (name, version, marker)
+        entry = entries.get(norm)
         if entry is None:
             problems.append(f'{name}=={version} 未出现在 {lock_file.name}')
         elif entry[0] != version:
             problems.append(f'{name} 声明 {version}，{lock_file.name} 为 {entry[0]}')
+    manifest_by_name: Dict[str, Tuple[str, str]] = {}
+    for name, version, marker in manifest:
+        manifest_by_name[name] = (version, marker)
+    for norm, (name, version, marker) in direct_by_name.items():
+        recorded = manifest_by_name.get(norm)
+        if recorded is None:
+            problems.append(
+                f'{name}=={version} 未记录在 {lock_file.name} 的直接依赖清单中')
+            continue
+        if recorded[0] != version or recorded[1] != marker:
+            marker_text = f'; {marker}' if marker else ''
+            recorded_marker = f'; {recorded[1]}' if recorded[1] else ''
+            problems.append(
+                f'{name}=={version}{marker_text} 与 {lock_file.name} 直接依赖清单不一致'
+                f'（清单为 {recorded[0]}{recorded_marker}）')
+    for norm, (version, _marker) in manifest_by_name.items():
+        if norm not in direct_by_name:
+            problems.append(
+                f'{lock_file.name} 直接依赖清单仍包含已移除的 {norm}=={version}')
     if problems:
         raise LockError(
             'requirements 与锁文件不一致，请运行 '
@@ -462,15 +552,17 @@ def render_lock(requirements_file: Path, entries: Dict[str, Dict], markers: Dict
         pinned.append((norm_name, name, version, hashes))
     pinned.sort(key=lambda row: row[0])
 
+    manifest = format_direct_manifest(collect_direct_pin_entries(requirements_file))
     lines = [
         '# 本文件由 scripts/gen_requirements_lock.py 自动生成，请勿手工修改。',
-        '# 重新生成（升级 requirements*.txt 后必须执行并提交）：',
+        '# 重新生成（升级 / 新增 / 删除 requirements*.txt 直接依赖后必须执行并提交）：',
         '#   python scripts/gen_requirements_lock.py --prefer-installed',
         f'# 来源：{requirements_file.name}（含 -r 引用的 requirements.txt）；Python 3.12；完整直接 + 传递依赖',
         '# 哈希来源：PyPI JSON API 中每个版本的全部已发布文件（各平台 wheel + sdist），',
         '#           pip 在 --require-hashes 模式下只校验它实际选中的那个文件。',
         '# CI 安装（强制校验哈希）：python -m pip install --require-hashes -r requirements.lock',
         '# 本地开发仍可：python -m pip install -r requirements-dev.txt（不强制哈希）',
+        f'{DIRECT_MANIFEST_PREFIX}{manifest}',
         '',
     ]
     for _norm_name, name, version, hashes in pinned:
@@ -511,7 +603,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument('--check', action='store_true',
                         help='只比较生成结果与现有锁文件是否一致（不写文件）')
     parser.add_argument('--check-direct', action='store_true',
-                        help='离线校验 requirements 直接依赖 pin 与锁文件版本一致（不联网）')
+                        help='离线校验 requirements 直接依赖 pin 与锁文件版本 / 清单一致（不联网）')
     parser.add_argument('--verify', action='store_true',
                         help='生成后用 pip --require-hashes --dry-run 校验锁文件')
     return parser.parse_args(argv)
@@ -530,7 +622,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except LockError as exc:
             print(f'[!] {exc}')
             return 1
-        print(f'[+] {output.name} 与 {requirements.name} 的直接依赖 pin 一致（离线校验）')
+        print(f'[+] {output.name} 与 {requirements.name} 的直接依赖 pin / 清单一致（离线校验）')
         return 0
     direct = {normalize_name(name) for name, _marker in collect_direct_requirements(requirements)}
     try:

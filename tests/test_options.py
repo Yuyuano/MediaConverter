@@ -173,6 +173,26 @@ class TestConvertOptions(unittest.TestCase):
         self.assertEqual(ConvertOptions(lookahead=999).lookahead, 250)
         self.assertEqual(ConvertOptions(lookahead=-5).lookahead, 0)
 
+    def test_rotation_angles_share_canonical_constant(self):
+        from core import edit as edit_mod
+        from core import options as options_mod
+        from core.options import sanitize_option_value
+        self.assertEqual(options_mod.ROTATIONS, (0, 90, 180, 270))
+        self.assertEqual(edit_mod.ROTATIONS, options_mod.ROTATIONS)
+        for angle in options_mod.ROTATIONS:
+            with self.subTest(angle=angle):
+                self.assertEqual(sanitize_option_value('rotate', angle), angle)
+                self.assertEqual(edit_mod.EditModel(rotate=angle).rotate, angle)
+                self.assertFalse(
+                    any('旋转' in problem
+                        for problem in edit_mod.EditModel(rotate=angle).validate(30.0)))
+        for bad in (45, 360, -90, '90', 90.5, True, None):
+            with self.subTest(bad=bad):
+                self.assertIsNone(sanitize_option_value('rotate', bad))
+        self.assertTrue(any(
+            '旋转' in problem
+            for problem in edit_mod.EditModel(rotate=45).validate(30.0)))
+
 
 if __name__ == '__main__':
     unittest.main()

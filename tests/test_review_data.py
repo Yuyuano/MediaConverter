@@ -32,7 +32,7 @@ from unittest.mock import patch
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core import app_settings, atomic, paths, presets  # noqa: E402
+from core import atomic, paths, presets  # noqa: E402
 from core import platform_compat as pc  # noqa: E402
 from core.app_settings import AppSettings  # noqa: E402
 from core.atomic import (  # noqa: E402

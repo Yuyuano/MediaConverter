@@ -49,14 +49,17 @@ REQUIRED_ASSET_HINTS = (
     ('校验值', lambda name: name == 'SHA256SUMS.txt'),
 )
 
-FAILED = []
+FAILED: list[str] = []
 
 
 def _prepare_stdio() -> None:
     """标准输出切成 UTF-8 且永不因编码崩溃（Windows 控制台默认 cp936）。"""
     for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if not callable(reconfigure):
+            continue
         try:
-            stream.reconfigure(encoding='utf-8', errors='replace')
+            reconfigure(encoding='utf-8', errors='replace')
         except (AttributeError, OSError, ValueError):
             pass
 

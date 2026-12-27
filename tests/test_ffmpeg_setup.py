@@ -327,7 +327,9 @@ class TestWinget(unittest.TestCase):
         process.stdout = iter(['done\n'])
         process.wait.return_value = 0
         mock_popen.return_value = process
-        with patch.object(pc, 'IS_WINDOWS', True), \
+        with patch.object(pc, 'no_window_new_process_group_kwargs',
+                          wraps=pc.no_window_new_process_group_kwargs) as helper, \
+                patch.object(pc, 'IS_WINDOWS', True), \
                 patch.object(subprocess, 'CREATE_NO_WINDOW', 0x08000000, create=True), \
                 patch.object(subprocess, 'CREATE_NEW_PROCESS_GROUP', 0x200, create=True), \
                 patch.object(subprocess, 'DETACHED_PROCESS', 0x8, create=True), \
@@ -338,6 +340,7 @@ class TestWinget(unittest.TestCase):
                              return_value={'path': 'C:/ffmpeg/bin/ffmpeg.exe'}):
             ok = ffmpeg_setup.install_ffmpeg_via_winget()
         self.assertTrue(ok)
+        helper.assert_called_once_with()
         flags = mock_popen.call_args.kwargs.get('creationflags', 0)
         self.assertEqual(flags, 0x08000200)
         self.assertFalse(flags & 0x8, 'winget 不能带 DETACHED_PROCESS')

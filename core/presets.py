@@ -80,7 +80,7 @@ def options_to_dict(options: object) -> Dict[str, object]:
         if key not in _OPTION_FIELDS or value is None:
             continue
         sanitized = sanitize_option_value(key, value)
-        if sanitized is None:
+        if sanitized is None or sanitized == '':
             continue
         cleaned[key] = sanitized
     return cleaned

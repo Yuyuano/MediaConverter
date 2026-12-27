@@ -44,7 +44,6 @@ import build_installer  # noqa: E402
 import core.platform_compat as pc  # noqa: E402
 import main as app_main  # noqa: E402
 import pack_release  # noqa: E402
-from core.constants import APP_VERSION  # noqa: E402
 
 WORKFLOWS = ROOT / '.github' / 'workflows'
 CI_YML = WORKFLOWS / 'ci.yml'
@@ -77,6 +76,28 @@ def fake_platform(windows: bool = False, macos: bool = False, linux: bool = Fals
 
 def _read(path: Path) -> str:
     return path.read_text(encoding='utf-8')
+
+
+def _requirement_pins(*paths: Path) -> dict:
+    """解析 requirements 文件里的直接 ``name==version`` pin（忽略注释与选项行）。"""
+    pins = {}
+    for path in paths:
+        for raw in _read(path).splitlines():
+            line = raw.split('#', 1)[0].strip()
+            if not line or line.startswith('-') or '==' not in line:
+                continue
+            name, version = line.split('==', 1)
+            pins[name.strip()] = version.strip().split(';', 1)[0].strip()
+    return pins
+
+
+def _bumped_version(version: str) -> str:
+    """构造与当前 pin 不同且仍是合法版本串的值（避免测试写死版本号）。"""
+    parts = version.split('.')
+    if parts[-1].isdigit():
+        parts[-1] = str(int(parts[-1]) + 1)
+        return '.'.join(parts)
+    return version + '.999'
 
 
 def _snapshot_tree(root: Path):
@@ -246,15 +267,57 @@ class TestWorkflowHardening(unittest.TestCase):
         self.assertNotIn('gen_requirements_lock.py --check\n', self.ci)
         self.assertNotIn('gen_requirements_lock.py --verify', self.ci)
 
-    def test_ci_checks_production_unused_imports_and_vars(self):
-        """F-007：CI 对生产路径启用 F401/F841，阻止死导入/死变量回归（不含 tests/）。"""
-        command = (
-            'ruff check core gui tui scripts packaging main.py tui.py '
-            'build.py pack_release.py build_installer.py --select F401,F841 --no-cache'
-        )
-        self.assertIn(command, self.ci)
+    def test_lint_gate_covers_unused_imports_and_vars_repo_wide(self):
+        """F-007 / 批次 4：F401/F841 纳入全仓 ruff 规则集，CI 直接跑 `ruff check .`。"""
+        ruff_text = _read(ROOT / 'ruff.toml')
+        select_match = re.search(
+            r'^\[lint\]\s*\n(?:.*\n)*?select\s*=\s*\[([^\]]*)\]', ruff_text, re.M)
+        self.assertIsNotNone(select_match, 'ruff.toml 缺少 [lint] select')
+        selected = re.findall(r'"([^"]+)"', select_match.group(1))
+        for rule in ('E9', 'F63', 'F7', 'F82', 'F401', 'F841'):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, selected)
         lint_job = self.ci.split('\n  test:\n', 1)[0]
-        self.assertIn(command, lint_job, 'F401/F841 检查必须在 lint job')
+        self.assertIn('ruff check .', lint_job, 'CI lint job 必须执行全仓 ruff check .')
+        self.assertNotIn('--select F401,F841', self.ci,
+                         '不应保留只查生产路径的旧专项命令')
+
+    def test_ci_lint_runs_mypy_after_install(self):
+        lint_job = self.ci.split('\n  test:\n', 1)[0]
+        install = lint_job.index(
+            'python -m pip install --require-hashes -r requirements.lock')
+        self.assertIn('python -m mypy', lint_job)
+        self.assertGreater(lint_job.index('python -m mypy'), install,
+                           'mypy 必须在锁文件依赖安装之后运行')
+
+    def test_release_test_job_runs_mypy_after_install(self):
+        release_test = self.release.split('\n  build:\n', 1)[0]
+        install = release_test.index(
+            'python -m pip install --require-hashes -r requirements.lock')
+        self.assertIn('python -m mypy', release_test)
+        self.assertGreater(release_test.index('python -m mypy'), install,
+                           '发版测试闸门的 mypy 必须在依赖安装之后运行')
+
+    def test_mypy_scope_includes_core_and_scripts_but_not_gui_tui(self):
+        pyproject = _read(ROOT / 'pyproject.toml')
+        files_match = re.search(r'^files\s*=\s*\[(.*?)\]', pyproject, re.M | re.S)
+        self.assertIsNotNone(files_match, 'pyproject.toml 缺少 mypy files 配置')
+        files = re.findall(r'"([^"]+)"', files_match.group(1))
+        self.assertIn('core', files)
+        for script in (
+            'scripts/gen_requirements_lock.py',
+            'scripts/release_notes.py',
+            'scripts/fetch_libmpv.py',
+            'scripts/mpv_smoke.py',
+            'scripts/verify_release.py',
+            'scripts/e2e_smoke.py',
+        ):
+            with self.subTest(script=script):
+                self.assertIn(script, files)
+        for excluded in ('gui', 'tui', 'main.py', 'tui.py', 'build.py'):
+            with self.subTest(excluded=excluded):
+                self.assertNotIn(excluded, files)
+        self.assertIn('mypy==', _read(ROOT / 'requirements-dev.txt'))
 
     def test_appimagetool_is_pinned_and_verified(self):
         for name, text in (('ci.yml', self.ci), ('release.yml', self.release)):
@@ -1258,6 +1321,9 @@ class TestRequirementsLock(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.lock_text = _read(ROOT / 'requirements.lock')
+        cls.req_pins = _requirement_pins(ROOT / 'requirements.txt')
+        cls.dev_pins = _requirement_pins(ROOT / 'requirements-dev.txt')
+        cls.all_pins = {**cls.req_pins, **cls.dev_pins}
         cls.lock = {}
         cls.hashes = {}
         current = None
@@ -1278,16 +1344,20 @@ class TestRequirementsLock(unittest.TestCase):
                 cls.hashes[current] = []
 
     def test_direct_and_transitive_dependencies_are_pinned(self):
-        for name, version in (
-            ('PyQt6', '6.12.1'), ('textual', '8.2.8'), ('python-mpv', '1.0.8'),
-            ('pyinstaller', '6.22.3'), ('ruff', '0.17.6'),
-            ('PyQt6-Qt6', '6.12.1'), ('rich', '15.0.0'), ('setuptools', '84.2.1'),
-            ('pyinstaller-hooks-contrib', '2026.10'),
-            ('platformdirs', '4.14.9'), ('Pygments', '2.21.0'),
-        ):
+        for name in ('PyQt6', 'textual', 'python-mpv', 'pyinstaller', 'ruff', 'mypy'):
+            with self.subTest(direct=name):
+                self.assertIn(name, self.all_pins)
+        for name, version in self.all_pins.items():
             with self.subTest(name=name):
                 self.assertIn(name, self.lock)
                 self.assertEqual(self.lock[name][0], version)
+        for name in (
+            'PyQt6-Qt6', 'rich', 'setuptools', 'pyinstaller-hooks-contrib',
+            'platformdirs', 'Pygments',
+        ):
+            with self.subTest(transitive=name):
+                self.assertIn(name, self.lock)
+                self.assertRegex(self.lock[name][0], r'^\d+(\.\d+)+')
 
     def test_every_entry_has_hashes(self):
         self.assertGreaterEqual(len(self.lock), 20)
@@ -1305,29 +1375,56 @@ class TestRequirementsLock(unittest.TestCase):
         self.assertIn('sys_platform == "win32"', self.lock['pywin32-ctypes'][1])
         self.assertIn('sys_platform == "darwin"', self.lock['macholib'][1])
         # 跨平台通用包不能带 sys_platform 标记，否则会漏装
-        for name in ('PyQt6', 'PyQt6-Qt6', 'textual', 'rich', 'pyinstaller', 'ruff'):
+        for name in ('PyQt6', 'PyQt6-Qt6', 'textual', 'rich', 'pyinstaller', 'ruff', 'mypy'):
             self.assertNotIn('sys_platform', self.lock[name][1])
         # 关键：Win 专属包存在于锁文件里（否则 Windows CI --require-hashes 解析失败）
         self.assertIn('pefile', self.lock)
 
     def test_dev_requirements_workflow_preserved(self):
         self.assertIn('-r requirements.txt', _read(ROOT / 'requirements-dev.txt'))
-        req = _read(ROOT / 'requirements.txt')
-        for token in ('PyQt6==6.12.1', 'textual==8.2.8', 'python-mpv==1.0.8'):
-            self.assertIn(token, req)
+        for name in ('PyQt6', 'textual', 'python-mpv'):
+            with self.subTest(base=name):
+                self.assertIn(name, self.req_pins)
+        for name in ('pyinstaller', 'ruff', 'mypy'):
+            with self.subTest(dev=name):
+                self.assertIn(name, self.dev_pins)
         self.assertTrue((ROOT / 'requirements.lock').is_file())
 
     def test_generator_parses_requirements_and_markers(self):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / 'base.txt'
-            base.write_text('PyQt6==6.12.1\n# comment\ntextual==8.2.8  # inline\n',
-                            encoding='utf-8')
+            base.write_text(
+                f'PyQt6=={self.all_pins["PyQt6"]}\n# comment\n'
+                f'textual=={self.all_pins["textual"]}  # inline\n',
+                encoding='utf-8')
             dev = Path(tmp) / 'dev.txt'
-            dev.write_text('-r base.txt\npyinstaller==6.22.3\nruff==0.17.6\n',
-                           encoding='utf-8')
+            dev.write_text(
+                f'-r base.txt\npyinstaller=={self.all_pins["pyinstaller"]}\n'
+                f'ruff=={self.all_pins["ruff"]}\n',
+                encoding='utf-8')
             direct = gen_lock.collect_direct_requirements(dev)
         names = [gen_lock.normalize_name(name) for name, _marker in direct]
         self.assertEqual(names, ['pyqt6', 'textual', 'pyinstaller', 'ruff'])
+
+    def test_direct_manifest_roundtrips_markers(self):
+        pins = [
+            ('PyQt6', '1.2.3', ''),
+            ('demo', '4.5', "sys_platform == 'win32'"),
+        ]
+        rendered = gen_lock.DIRECT_MANIFEST_PREFIX + gen_lock.format_direct_manifest(pins)
+        self.assertEqual(
+            gen_lock.parse_direct_manifest(rendered + '\n'),
+            [('demo', '4.5', 'sys_platform == "win32"'), ('pyqt6', '1.2.3', '')])
+
+    def test_repo_lock_manifest_matches_direct_pins(self):
+        manifest = gen_lock.parse_direct_manifest(self.lock_text)
+        self.assertIsNotNone(manifest)
+        expected = {
+            (gen_lock.normalize_name(name), version, marker)
+            for name, version, marker in gen_lock.collect_direct_pin_entries(
+                ROOT / 'requirements-dev.txt')
+        }
+        self.assertEqual(set(manifest), expected)
 
     def test_generator_marker_inference(self):
         entries = {
@@ -1368,58 +1465,101 @@ class TestRequirementsLock(unittest.TestCase):
 
     def test_offline_check_rejects_direct_pin_drift(self):
         """F-006：只改 requirements.txt 的 pin 而不更新 lock，离线检查必须失败。"""
+        pyqt = self.all_pins['PyQt6']
+        bumped = _bumped_version(pyqt)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             for name in ('requirements.txt', 'requirements-dev.txt', 'requirements.lock'):
                 shutil.copyfile(ROOT / name, tmp_dir / name)
             req = tmp_dir / 'requirements.txt'
             req.write_text(
-                req.read_text(encoding='utf-8').replace('PyQt6==6.12.1', 'PyQt6==6.12.2'),
+                req.read_text(encoding='utf-8').replace(
+                    f'PyQt6=={pyqt}', f'PyQt6=={bumped}'),
                 encoding='utf-8')
             with self.assertRaises(gen_lock.LockError) as ctx:
                 gen_lock.check_lock_matches_direct_pins(
                     tmp_dir / 'requirements-dev.txt', tmp_dir / 'requirements.lock')
             self.assertIn('PyQt6', str(ctx.exception))
-            self.assertIn('6.12.2', str(ctx.exception))
+            self.assertIn(bumped, str(ctx.exception))
 
     def test_offline_check_rejects_dev_pin_drift(self):
+        ruff = self.all_pins['ruff']
+        bumped = _bumped_version(ruff)
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             for name in ('requirements.txt', 'requirements-dev.txt', 'requirements.lock'):
                 shutil.copyfile(ROOT / name, tmp_dir / name)
             dev = tmp_dir / 'requirements-dev.txt'
             dev.write_text(
-                dev.read_text(encoding='utf-8').replace('ruff==0.17.6', 'ruff==0.18.0'),
+                dev.read_text(encoding='utf-8').replace(
+                    f'ruff=={ruff}', f'ruff=={bumped}'),
                 encoding='utf-8')
             with self.assertRaises(gen_lock.LockError) as ctx:
                 gen_lock.check_lock_matches_direct_pins(
                     dev, tmp_dir / 'requirements.lock')
             self.assertIn('ruff', str(ctx.exception))
 
+    def test_offline_check_rejects_removed_direct_dependency(self):
+        """批次 4：删除直接依赖但未重新生成 lock（清单仍含旧包）必须被拒绝。"""
+        ruff = self.all_pins['ruff']
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for name in ('requirements.txt', 'requirements-dev.txt', 'requirements.lock'):
+                shutil.copyfile(ROOT / name, tmp_dir / name)
+            dev = tmp_dir / 'requirements-dev.txt'
+            original = dev.read_text(encoding='utf-8')
+            pattern = re.compile(
+                rf'(?m)^{re.escape("ruff")}=={re.escape(ruff)}[^\n]*\n?')
+            updated, count = pattern.subn('', original, count=1)
+            self.assertEqual(count, 1)
+            dev.write_text(updated, encoding='utf-8')
+            with self.assertRaises(gen_lock.LockError) as ctx:
+                gen_lock.check_lock_matches_direct_pins(
+                    dev, tmp_dir / 'requirements.lock')
+            message = str(ctx.exception)
+            self.assertIn('ruff', message)
+            self.assertIn('直接依赖清单', message)
+            self.assertIn('已移除', message)
+
     def test_offline_check_rejects_missing_or_unpinned_dependency(self):
+        pyqt = self.all_pins['PyQt6']
+        textual = self.all_pins['textual']
+        manifest = gen_lock.DIRECT_MANIFEST_PREFIX + gen_lock.format_direct_manifest([
+            ('PyQt6', pyqt, ''), ('textual', textual, ''),
+        ])
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             lock = tmp_dir / 'requirements.lock'
             lock.write_text(
-                'PyQt6==6.12.1 \\\n    --hash=sha256:' + 'a' * 64 + '\n'
-                'textual==8.2.8 \\\n    --hash=sha256:' + 'b' * 64 + '\n',
+                manifest + '\n'
+                f'PyQt6=={pyqt} \\\n    --hash=sha256:' + 'a' * 64 + '\n'
+                f'textual=={textual} \\\n    --hash=sha256:' + 'b' * 64 + '\n',
                 encoding='utf-8')
             missing = tmp_dir / 'missing.txt'
             missing.write_text(
-                'PyQt6==6.12.1\ntextual==8.2.8\nnewpkg==1.0.0\n', encoding='utf-8')
+                f'PyQt6=={pyqt}\ntextual=={textual}\nnewpkg==1.0.0\n', encoding='utf-8')
             with self.assertRaises(gen_lock.LockError) as ctx:
                 gen_lock.check_lock_matches_direct_pins(missing, lock)
             self.assertIn('newpkg', str(ctx.exception))
             unpinned = tmp_dir / 'unpinned.txt'
-            unpinned.write_text('PyQt6>=6.12.1\n', encoding='utf-8')
+            unpinned.write_text(f'PyQt6>={pyqt}\n', encoding='utf-8')
             with self.assertRaises(gen_lock.LockError) as ctx:
                 gen_lock.check_lock_matches_direct_pins(unpinned, lock)
             self.assertIn('精确 pin', str(ctx.exception))
             absent = tmp_dir / 'absent.lock'
             with self.assertRaises(gen_lock.LockError):
                 gen_lock.check_lock_matches_direct_pins(missing, absent)
+            no_manifest = tmp_dir / 'no_manifest.lock'
+            no_manifest.write_text(
+                f'PyQt6=={pyqt} \\\n    --hash=sha256:' + 'a' * 64 + '\n',
+                encoding='utf-8')
+            with self.assertRaises(gen_lock.LockError) as ctx:
+                gen_lock.check_lock_matches_direct_pins(missing, no_manifest)
+            self.assertIn('直接依赖清单', str(ctx.exception))
 
     def test_offline_check_cli_exit_codes_without_network(self):
+        pyqt = self.all_pins['PyQt6']
+        bumped = _bumped_version(pyqt)
         with contextlib.redirect_stdout(io.StringIO()) as out:
             ok = gen_lock.main([
                 '--check-direct',
@@ -1434,7 +1574,8 @@ class TestRequirementsLock(unittest.TestCase):
                 shutil.copyfile(ROOT / name, tmp_dir / name)
             req = tmp_dir / 'requirements.txt'
             req.write_text(
-                req.read_text(encoding='utf-8').replace('PyQt6==6.12.1', 'PyQt6==6.12.2'),
+                req.read_text(encoding='utf-8').replace(
+                    f'PyQt6=={pyqt}', f'PyQt6=={bumped}'),
                 encoding='utf-8')
             with contextlib.redirect_stdout(io.StringIO()) as bad_out:
                 bad = gen_lock.main([

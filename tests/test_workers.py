@@ -1,11 +1,7 @@
 import unittest
-from unittest.mock import MagicMock, patch
-
-from PyQt6.QtCore import QCoreApplication
-import sys
+from unittest.mock import MagicMock
 
 from core.options import ConvertOptions
-from core.converter import MediaConverter
 from gui.workers.convert_worker import ConvertWorker, BatchWorker
 from gui.workers.crop_worker import CropWorker
 from gui.workers.detect_worker import DetectWorker

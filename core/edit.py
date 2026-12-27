@@ -20,15 +20,12 @@ import os
 from dataclasses import dataclass, replace
 from typing import List, Optional, Tuple
 
-from .options import ConvertOptions
+from .options import ConvertOptions, ROTATIONS
 from .command_builder import build_filter_chain
 from .sequence import _to_pixels, _to_rate
 
 #: 选区最短时长（秒）。小于一帧的选区没有意义，UI 层作钳制用。
 MIN_CLIP_SECONDS = 0.05
-
-#: 合法旋转角度
-ROTATIONS = (0, 90, 180, 270)
 
 #: 降噪算法（关闭 / 快速 / 高质量）
 DENOISE_MODES = ('hqdn3d', 'nlmeans')

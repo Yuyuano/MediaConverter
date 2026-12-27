@@ -23,6 +23,7 @@ Windows::
 import subprocess
 import sys
 from pathlib import Path
+from typing import Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -39,7 +40,7 @@ from core.target_size import target_size_to_bitrate          # noqa: E402
 paths.override_data_root(paths.program_dir() / 'tmp' / 'e2e-data')
 
 #: 失败项名称（供退出码与汇总使用；测试会读写它）
-FAILED = []
+FAILED: list[str] = []
 
 
 def _prepare_stdio() -> None:
@@ -50,8 +51,11 @@ def _prepare_stdio() -> None:
     与 ``tui.py:_prepare_stdio()`` 同一思路：只重配置编码，不替换流对象。
     """
     for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, 'reconfigure', None)
+        if not callable(reconfigure):
+            continue
         try:
-            stream.reconfigure(encoding='utf-8', errors='replace')
+            reconfigure(encoding='utf-8', errors='replace')
         except (AttributeError, OSError, ValueError):
             pass
 
@@ -96,7 +100,8 @@ def _make_inputs(out_dir: Path):
 
 
 def _convert(converter: MediaConverter, src: Path, dst: Path,
-             fmt: str, media_type: str, override: ConvertOptions = None) -> bool:
+             fmt: str, media_type: str,
+             override: Optional[ConvertOptions] = None) -> bool:
     """用 core 的格式基线 + options_builder 合并出参数并真实转换。"""
     opts = merge_options(converter.get_default_opts(fmt, media_type),
                          override or ConvertOptions())
@@ -129,8 +134,9 @@ def main() -> int:
     ok = _convert(converter, video, out_gif, 'gif', 'video')
     check('视频 → gif 转换', ok)
     info = converter.get_info(str(out_gif)) if ok and out_gif.exists() else {}
+    raw_width = info.get('width')
     try:
-        width = int(info.get('width'))
+        width = int(raw_width) if raw_width is not None else None
     except (TypeError, ValueError):
         width = None
     fps_raw = info.get('fps') or info.get('r_frame_rate') or ''
@@ -172,8 +178,8 @@ def main() -> int:
     # ── 7. 命令构建（能落到真实 FFmpeg 参数）──
     cmd = converter.build_command(str(video), str(out_dir / 'preview.mp4'),
                                   converter.get_default_opts('gif', 'video'))
-    check('命令构建可用', isinstance(cmd, list) and len(cmd) > 3,
-          ' '.join(cmd[:6]) + ' …')
+    cmd_ok = isinstance(cmd, list) and len(cmd) > 3
+    check('命令构建可用', cmd_ok, ' '.join((cmd or [])[:6]) + ' …')
 
     print('\n' + '=' * 70)
     if FAILED:

@@ -11,7 +11,6 @@ from unittest.mock import patch
 ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 
-from core import platform_compat as pc  # noqa: E402
 from tui import i18n  # noqa: E402
 
 

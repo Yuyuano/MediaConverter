@@ -7,7 +7,7 @@ MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与
 ```bash
 # 依赖（Windows 用 .venv\Scripts\...，Linux / macOS 用 .venv/bin/...）
 .venv\Scripts\pip install -r requirements.txt        # 运行 GUI / TUI
-.venv\Scripts\pip install -r requirements-dev.txt    # 含 ruff / pyinstaller（打包与静态检查）
+.venv\Scripts\pip install -r requirements-dev.txt    # 含 ruff / mypy / pyinstaller（打包与静态检查）
 .venv\Scripts\pip install --require-hashes -r requirements.lock   # CI 同款可复现安装（改 requirements 后跑 scripts/gen_requirements_lock.py --prefer-installed 重新生成）
 
 # 运行
@@ -17,8 +17,9 @@ MediaConverter 是**音视频格式转换工具**（中文 UI）：PyQt6 GUI 与
 # 测试（改代码后必须跑；GUI 用例需要 offscreen）
 $env:QT_QPA_PLATFORM='offscreen'; .venv\Scripts\python -m unittest discover tests -v
 
-# 静态检查（ruff 基础规则：语法错误 + 未定义名称；CI 另查生产代码 F401/F841）
+# 静态检查（ruff 全仓规则：语法 / 未定义名称 / 未使用导入与变量；mypy 查 core + scripts 纯脚本）
 .venv\Scripts\ruff check .
+.venv\Scripts\python -m mypy
 
 # 打包（--ui gui|tui|both × --variant full|slim|both）
 .venv\Scripts\python build.py --ui both --variant slim
@@ -43,7 +44,7 @@ POSIX 上把解释器换成 `.venv/bin/python` 即可；Linux AppImage 与 macOS
 - 异常必须写具体类型（`OSError` / `ValueError` / `SubprocessError` …），禁止裸 `except`。
 - GUI 文案中文；TUI 可见文案必须成对 `t('中文', 'English')`，**TUI 禁止 `print`**。
 - **不硬编码颜色**：QSS `{token}` 或 `theme_manager.tokens.get(key)`；不要新增内联样式。
-- 改代码后必须：`ruff check .` + 全量 `unittest discover tests`；跨平台改动以 CI 的 ubuntu / macos job 为准。
+- 改代码后必须：`ruff check .` + `python -m mypy` + 全量 `unittest discover tests`；跨平台改动以 CI 的 ubuntu / macos job 为准。
 - `build/`、`dist/`、`dist-release/`、`MediaConverter*/`、`ffmpeg/`、`history/`、`tmp/` 是生成物 / 运行时数据，不要手改或提交。
 - **文档规范**：根 `AGENTS.md` 只保留四段（Overview / Essential Commands / Global Guardrails / Context Routing）且 **≤200 行**；新的模块或主题知识必须写进对应 `Agent.md` 或 `docs/agent-guides/*.md`，并在 Context Routing 挂上链接（按需加载，禁止把细节堆回根文件）。`tests/test_agents_docs.py` 会校验行数、章节顺序与链接有效性。
 

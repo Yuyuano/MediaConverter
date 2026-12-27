@@ -79,14 +79,14 @@ python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 
 | job | 平台 | 内容 |
 |---|---|---|
-| `lint` | windows + ubuntu | `ruff check .` + 生产路径 `--select F401,F841`（未使用导入 / 变量） |
+| `lint` | windows + ubuntu | `ruff check .`（全仓含 F401/F841 未使用导入 / 变量）+ `python -m mypy`（core + scripts 纯脚本） |
 | `test` | windows + ubuntu + macos | 全量 unittest + `build.py --dry-run`；**失败时不再上传 `history/*.json` / `*.log`**（含本机绝对路径与媒体路径，改看 job 日志） |
 | `package` | windows + ubuntu + macos（仅 main push） | Windows onedir、Linux AppImage、macOS `.app` + dmg，产物存 7 天；**打包后真实执行产物冒烟**（`MC_GUI_SMOKE=1` / `MC_TUI_SMOKE=1`） |
 
 - `ci.yml` 顶层声明最小权限 `permissions: contents: read`（与 `release.yml` / `docs.yml` 一致；不申请写权限）。
-- CI 不运行 mypy：`pyproject.toml` 的 `[tool.mypy]` 仅用于本地可选类型检查（当前覆盖 `core`），门禁以 ruff + unittest 为准。
-- **依赖锁定**：CI 统一 `python -m pip install --require-hashes -r requirements.lock`（22 包 / 106 条哈希，覆盖三平台 wheel+sdist；`requirements.txt` / `requirements-dev.txt` 保留给本地开发）。升级 `requirements*.txt` 后用 `python scripts/gen_requirements_lock.py --prefer-installed` 重新生成锁文件并提交（`--check` 校验、`--verify` 预演安装）；删除所有裸 `pip install --upgrade pip`，避免工具漂移。
-- **锁文件离线门禁**：`ci.yml` 的 `lint` job 在安装依赖前运行 `python scripts/gen_requirements_lock.py --check-direct`（不联网、不调 pip：解析 `requirements-dev.txt` 含 `-r requirements.txt` 的直接 `name==version` pin，与 `requirements.lock` 逐包比对版本），同时 `tests/test_review_build.py::TestRequirementsLock` 在 `test` job 的三平台 unittest 里再跑同一校验与篡改样例。Dependabot 只改 `requirements*.txt` 不会更新 lock，只改声明的 PR 会直接失败；收到 PR 需本地执行 `--prefer-installed` 重新生成 `requirements.lock` 并提交。
+- **mypy**：CI 的 `lint` job（windows + ubuntu）与 `release.yml` 的 `test` job（windows + ubuntu）都在安装锁文件依赖后运行 `python -m mypy`。当前覆盖 `core/` + 6 个纯脚本（`scripts/gen_requirements_lock.py`、`release_notes.py`、`fetch_libmpv.py`、`mpv_smoke.py`、`verify_release.py`、`e2e_smoke.py`），`gui/`、`tui/` 与入口 / 打包脚本存量未纳入（配置见 `pyproject.toml` 的 `[tool.mypy]`）。
+- **依赖锁定**：CI 统一 `python -m pip install --require-hashes -r requirements.lock`（27 包 / 342 条哈希，覆盖三平台 wheel+sdist；`requirements.txt` / `requirements-dev.txt` 保留给本地开发，`requirements-dev.txt` 另含 `ruff` / `mypy` / `pyinstaller`）。升级 `requirements*.txt` 后用 `python scripts/gen_requirements_lock.py --prefer-installed` 重新生成锁文件并提交（`--check` 校验、`--verify` 预演安装）；删除所有裸 `pip install --upgrade pip`，避免工具漂移。
+- **锁文件离线门禁**：`ci.yml` 的 `lint` job 在安装依赖前运行 `python scripts/gen_requirements_lock.py --check-direct`（不联网、不调 pip：解析 `requirements-dev.txt` 含 `-r requirements.txt` 的直接 `name==version` pin，与 `requirements.lock` 逐包比对版本，并比对锁文件头部的直接依赖清单集合，覆盖新增 / 升级 / 删除直接依赖三类漂移），同时 `tests/test_review_build.py::TestRequirementsLock` 在 `test` job 的三平台 unittest 里再跑同一校验与篡改样例。Dependabot 只改 `requirements*.txt` 不会更新 lock，只改声明的 PR 会直接失败；收到 PR 需本地执行 `--prefer-installed` 重新生成 `requirements.lock` 并提交。
 - 依赖安装与 `build.py` 白名单、AppImage 固定工具版本均见上；workflow 里的第三方 action 保持 40 位 SHA 钉版本。
 - **日志级别**：GUI/TUI 入口默认 `INFO`，仅 `MEDIACONVERTER_DEBUG=1`（精确值）时 `DEBUG`；`history/converter.log` 不再默认写 DEBUG 噪声。
 - **自检开关**（随发布产物分发，供 CI/打包验证；不读输入、不写用户数据、不联网）：
@@ -123,13 +123,13 @@ CI 环境要点：
 - 发版只需改 `core/constants.py` 的 `APP_VERSION` + 打 `v<版本>` 标签。**tag 必须恰好等于 `v<APP_VERSION>`**：
   `release.yml` 的 `version` job 会在任何构建开始前硬校验，不一致直接 `::error::` 失败（历史上只告警，
   结果产出「Release 挂在 vX、资产名是 vY」，更新器按 tag 拼包名找不到资产后会退化成忽略版本号的容错匹配，可能装回旧版）。
-- 依赖安装统一走 `requirements.lock`（`--require-hashes`；本地开发继续用 `requirements-dev.txt` = `requirements.txt` + 锁版本的 `ruff` / `pyinstaller`），
+- 依赖安装统一走 `requirements.lock`（`--require-hashes`；本地开发继续用 `requirements-dev.txt` = `requirements.txt` + 锁版本的 `ruff` / `mypy` / `pyinstaller`），
   **不要在 workflow 里裸 `pip install ruff` / `pip install pyinstaller` / `--upgrade pip`**，否则 CI 与本地会因工具版本漂移而不一致。
 - GitHub Actions 全部 pin 到 commit SHA（注释保留 `# v7`），不要退回 `@v7` 这类可变 tag。
 
 ## 发版流程
 
 1. 改 `core/constants.py` 的 `APP_VERSION` 与 `CHANGELOG.md`；
-2. 本地 `ruff check .` + 全量测试（跨平台以 CI 的 ubuntu / macos job 为准）；
+2. 本地 `ruff check .` + `python -m mypy` + 全量测试（跨平台以 CI 的 ubuntu / macos job 为准）；
 3. `git tag v<版本> && git push origin v<版本>` 触发 release 流水线；
 4. 在 Actions 页面核对当前生效平台的资产（zip / tar.gz / AppImage / setup.exe；恢复 macOS 后含 dmg）。

@@ -2,6 +2,8 @@
 
 `core/` 是 GUI 与 TUI 共享的唯一业务层。**不允许** import PyQt6 / textual；**不允许** print()——日志走 `logging.getLogger('MediaConverter')`，UI 通过 `set_callbacks()` 接收进度与日志。
 
+类型检查（mypy）覆盖 `core/` 与 `scripts/` 的 6 个纯脚本，由 CI 的 `python -m mypy` 执行；`gui/`、`tui/`、入口脚本与 `build.py` 存量尚未纳入。
+
 ## 模块地图
 
 | 文件 | 职责 |

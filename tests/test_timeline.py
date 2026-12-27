@@ -372,7 +372,6 @@ class TestTimelineSequence(_Base):
         captured = []
         self.view.clip_selected.connect(captured.append)
         self.view.set_px_per_sec(20.0)
-        from PyQt6.QtCore import QPointF
         # 直接模拟选中第二段的点击（避开 QTest 事件构造）
         index = self.view._clip_at(self.view.time_to_x(13.0))
         self.view.set_selected_clip(index)

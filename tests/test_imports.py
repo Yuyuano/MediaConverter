@@ -15,6 +15,10 @@ class TestImports(unittest.TestCase):
     def test_import_core_constants(self):
         from core.constants import APP_VERSION, VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS, ALL_MEDIA_EXTS
         self.assertIsInstance(APP_VERSION, str)
+        for exts in (VIDEO_EXTS, IMAGE_EXTS, AUDIO_EXTS):
+            self.assertIsInstance(exts, set)
+            self.assertTrue(exts)
+        self.assertEqual(ALL_MEDIA_EXTS, VIDEO_EXTS | IMAGE_EXTS | AUDIO_EXTS)
         self.assertTrue(len(ALL_MEDIA_EXTS) > 0)
 
     def test_import_core_options(self):
@@ -24,6 +28,10 @@ class TestImports(unittest.TestCase):
 
     def test_import_core_validators(self):
         from core.validators import validate_extra_args, validate_output_dir, parse_size, SIZE_PRESETS
+        self.assertTrue(callable(validate_extra_args))
+        self.assertTrue(callable(validate_output_dir))
+        self.assertTrue(callable(parse_size))
+        self.assertEqual(parse_size('1920x1080'), (1920, 1080))
         self.assertIn('1080p', SIZE_PRESETS)
 
     def test_import_core_ffmpeg(self):

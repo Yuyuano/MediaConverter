@@ -55,7 +55,6 @@ from tui.app import (  # noqa: E402
     InstallFFmpegModal,
     MediaConverterTUI,
     OverwriteModal,
-    UpdateModal,
     _build_kind_text,
 )
 from tui.i18n import configure_language, reset_language  # noqa: E402

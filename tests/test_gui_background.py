@@ -11,11 +11,10 @@ ROOT = Path(__file__).parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
-from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QColor, QImage  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
-from gui.theme import ThemeManager, _hex_to_rgb  # noqa: E402
+from gui.theme import ThemeManager  # noqa: E402
 from gui.widgets.background import BackgroundHost  # noqa: E402
 
 

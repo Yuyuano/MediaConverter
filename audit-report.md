@@ -130,9 +130,9 @@
 
 ## 4. 发现表初稿
 
-表头固定如下；`证据` 列标注「已证实 / 疑似 / 需人工确认」。级别：P0 阻断/高概率数据损坏或安全；P1 明确缺陷或高风险违规；P2 中等/可维护性/测试缺口；P3 观察项/待确认。状态统一“待处理”。
+表头固定如下；`证据` 列标注「已证实 / 疑似 / 需人工确认」。级别：P0 阻断/高概率数据损坏或安全；P1 明确缺陷或高风险违规；P2 中等/可维护性/测试缺口；P3 观察项/待确认。初始状态均为“待处理”，当前状态见各行与 §8 修复与复核记录。
 
-| ID | 级别(P0-P3) | 类别 | 位置 | 证据 | 影响 | 最小修复目标 | 置信度 | 需人工确认 | 状态(待处理) |
+| ID | 级别(P0-P3) | 类别 | 位置 | 证据 | 影响 | 最小修复目标 | 置信度 | 需人工确认 | 状态 |
 |---|---|---|---|---|---|---|---|---|---|
 | F-001 | P1 | 错误处理 | `core/converter.py:1534-1537`、`core/converter.py:1551-1565` | 已证实：`_run_ffmpeg` 对 `returncode==0` 且 `state=='missing'` 的临时输出（`temp_path` 不存在）走 `else` 分支只删临时文件后继续；随后 `os.path.getsize(output_file)` 失败仅 warning，仍打印“转换成功”、`keep_output=True`、`_record_history(...)` 并返回 `True`。`tests/test_converter_core.py:281-292` 用不写文件的 mock 进程把该行为固定为成功。 | FFmpeg 以 rc=0 异常退出/未生成任何输出（如异常构建、空命令、被替换的 ffmpeg 包装器）时，UI/历史/上层队列记为成功且指向不存在的文件，违背“空输出必须失败”的保护目标；用户可能以为已得到成品。 | 把 `state != 'ok'`（至少 `missing`）视为失败并走 `_report_failure`/清理/不写历史；测试桩改为真实写入临时输出（或显式让 `on_wait` 写 `cmd[-1]`），补 rc=0 无产物的失败回归。 | 高 | 否 — 代码与测试锁定已证实 | 已关闭（批次 1 · 窗口 3 复核通过） |
 | F-002 | P1 | 安全/配置（自检副作用） | `main.py:277-294`、`gui/theme.py:525-532,572-581,608-615`、`tui.py:100-112`、`tui/log_bridge.py:221-238` | 已证实（GUI 实测 + TUI 代码路径）：`main.py:281,291-292` 自检 `gui_smoke_test()` 创建 `ThemeManager` 并 `load_theme()` → `_ensure_icons()` 写 `history/.icons/<theme>`、`_save_pref()` 写 `history/.theme_pref`；本次 `main.py --self-test` 后 `history/.theme_pref` mtime 变为 12:30:13。TUI 自检在 `if MC_TUI_SMOKE`（`tui.py:117`）之前已执行 `install_tui_logging()`（打开/创建 `history/converter.log`）与 `_cleanup_stale_runtime()`（删除超龄 `tmp/subs`、`tmp/sprites`）。`docs/agent-guides/build-and-release.md:90` 与 `main.py:15-17,280` 明文声称“不写用户数据”。 | 自检/打包冒烟在用户目录或打包产物内创建/修改 `history/.theme_pref`、`.icons`、`converter.log`，并可能删除用户超龄临时文件；`ci.yml` package job 在 `MediaConverter-slim/` 内运行冒烟后上传整个目录，会把运行时 `history/` 带进 artifact；违反自检契约与最小副作用原则。 | 自检分支在任何用户数据/日志初始化之前执行（TUI 把自检判断提升到 install logging/cleanup 之前，或在 smoke 模式下跳过落盘/清理），并给 `ThemeManager` 提供不落盘/内存渲染模式；为 GUI/TUI 自检补“运行后数据根无新增/变更/删除”的真实测试。 | 高 | 否 — GUI 已实测；TUI 为确定代码路径 | 已关闭（批次 1 · 窗口 3 复核通过） |
@@ -188,7 +188,7 @@
 
 - 二进制与运行时目录：`.venv/`、`ffmpeg/`（`ffmpeg.exe`/`ffprobe.exe` 仅运行 `-version`/少量真实探测）、`libmpv/*.dll`、`ico/`、`docs/screenshots/`、`build/`、`dist*`、`MediaConverter*`、`history/`、`tmp/`、`undefined/`、根 `ffmpeg-20261219-201412.log`（按归约排除）。
 - GUI/TUI 超长文件未逐行穷读：`tui/app.py`（2558 行）、`gui/pages/edit_page.py`（2317）、`gui/widgets/param_panel.py`（1432）、`gui/widgets/timeline.py`（1184）、`gui/main_window.py`（1272）只按高风险入口/线程/IO/状态/异常点抽样；其余同类大文件仅静态扫描/测试覆盖。
-- 未做运行时交互验证：真实 Windows 托盘/窗口模态行为、真实 mpv 预览画面、真实 FFmpeg 编解码/GPU 硬件、Linux/macOS 实机行为（仅静态/gof 单元测试，当前主机为 Windows；跨平台结论以 CI 配置与夹具为准，未联网验证远端 CI 运行结果）。
+- 未做运行时交互验证：真实 Windows 托盘/窗口模态行为、真实 mpv 预览画面、真实 FFmpeg 编解码/GPU 硬件、Linux/macOS 实机行为（仅静态/GUI 单元测试，当前主机为 Windows；跨平台结论以 CI 配置与夹具为准，未联网验证远端 CI 运行结果）。
 - 未审查秘密凭据内容：`git ls-files` 无 `.env*`/`pem`/`key` 等文件；release secrets 仅按 YAML 表达式引用核对，未访问 GitHub secrets/值。
 - 未执行破坏性/修改性命令（如 ISCC 编译、安装包写入、升级依赖、清理真实 `history/`/`tmp/`）；未修改任何源码/配置/测试。
 
@@ -243,7 +243,7 @@
 ### 批次 1（P1 止血：F-001、F-002）
 
 - 修复基线：`911e4a9f2060e9c36d6f544e91a50e09ab077995`
-- 修改范围：`core/converter.py`、`core/Agent.md`、`gui/theme.py`、`gui/Agent.md`、`main.py`、`tui.py`、`tui/app.py`、`tui/Agent.md`、`tests/test_converter_core.py`、`tests/test_review_converter.py`、`tests/test_review_regressions.py`、`tests/test_review_build.py`、`tests/test_review_tui.py`
+- 修改范围：`core/converter.py`、`core/Agent.md`、`gui/theme.py`、`gui/Agent.md`、`main.py`、`tui.py`、`tui/app.py`、`tui/Agent.md`、`tests/test_converter_core.py`、`tests/test_review_converter.py`、`tests/test_review_regressions.py`、`tests/test_review_build.py`、`tests/test_review_tui.py`、`audit-report.md`
 - 窗口 3 复核结论：**可提交** —— F-001、F-002 均判定“已关闭”；`ruff check . --no-cache` 通过；定向 332 tests 与全量 2539 tests（skipped=20）通过；真实 `main.py --self-test` / `MC_TUI_SMOKE=1 tui.py` 运行前后 `history/`、`tmp/subs`、`tmp/sprites` 目录树快照无变化；未发现新增抑制注释、弱化断言、吞异常、误删引用、分层越界或新 P0/P1；未运行冻结产物冒烟。
 - 状态更新：F-001 → 已关闭；F-002 → 已关闭
 - 备注：F-011 中直接相关的测试桩/断言已随本批更新（rc=0 无产物失败、自检无副作用），但 F-011 其余测试缺口当时仍待处理（后续已在批次 3 关闭）。
@@ -252,7 +252,7 @@
 ### 批次 2（P2 缺陷修复：F-003、F-004、F-005、F-006）
 
 - 修复基线：`07ab632fc6068a81a499b7cb855160c898a9e51b`
-- 修改范围：`core/options.py`、`core/presets.py`、`core/converter.py`、`core/updater_script.py`、`core/Agent.md`、`gui/widgets/param_panel.py`、`gui/workers/edit_export_worker.py`、`gui/workers/update_worker.py`、`gui/dialogs/update_dialog.py`、`gui/main_window.py`、`gui/Agent.md`、`tui/modals_update.py`、`tui/Agent.md`、`scripts/gen_requirements_lock.py`、`.github/dependabot.yml`、`.github/workflows/ci.yml`、`docs/agent-guides/build-and-release.md`、`tests/test_presets.py`、`tests/test_param_panel.py`、`tests/test_review_converter.py`、`tests/test_edit_workers_extra.py`、`tests/test_gui_update_dialogs.py`、`tests/test_gui_main_window.py`、`tests/test_review_updater.py`、`tests/test_tui_update.py`、`tests/test_review_build.py`
+- 修改范围：`core/options.py`、`core/presets.py`、`core/converter.py`、`core/updater_script.py`、`core/Agent.md`、`gui/widgets/param_panel.py`、`gui/workers/edit_export_worker.py`、`gui/workers/update_worker.py`、`gui/dialogs/update_dialog.py`、`gui/main_window.py`、`gui/Agent.md`、`tui/modals_update.py`、`tui/Agent.md`、`scripts/gen_requirements_lock.py`、`.github/dependabot.yml`、`.github/workflows/ci.yml`、`docs/agent-guides/build-and-release.md`、`tests/test_presets.py`、`tests/test_param_panel.py`、`tests/test_review_converter.py`、`tests/test_edit_workers_extra.py`、`tests/test_gui_update_dialogs.py`、`tests/test_gui_main_window.py`、`tests/test_review_updater.py`、`tests/test_tui_update.py`、`tests/test_review_build.py`、`audit-report.md`
 - 窗口 3 复核结论：**可提交** —— F-003、F-004、F-005、F-006 均判定“已关闭”；`ruff check . --no-cache` 通过；定向 486 tests（skipped=4）与全量 2560 tests（skipped=20）通过；`gen_requirements_lock.py --check-direct` 当前仓库通过（22 包 / 106 哈希），临时副本篡改直接 pin 返回 exit 1（仅删除直接依赖的局限已记录）；确认 GUI 更新哈希在后台线程完成、`apply_update` 仍 fail-closed（期望值非空校验 + 更新器脚本 Get-FileHash）；未发现新增假修复/弱化断言/吞异常/误删引用/分层越界/新 P0/P1；未运行联网 `--check`/`--verify`、真实 PowerShell 更新、真实 CI。
 - 状态更新：F-003 → 已关闭；F-004 → 已关闭；F-005 → 已关闭；F-006 → 已关闭
 - 备注：F-011 中直接相关的测试缺口已随本批补齐（畸形预设、复用目录分段不混入旧文件、GUI 更新包后台哈希、依赖锁一致性），其余自检/其它测试项在批次 3 核对关闭。
@@ -262,8 +262,20 @@
 ### 批次 3（P3 清洁 + 文档同步与门禁固化：F-007、F-008、F-009、F-010、F-011、F-012）
 
 - 修复基线：`9927885f3273aa358ba5b26d71b5045908a55383`
-- 修改范围：`.github/workflows/ci.yml`、`AGENTS.md`、`core/converter.py`、`core/ffmpeg_setup.py`、`core/platform_compat.py`、`docs/CONTRIBUTING.md`、`docs/agent-guides/build-and-release.md`、`docs/agent-guides/platform.md`、`docs/agent-guides/testing.md`、`gui/dialogs/batch_dialog.py`、`gui/dialogs/update_dialog.py`、`gui/main_window.py`、`gui/pages/convert_page.py`、`gui/pages/settings_page.py`、`gui/widgets/history_table.py`、`gui/widgets/param_panel.py`、`gui/widgets/timeline.py`、`gui/workers/edit_export_worker.py`、`packaging/gen_icon.py`、`tests/test_ffmpeg_setup.py`、`tests/test_param_panel.py`、`tests/test_platform_compat.py`、`tests/test_review_build.py`、`tests/test_review_gui.py`
+- 修改范围：`.github/workflows/ci.yml`、`AGENTS.md`、`core/converter.py`、`core/ffmpeg_setup.py`、`core/platform_compat.py`、`docs/CONTRIBUTING.md`、`docs/agent-guides/build-and-release.md`、`docs/agent-guides/platform.md`、`docs/agent-guides/testing.md`、`gui/dialogs/batch_dialog.py`、`gui/dialogs/update_dialog.py`、`gui/main_window.py`、`gui/pages/convert_page.py`、`gui/pages/settings_page.py`、`gui/widgets/history_table.py`、`gui/widgets/param_panel.py`、`gui/widgets/timeline.py`、`gui/workers/edit_export_worker.py`、`packaging/gen_icon.py`、`tests/test_ffmpeg_setup.py`、`tests/test_param_panel.py`、`tests/test_platform_compat.py`、`tests/test_review_build.py`、`tests/test_review_gui.py`、`audit-report.md`
 - 窗口 3 复核结论：**可提交** —— F-007～F-012 均判定“已关闭”；清理后的生产路径 `ruff check ... --select F401,F841 --no-cache` 与 `ruff check . --no-cache` 通过；`tests.test_agents_docs`、`test_release_notes` 通过；定向 604 tests 与全量 2567 tests（skipped=20）通过；`--check-direct` 仍通过；基线 18 处死代码用 `git show` + stdin ruff 复现，清理无测试 patch/动态引用误删；F-009 Windows/POSIX helper 测试与 winget 集成用例通过；F-010 文档数字与 `release.yml` `require_count` 一致；F-011 五子项均逐项核验已有有效回归（本批未改其测试）；F-012 转义单测有效且无双重转义；未发现新增抑制/弱化断言/吞异常/误删引用/分层越界/新 P0/P1；未运行真实 GitHub Actions、Linux/macOS Qt 实机渲染与真实打包流程。
 - 状态更新：F-007 → 已关闭；F-008 → 已关闭；F-009 → 已关闭；F-010 → 已关闭；F-011 → 已关闭；F-012 → 已关闭（Linux/macOS 实机目视作为非阻断残余确认项）
 - 复核非阻断建议（留待后续清理，不阻断本批）：① F-009 的 `test_install_launch_flags_come_from_platform_compat` 可进一步断言 helper 被调用；② F-012 可在 Linux/macOS 实机抽查一次 tooltip/QMessageBox 显示；③ `tests/` 仍有 34 条历史 F401/F841（有意暂不纳入 CI 生产路径门禁），可后续单独清理并扩大门禁范围；④ F-008 的 mypy 仍为本地可选，若纳入 CI 需另行加入开发依赖/lock 并扩展 `files` 范围。
 - 建议提交信息：`fix: 清理生产死代码并固化 lint 门禁、同步平台与发布文档及富文本回归（F-007~F-012）`
+
+---
+
+## 9. 批准 backlog 修复记录（批次 4 · 用户批准第 1、5、6 项；第 4 项未批准）
+
+- 修复基线：`7a96ededb41528e216c533af0ec353b3e2cfab7b`
+- 授权范围：批准 backlog 第 1 项（mypy 纳入 CI）、第 5 项（`tests/` F401/F841 清理 + lint 门禁扩围）、第 6 项（a~g 残余收敛）；第 4 项（macOS 发版恢复）**未批准、未触碰**；第 2、3 项（F-012 实机目视、真实链路验证）留待后续验证步骤。
+- 修改范围：`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`AGENTS.md`、`audit-report.md`、`core/Agent.md`、`core/converter.py`、`core/edit.py`、`core/options.py`、`core/presets.py`、`docs/CONTRIBUTING.md`、`docs/agent-guides/build-and-release.md`、`docs/agent-guides/testing.md`、`pyproject.toml`、`requirements-dev.txt`、`requirements.lock`、`ruff.toml`、`scripts/e2e_smoke.py`、`scripts/gen_requirements_lock.py`、`scripts/verify_release.py`、`tests/` 下 21 个测试文件
+- 窗口 3 复核结论：**可提交** —— 第 1 / 5 / 6a~6g 均判定“已关闭”；第 4 项确认未触碰（`release.yml` 仅新增 mypy 步骤，macOS 暂停矩阵/资产断言未变）；`mypy` 通过（37 source files：31 core + 6 scripts）；`requirements.lock` 27 包 / 342 哈希（仅新增 mypy 及其依赖，既有包版本/哈希零变化）；`ruff check . --no-cache` 全仓通过（`ruff.toml` select 含 F401/F841，删除 CI 生产路径专项步骤）；`gen_requirements_lock.py --check-direct` 通过且删除直接依赖漂移被拒；全量 2576 tests（skipped=20）通过；`audit-report.md` 仅编辑性修正（F-001～F-012 发现行内容完全未变）；未发现新增抑制注释/弱化断言/吞异常/误删引用/分层越界/新 P0/P1；未运行联网 `--check`/`--verify`、全新 venv 安装、真实 GitHub Actions 与真实 FFmpeg/打包流程。
+- 状态更新：backlog 第 1 项 → 已关闭；第 5 项 → 已关闭；第 6 项（6a~6g）→ 已关闭；第 4 项 → 未批准/不执行；第 2、3 项 → 待后续验证。
+- 复核非阻断观察：① `tests/test_review_build.py` 对传递依赖由硬编码精确版本改为“存在 + 版本格式”断言（直接 pin 覆盖加强为全量）；② lock 中 `librt` 未带 PyPy 平台标记（生成器仅推导 `sys_platform` 的既有行为，CI CPython 3.12 满足依赖）；③ `_run_ffmpeg` docstring 写“分段成功后只填入”，实际为“整体成功返回前填入”，可后续对齐措辞（行为已符合失败为空契约）。
+- 建议提交信息：`ci: 纳入 mypy 与全仓 F401/F841 门禁，收敛批次 4 残余项`

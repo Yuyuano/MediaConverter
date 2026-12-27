@@ -104,6 +104,26 @@ class TestPresetStore(unittest.TestCase):
         })
         self.assertEqual(cleaned, {'width': 1920})
 
+    def test_options_to_dict_drops_empty_strings_keeps_valid_values(self):
+        """批次 4：清洗后为空串的字段不下发，合法值（含 0 / False）不被误删。"""
+        cleaned = presets.options_to_dict({
+            'codec': '', 'preset': '', 'bitrate': '', 'audio_bitrate': '',
+            'start_time': '', 'trim_duration': '', 'audio_codec': '',
+            'quality': 0, 'width': 0, 'stream_copy': False,
+            'rotate': 0, 'output_dir': '/tmp/out',
+        })
+        self.assertEqual(cleaned, {
+            'quality': 0, 'width': 0, 'stream_copy': False,
+            'rotate': 0, 'output_dir': '/tmp/out',
+        })
+        self.assertEqual(
+            presets.options_to_dict({
+                'codec': 'libx264', 'preset': 'medium', 'bitrate': '5M',
+                'start_time': '00:01:00', 'audio_codec': 'aac',
+            }),
+            {'codec': 'libx264', 'preset': 'medium', 'bitrate': '5M',
+             'start_time': '00:01:00', 'audio_codec': 'aac'})
+
     def test_malformed_option_types_are_coerced_or_dropped(self):
         """F-003：导入畸形 JSON 预设时只要字段类型非法就丢弃，绝不把原始值透传给 UI。"""
         source = Path(self._tmp.name) / 'bad.json'

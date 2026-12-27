@@ -31,7 +31,6 @@ import core.probe as probe_mod  # noqa: E402
 import core.target_size as target_size  # noqa: E402
 import core.updater as updater  # noqa: E402
 import core.validators as validators  # noqa: E402
-import core.sequence_export as sequence_export  # noqa: E402
 import pack_release  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
 

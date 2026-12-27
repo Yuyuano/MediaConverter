@@ -1,7 +1,6 @@
 import unittest
 import os
 import tempfile
-from pathlib import Path
 from core.validators import validate_extra_args, validate_output_dir, parse_size
 
 

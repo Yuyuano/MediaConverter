@@ -33,13 +33,10 @@ from PyQt6.QtCore import Qt  # noqa: E402
 from PyQt6.QtGui import QColor, QImage, QPixmap  # noqa: E402
 from PyQt6.QtWidgets import QApplication, QDialog, QMessageBox  # noqa: E402
 
-from core import platform_compat as pc  # noqa: E402
 from core import proxy_cache  # noqa: E402
 from core.app_settings import AppSettings  # noqa: E402
 from core.options import ConvertOptions  # noqa: E402
-from core.paths import tmp_dir  # noqa: E402
 from gui import anim  # noqa: E402
-from gui import design as D  # noqa: E402
 from gui.main_window import MainWindow  # noqa: E402
 from gui.pages.convert_page import ConvertPage  # noqa: E402
 from gui.pages.edit_page import EditPage  # noqa: E402

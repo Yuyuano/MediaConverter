@@ -20,7 +20,6 @@ import threading
 import time
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).parent))
@@ -579,6 +578,35 @@ class TestAtomicOutputReplacement(_TempCase):
         self.assertEqual(segments_out, [])
         self.assertEqual(old0.read_bytes(), b'OLD0')
 
+    def test_run_command_segment_getsize_failure_leaves_segments_out_empty(self):
+        """批次 4：分段改名成功后 getsize 失败仍属失败，segments_out 必须保持为空。"""
+        src = self._make('in.mp4', b'source')
+        old0 = self._make('out_part_000.mp4', b'OLD0')
+        pattern = str(self.dir / 'out_part_%03d.mp4')
+        cmd = ['/fake/ffmpeg', '-y', '-i', str(src), '-f', 'segment', pattern]
+        captured = []
+
+        def make_proc(c):
+            tmp_pattern = c[-1]
+
+            def on_wait():
+                Path(tmp_pattern.replace('%03d', '000')).write_bytes(b'NEW0')
+
+            return _FakeProc(returncode=0, on_wait=on_wait)
+
+        segments_out = ['stale.mp4']
+        with patch('core.converter.subprocess.Popen',
+                   side_effect=self._popen_factory(make_proc, captured)), \
+                patch.object(self.conv, 'get_duration', return_value=10.0), \
+                patch('core.converter.os.path.getsize',
+                      side_effect=OSError('denied')):
+            result = self.conv.run_command(
+                cmd, str(src), str(self.dir / 'out_part_000.mp4'),
+                segments_out=segments_out)
+        self.assertFalse(result)
+        self.assertEqual(segments_out, [])
+        self.assertEqual(old0.read_bytes(), b'NEW0')
+
     def test_split_segments_failure_preserves_old_and_success_promotes(self):
         src = self._make('in.mp4', b'source')
         out_dir = self.dir / 'parts'
@@ -936,10 +964,6 @@ class TestCallbacksAndSanitizing(_TempCase):
 
         self.conv.set_callbacks(on_log=boom, on_progress=boom,
                                 on_progress_pct=boom, on_eta=boom)
-        proc = _FakeProc(
-            returncode=0,
-            lines=['frame=10 time=00:00:05.00 speed=1.0x\n'],
-            on_wait=lambda: Path(out).write_bytes(b'NEW'))
         # 临时输出路径在 Popen 时才知道：用闭包改写
         captured = {}
 
