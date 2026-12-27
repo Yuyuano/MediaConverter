@@ -252,7 +252,8 @@ class MediaConverterTUI(App):
     ]
 
     def __init__(self, converter: Optional[MediaConverter] = None,
-                 update_settings: Optional[updater.UpdateSettings] = None):
+                 update_settings: Optional[updater.UpdateSettings] = None,
+                 *, smoke: bool = False):
         """
         初始化应用
 
@@ -260,13 +261,21 @@ class MediaConverterTUI(App):
             converter: 可注入的转换器（测试用）；None 时新建一个
             update_settings: 可注入的更新设置（测试用）；None 时读取
                 ``history/update.json``（与 GUI 共用同一份偏好）
+            smoke: 打包自检模式：不创建转换器、不读偏好、不访问磁盘运行时数据
         """
         super().__init__()
         # 先静音控制台日志，再创建 converter：Textual 启动空窗期产生的日志
         # 同样不能写终端（入口 tui.py 已经关过一次闸门，此处兜底）
         self._muted_console = mute_console_logging()
+        self._smoke = bool(smoke)
 
-        self.converter = converter if converter is not None else MediaConverter()
+        if converter is not None:
+            self.converter = converter
+        elif self._smoke:
+            # 自检不创建 MediaConverter（其 HistoryManager 会创建 history/）
+            self.converter = None
+        else:
+            self.converter = MediaConverter()
         self.sub_title = t('媒体格式转换工具', 'Media conversion tool')
 
         self._media_type = 'video'
@@ -309,7 +318,8 @@ class MediaConverterTUI(App):
         # 更新设置（history/update.json，与 GUI 共用）与构建形态（决定更新包类型）
         self._update_settings = (
             update_settings if update_settings is not None
-            else updater.UpdateSettings.load()
+            else (updater.UpdateSettings() if self._smoke
+                  else updater.UpdateSettings.load())
         )
         self._build_info = updater.detect_build_info('tui')
         # 同一版本在一次会话内只自动提醒一次（「下次再说」也记在这里）
@@ -317,7 +327,7 @@ class MediaConverterTUI(App):
         # 自动检查每会话最多触发一次（避免安装 FFmpeg 后重新初始化时重复请求）
         self._auto_check_started = False
         # 主题（明 / 暗）与历史记录回放
-        self._theme_name = _load_theme_pref()
+        self._theme_name = THEME_DARK if self._smoke else _load_theme_pref()
         self._history_records: List[Dict] = []
         self._row_records: List[Optional[Dict]] = []
         self._visible_records: List[Optional[Dict]] = []
@@ -539,9 +549,10 @@ class MediaConverterTUI(App):
         self._set_display('#size-row', False)   # 自定义分辨率输入默认隐藏
         self.theme = self._theme_name
         self._refresh_theme_label()
-        # 预设 / 历史都是磁盘 I/O：放后台线程加载，完成后回填界面（不卡启动）
-        self._presets_job()
-        self._history_job()
+        if not self._smoke:
+            # 预设 / 历史都是磁盘 I/O：放后台线程加载，完成后回填界面（不卡启动）
+            self._presets_job()
+            self._history_job()
         self._log_handler = attach_tui_log_handler(
             self._on_log_record, record_filter=self._keep_log_record)
         if self._muted_console is None:
@@ -551,7 +562,8 @@ class MediaConverterTUI(App):
         pending, self._pending_events = self._pending_events, []
         for kind, args in pending:
             self._apply_event(kind, *args)
-        self._init_runtime()
+        if not self._smoke:
+            self._init_runtime()
 
     def on_unmount(self) -> None:
         """退出前：清理子进程、摘下日志 handler、恢复控制台闸门"""
@@ -562,10 +574,11 @@ class MediaConverterTUI(App):
         self._install_cancel_event.set()
         # converter.cleanup() 现在只 terminate/kill、不 wait（Popen 由持有它的
         # 工作线程 finally 回收），所以 UI 线程直接调用不会阻塞退出。
-        try:
-            self.converter.cleanup()
-        except (OSError, RuntimeError):
-            logger.warning('退出时清理转换器失败', exc_info=True)
+        if self.converter is not None:
+            try:
+                self.converter.cleanup()
+            except (OSError, RuntimeError):
+                logger.warning('退出时清理转换器失败', exc_info=True)
         detach_tui_log_handler(self._log_handler)
         self._log_handler = None
         restore_console_logging(self._muted_console)

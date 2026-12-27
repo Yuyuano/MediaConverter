@@ -22,7 +22,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 | `widgets/` | `sidebar`（可展开任务树：一级模块 + 二级任务；`NAV_TREE` / `route_changed(str)`）/ `side_drawer`（右侧高级设置抽屉：遮罩点击 / Esc / 收起按钮关闭，宽 780）/ `background`（`BackgroundHost` 壁纸绘制层：cover / contain / stretch、透明度、主题遮罩、模糊缓存；解码上限 `min(2×主屏, 3840×2160)`，>4M 像素用 `PerformanceHint`）/ `param_panel` / `form_helpers` / `progress_panel`（日志 `setMaximumBlockCount(2000)`、进度动画复用 + 10Hz 节流）/ `file_drop` / `format_selector` / `history_table` / `card` / `responsive` / `media_pool`（视频池：多选导入 / 拖拽 MIME / 双击加入时间轴）/ `preview_stage`（按显示比例摆放 mpv 视频层，消除黑边）/ `timeline`（QGraphicsView 多段时间轴：每段胶片条 + 段分隔 + 游标 + 入出点手柄 + 缩放 / 关键帧吸附 + 拖放插入 + 素材块拖拽换位 + 右键删除 + 中键裁断 `clip_split_requested`；尾格 clipping 不压缩；`_offsets` 前缀和 + 雪碧图变更清 `_pixmap_cache`）/ `crop_overlay`（交互式框选裁剪：源帧定格 + 8 手柄 + 比例锁定 + 回车/Esc，与数值框双向同步；提示用 `ElidedLabel` 单行、控制条 `ResponsiveRow` 换行、画布最小高 120；`_CropCanvas.interaction_finished` 只在松手时通知重排）/ `edit_advanced`（速度/降噪/补帧/分析/字幕/水印/元数据/分段面板） |
 | `dialogs/` | 批量 / 媒体信息 / 关于 / 更新提醒 |
 | `workers/` | QThread 封装：转换、批量、GPU 检测、裁剪、信息、缩略图、安装 FFmpeg、更新；`edit_workers`（雪碧图 / 关键帧）、`analysis_worker`（`AnalysisWorker` 分析 / `StreamsWorker` 轨道列表）、`edit_export_worker`（高级导出）、`proxy_worker`（720p 预览代理生成 / 进度 / 取消） |
-| `theme.py` + `styles/material.qss` | 双主题 token + QSS 模板（`{token}` 占位） |
+| `theme.py` + `styles/material.qss` | 双主题 token + QSS 模板（`{token}` 占位）；`ThemeManager(..., isolated=True)` 不读写偏好 / 图标缓存（图标在内存渲染并校验，供打包自检） |
 | `design.py` | 布局数字唯一来源（间距 / 圆角 / 控件高度 / 断点 / 快捷键序列） |
 | `anim.py` | 动效唯一来源：WinUI 时长档位、cubic-bezier 缓动、页面刷新过渡、系统动画开关 |
 

@@ -277,7 +277,8 @@ def configure_application(app, root: Path) -> None:
 def gui_smoke_test() -> int:
     """打包产物冒烟：验证 Qt / 主题 QSS / SVG 图标在冻结环境里能加载。
 
-    只创建 QApplication + ThemeManager，不启动主窗口、不进入事件循环、不读写用户
+    只创建 QApplication + 隔离模式的 ThemeManager（图标在内存渲染校验、不读写
+    ``history/`` 偏好与图标缓存），不启动主窗口、不进入事件循环、不读写用户
     数据、不联网；CI 里用 ``MC_GUI_SMOKE=1``（或 ``--self-test``）运行打包后的 exe，
     能抓住 onedir 漏 data 文件、QSS 模板缺失、图标渲染失败这类"能打包但装完打不开"
     的问题。语义与退出码见模块文档「自检开关」：``0`` 通过、``1`` QSS 为空；
@@ -288,8 +289,10 @@ def gui_smoke_test() -> int:
     from gui.theme import ThemeManager
 
     app = QApplication.instance() or QApplication([])
-    manager = ThemeManager(app, Path(__file__).parent)
+    manager = ThemeManager(app, Path(__file__).parent, isolated=True)
     manager.load_theme(manager.current)
+    if not manager.verify_icons():
+        raise RuntimeError('GUI 自检失败：SVG 图标无法渲染')
     app.processEvents()
     return 0 if manager.qss_text() else 1
 

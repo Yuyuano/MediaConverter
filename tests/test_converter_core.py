@@ -277,22 +277,34 @@ class TestMediaConverterRunFfmpeg(unittest.TestCase):
         self.conv = MediaConverter()
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
         self.conv._ffmpeg_mgr.ffprobe_path = '/fake/ffprobe'
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-tests-')
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
+
+    @staticmethod
+    def _write_temp_output(mock_popen, data=b'x' * 1024):
+        """在 wait() 期间按真实 FFmpeg 的写法生成临时输出，返回 rc=0。"""
+        def _produce(timeout=None):
+            Path(mock_popen.call_args[0][0][-1]).write_bytes(data)
+            return 0
+        return _produce
 
     @patch('subprocess.Popen')
-    @patch('os.path.getsize', return_value=1024)
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
-    def test_run_ffmpeg_success(self, mock_dur, mock_size, mock_popen):
+    def test_run_ffmpeg_success(self, mock_dur, mock_popen):
+        output = str(self.workdir / 'out.mp4')
         mock_proc = MagicMock()
         mock_proc.stdout = iter(['frame=100 time=00:00:30.00 speed=2.0x\n'])
-        mock_proc.wait.return_value = None
         mock_proc.returncode = 0
         mock_proc.poll.return_value = 0
+        mock_proc.wait.side_effect = self._write_temp_output(mock_popen)
         mock_popen.return_value = mock_proc
         self.conv.history = MagicMock()
 
-        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
-        result = self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4', ConvertOptions())
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', output]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4', ConvertOptions())
         self.assertTrue(result)
+        self.assertTrue(Path(output).is_file())
         self.conv.history.add_record.assert_called_once()
 
     @patch('subprocess.Popen')
@@ -309,6 +321,55 @@ class TestMediaConverterRunFfmpeg(unittest.TestCase):
         result = self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4', ConvertOptions())
         self.assertFalse(result)
 
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_run_ffmpeg_rc_zero_without_output_is_failure(self, mock_dur, mock_popen):
+        """F-001：rc==0 却没写出任何临时输出时必须判失败，不能记成功/写历史。"""
+        output = str(self.workdir / 'out.mp4')
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter([])
+        mock_proc.returncode = 0
+        mock_proc.poll.return_value = 0
+        mock_proc.wait.return_value = 0
+        mock_popen.return_value = mock_proc
+        self.conv.history = MagicMock()
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', output]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4', ConvertOptions())
+
+        self.assertFalse(result)
+        self.assertFalse(Path(output).exists())
+        self.conv.history.add_record.assert_not_called()
+        self.assertTrue(any(lvl == 'error' and '转换失败' in msg for lvl, msg in logs))
+        self.assertFalse(list(self.workdir.glob('.*mc-tmp*')))
+
+    @patch('subprocess.Popen')
+    @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
+    def test_run_ffmpeg_rc_zero_without_segment_output_is_failure(self, mock_dur, mock_popen):
+        """F-001：分段命令 rc==0 但未生成任何分段文件时同样必须判失败。"""
+        mock_proc = MagicMock()
+        mock_proc.stdout = iter([])
+        mock_proc.returncode = 0
+        mock_proc.poll.return_value = 0
+        mock_proc.wait.return_value = 0
+        mock_popen.return_value = mock_proc
+        self.conv.history = MagicMock()
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+
+        pattern = str(self.workdir / 'out_part_%03d.mp4')
+        output = str(self.workdir / 'out_part_000.mp4')
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', '-f', 'segment', pattern]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4', ConvertOptions())
+
+        self.assertFalse(result)
+        self.assertFalse(Path(output).exists())
+        self.conv.history.add_record.assert_not_called()
+        self.assertTrue(any(lvl == 'error' and '转换失败' in msg for lvl, msg in logs))
+        self.assertFalse(list(self.workdir.glob('.*mc-tmp*')))
+
     @patch('subprocess.Popen', side_effect=OSError("file not found"))
     def test_run_ffmpeg_exception(self, mock_popen):
         cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
@@ -318,31 +379,35 @@ class TestMediaConverterRunFfmpeg(unittest.TestCase):
     @patch('subprocess.Popen')
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
     def test_run_ffmpeg_eta_emitted(self, mock_dur, mock_popen):
+        output = str(self.workdir / 'out.mp4')
         mock_proc = MagicMock()
         mock_proc.stdout = iter(['frame=100 time=00:00:30.00 speed=2.0x\n'])
-        mock_proc.wait.return_value = None
         mock_proc.returncode = 0
         mock_proc.poll.return_value = 0
+        mock_proc.wait.side_effect = self._write_temp_output(mock_popen)
         mock_popen.return_value = mock_proc
 
         eta_signals = []
         self.conv.set_callbacks(on_eta=lambda eta: eta_signals.append(eta))
-        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
-        self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4', ConvertOptions())
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', output]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4', ConvertOptions())
+        self.assertTrue(result)
         self.assertTrue(any('ETA' in e for e in eta_signals))
 
     @patch('subprocess.Popen')
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
     def test_run_ffmpeg_process_cleaned_up(self, mock_dur, mock_popen):
+        output = str(self.workdir / 'out.mp4')
         mock_proc = MagicMock()
         mock_proc.stdout = iter([])
-        mock_proc.wait.return_value = None
         mock_proc.returncode = 0
         mock_proc.poll.return_value = 0
+        mock_proc.wait.side_effect = self._write_temp_output(mock_popen)
         mock_popen.return_value = mock_proc
 
-        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
-        self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4', ConvertOptions())
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', output]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4', ConvertOptions())
+        self.assertTrue(result)
         self.assertEqual(len(self.conv._active_processes), 0)
 
     @patch('subprocess.Popen')
@@ -673,15 +738,20 @@ class TestRunFfmpegCompletionDetection(unittest.TestCase):
         mock_proc.stdout = iter(['frame=1 time=00:00:01.00\n'])
         mock_proc.returncode = None      # 读取结束时尚未回收 → 旧实现判失败
         mock_proc.poll.return_value = None
-        mock_proc.wait.return_value = 0  # wait() 才能拿到真实返回码
+
+        def _produce(timeout=None):
+            Path(mock_popen.call_args[0][0][-1]).write_bytes(b'x' * 4096)
+            return 0  # wait() 才能拿到真实返回码
+
+        mock_proc.wait.side_effect = _produce
         mock_popen.return_value = mock_proc
-        Path(self.out).write_bytes(b'x' * 4096)
 
         cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', self.out]
         result = self.conv._run_ffmpeg(cmd, 'in.mp4', self.out, '.mp4', ConvertOptions())
 
         self.assertTrue(result)
         self.assertTrue(mock_proc.wait.called, "必须在读取结束后显式 wait() 回收返回码")
+        self.assertTrue(Path(self.out).is_file())
         self.conv.history.add_record.assert_called_once()
 
     @patch('subprocess.Popen')
@@ -1024,35 +1094,48 @@ class TestProgressDurationBaseline(unittest.TestCase):
         self.conv = MediaConverter()
         self.conv._ffmpeg_mgr.ffmpeg_path = '/fake/ffmpeg'
         self.conv.history = MagicMock()
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-tests-')
+        self.addCleanup(self._tmp.cleanup)
+        self.workdir = Path(self._tmp.name)
 
-    def _proc(self):
+    @staticmethod
+    def _proc(mock_popen):
         proc = MagicMock()
         proc.stdout = iter(['frame=100 time=00:00:05.00 speed=1.0x\n'])
-        proc.wait.return_value = None
         proc.returncode = 0
         proc.poll.return_value = 0
+
+        def _produce(timeout=None):
+            Path(mock_popen.call_args[0][0][-1]).write_bytes(b'x' * 256)
+            return 0
+
+        proc.wait.side_effect = _produce
         return proc
 
     @patch('subprocess.Popen')
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
     def test_progress_duration_overrides_source_duration(self, mock_dur, mock_popen):
-        mock_popen.return_value = self._proc()
+        mock_popen.return_value = self._proc(mock_popen)
+        output = str(self.workdir / 'out.mp4')
         pct = []
         self.conv.set_callbacks(on_progress_pct=lambda p: pct.append(p))
-        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
-        self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4',
-                              ConvertOptions(), progress_duration=10.0)
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', output]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4',
+                                       ConvertOptions(), progress_duration=10.0)
+        self.assertTrue(result)
         self.assertTrue(pct)
         self.assertEqual(pct[0], 50)
 
     @patch('subprocess.Popen')
     @patch('core.converter.MediaConverter.get_duration', return_value=60.0)
     def test_without_progress_duration_uses_source(self, mock_dur, mock_popen):
-        mock_popen.return_value = self._proc()
+        mock_popen.return_value = self._proc(mock_popen)
+        output = str(self.workdir / 'out.mp4')
         pct = []
         self.conv.set_callbacks(on_progress_pct=lambda p: pct.append(p))
-        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', 'out.mp4']
-        self.conv._run_ffmpeg(cmd, 'in.mp4', 'out.mp4', '.mp4', ConvertOptions())
+        cmd = ['/fake/ffmpeg', '-y', '-i', 'in.mp4', output]
+        result = self.conv._run_ffmpeg(cmd, 'in.mp4', output, '.mp4', ConvertOptions())
+        self.assertTrue(result)
         self.assertTrue(pct)
         self.assertLess(pct[0], 20)
 

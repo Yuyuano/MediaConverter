@@ -454,24 +454,32 @@ _SVG_TEMPLATE = (
 )
 
 
+def render_icon_svgs(tokens: Dict[str, str]) -> Dict[str, str]:
+    """按当前主题色在内存生成全部 SVG 图标（不落盘；供隔离模式 / 自检校验）。"""
+    svgs: Dict[str, str] = {}
+    for name, body in _ICON_BODIES.items():
+        for variant, token_key in ICON_VARIANTS.items():
+            color = tokens.get(token_key, '#888888')
+            svgs[f'{name}-{variant}.svg'] = _SVG_TEMPLATE.format(
+                color=color, body=body)
+    return svgs
+
+
 def render_icons(tokens: Dict[str, str], out_dir: Path) -> Path:
     """把图标集按当前主题色渲染成 SVG 缓存，返回目录。
 
     只在内容变化时写盘，主题切换的额外开销可忽略。
     """
     out_dir.mkdir(parents=True, exist_ok=True)
-    for name, body in _ICON_BODIES.items():
-        for variant, token_key in ICON_VARIANTS.items():
-            color = tokens.get(token_key, '#888888')
-            svg = _SVG_TEMPLATE.format(color=color, body=body)
-            path = out_dir / f'{name}-{variant}.svg'
-            try:
-                if path.exists() and path.read_text(encoding='utf-8') == svg:
-                    continue
-                path.write_text(svg, encoding='utf-8')
-            except OSError as e:  # 缓存目录不可写时降级：图标缺失不影响功能
-                logger.debug(f"icon cache write failed: {e}")
-                return out_dir
+    for filename, svg in render_icon_svgs(tokens).items():
+        path = out_dir / filename
+        try:
+            if path.exists() and path.read_text(encoding='utf-8') == svg:
+                continue
+            path.write_text(svg, encoding='utf-8')
+        except OSError as e:  # 缓存目录不可写时降级：图标缺失不影响功能
+            logger.debug(f"icon cache write failed: {e}")
+            return out_dir
     return out_dir
 
 
@@ -482,16 +490,22 @@ class ThemeManager:
     _LOG_COLORS = {'dark': LOG_COLORS_MD3, 'light': LOG_COLORS_MD3_LIGHT}
     DEFAULT_THEME = 'light'      # 蓝白主色调：默认浅色
 
-    def __init__(self, app, root: Path):
+    def __init__(self, app, root: Path, *, isolated: bool = False):
         self._app = app
         self._root = Path(root)
         self._template_path = self._root / "gui" / "styles" / "material.qss"
-        # 偏好与图标缓存写在运行时数据目录（程序目录不可写时自动回落用户目录，
-        # 见 core.paths）；Windows 上仍是 <程序目录>/history。
-        data_dir = app_paths.history_dir()
-        self._pref_path = data_dir / ".theme_pref"
-        self._icon_root = data_dir / ".icons"
-        self._current = self._load_pref()
+        self._isolated = bool(isolated)
+        self._pref_path: Optional[Path] = None
+        self._icon_root: Optional[Path] = None
+        self._icon_svgs: Dict[str, str] = {}
+        self._current = self.DEFAULT_THEME
+        if not self._isolated:
+            # 偏好与图标缓存写在运行时数据目录（程序目录不可写时自动回落用户目录，
+            # 见 core.paths）；Windows 上仍是 <程序目录>/history。
+            data_dir = app_paths.history_dir()
+            self._pref_path = data_dir / ".theme_pref"
+            self._icon_root = data_dir / ".icons"
+            self._current = self._load_pref()
         self._glass_background = False
         self._template = ""
         self._icon_dir: Optional[Path] = None
@@ -523,13 +537,54 @@ class ThemeManager:
         return str(self._icon_dir / f'{name}-{variant}.svg')
 
     def _ensure_icons(self):
+        if self._isolated:
+            # 隔离模式（打包自检）：只在内存渲染 SVG，不创建 history/.icons
+            self._icon_svgs = render_icon_svgs(self.tokens)
+            self._icon_dir = None
+            return
+        icon_root = self._icon_root
+        if icon_root is None:
+            return
         try:
-            self._icon_dir = render_icons(self.tokens, self._icon_root / self._current)
+            self._icon_dir = render_icons(self.tokens, icon_root / self._current)
         except OSError:
             # 图标根在 history/ 下（已按 paths 回落用户目录）；只有渲染/写入
             # 异常时才退到用户数据目录，绝不写系统临时目录。
             fallback = app_paths.user_data_dir() / 'icons' / self._current
             self._icon_dir = render_icons(self.tokens, fallback)
+
+    def verify_icons(self) -> bool:
+        """校验当前主题的 SVG 图标能被 Qt 解析（供打包自检；不写盘）。
+
+        Returns:
+            bool: True 表示全部图标有效；缺图标 / 无法渲染返回 False
+        """
+        if self._icon_svgs:
+            svgs = dict(self._icon_svgs)
+        elif self._icon_dir is not None:
+            try:
+                svgs = {
+                    path.name: path.read_text(encoding='utf-8')
+                    for path in self._icon_dir.glob('*.svg')
+                }
+            except OSError:
+                return False
+        else:
+            return False
+        if not svgs:
+            return False
+        try:
+            from PyQt6.QtCore import QByteArray
+            from PyQt6.QtSvg import QSvgRenderer
+        except ImportError:
+            return False
+        for svg in svgs.values():
+            if not svg:
+                return False
+            renderer = QSvgRenderer(QByteArray(svg.encode('utf-8')))
+            if not renderer.isValid():
+                return False
+        return True
 
     # ── 主题切换 ──
     def qss_text(self) -> str:
@@ -541,7 +596,8 @@ class ThemeManager:
         if not self._template:
             return ''
         tokens = dict(self.tokens)
-        tokens['icons_dir'] = (self._icon_dir or self._icon_root).as_posix()
+        icons_root = self._icon_dir or self._icon_root or (self._root / '.icons')
+        tokens['icons_dir'] = icons_root.as_posix()
         # 字体栈按平台注入（Windows 前缀与改造前一致，Linux/macOS 追加 CJK 回退）
         tokens['font_family'] = gui_font_family_token()
         tokens['font_mono'] = monospace_font_family_token()
@@ -595,9 +651,12 @@ class ThemeManager:
 
     # ── 偏好持久化 ──
     def _load_pref(self) -> str:
+        pref_path = self._pref_path
+        if pref_path is None:
+            return self.DEFAULT_THEME
         try:
-            if self._pref_path.exists():
-                data = json.loads(self._pref_path.read_text(encoding='utf-8'))
+            if pref_path.exists():
+                data = json.loads(pref_path.read_text(encoding='utf-8'))
                 name = data.get('theme', self.DEFAULT_THEME)
                 if name in self.THEMES:
                     return name
@@ -606,9 +665,12 @@ class ThemeManager:
         return self.DEFAULT_THEME
 
     def _save_pref(self):
+        pref_path = self._pref_path
+        if pref_path is None:
+            return
         try:
-            self._pref_path.parent.mkdir(parents=True, exist_ok=True)
-            self._pref_path.write_text(
+            pref_path.parent.mkdir(parents=True, exist_ok=True)
+            pref_path.write_text(
                 json.dumps({'theme': self._current}), encoding='utf-8'
             )
         except OSError as e:

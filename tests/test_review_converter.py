@@ -359,6 +359,25 @@ class TestAtomicOutputReplacement(_TempCase):
         self.assertEqual(list(self.dir.glob('.*mc-tmp*')), [])
         self.conv.history.add_record.assert_not_called()
 
+    def test_missing_output_with_rc0_preserves_existing_output(self):
+        """F-001：rc==0 但未生成临时输出必须失败，不能覆盖旧成品或写历史。"""
+        src = self._make('in.mp4', b'source')
+        out = self._make('out.mp4', b'OLD-CONTENT')
+        captured = []
+        logs = []
+        self.conv.set_callbacks(on_log=lambda lvl, msg: logs.append((lvl, msg)))
+        proc = _FakeProc(returncode=0, lines=[])
+
+        with patch('core.converter.subprocess.Popen',
+                   side_effect=self._popen_factory(lambda cmd: proc, captured)), \
+                patch.object(self.conv, 'get_duration', return_value=10.0):
+            result = self.conv.convert(str(src), str(out), ConvertOptions())
+        self.assertFalse(result)
+        self.assertEqual(out.read_bytes(), b'OLD-CONTENT', '无输出不能破坏旧成品')
+        self.assertEqual(list(self.dir.glob('.*mc-tmp*')), [])
+        self.conv.history.add_record.assert_not_called()
+        self.assertTrue(any(lvl == 'error' and '转换失败' in msg for lvl, msg in logs))
+
     def test_cancelled_conversion_preserves_existing_output(self):
         src = self._make('in.mp4', b'source')
         out = self._make('out.mp4', b'OLD-CONTENT')

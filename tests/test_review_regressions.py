@@ -142,7 +142,7 @@ class TestHistoryReviewRegressions(_TempCase):
         mock_proc.poll.return_value = 0
 
         def _produce(timeout=None):
-            output.write_bytes(b'x' * 4096)
+            Path(mock_popen.call_args[0][0][-1]).write_bytes(b'x' * 4096)
             return 0
 
         mock_proc.wait.side_effect = _produce

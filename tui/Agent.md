@@ -6,7 +6,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 
 | 文件 | 职责 |
 |---|---|
-| `tui.py` | 入口：关控制台日志闸门 → 装日志 → 定语言 → **再** `import tui.app`；`_prepare_stdio()` 三平台统一 UTF-8 重配置；`_cleanup_stale_runtime()` 在 `main()` 启动 App/自检前调用 `core.export_plan.cleanup_stale()` + `core.sprites.cleanup_stale()`；`MC_TUI_SMOKE=1` 为无头自检（精确值 `'1'`，不交互、不联网，退出码 0/非 0/130） |
+| `tui.py` | 入口：`MC_TUI_SMOKE=1` 自检分流必须在装日志 / 启动清理之前（自检不安装日志、不清理 tmp、不写用户数据）；正常路径：关控制台日志闸门 → 装日志 → 定语言 → **再** `import tui.app`；`_prepare_stdio()` 三平台统一 UTF-8 重配置；`_cleanup_stale_runtime()` 在正常 `main()` 启动 App 前调用 `core.export_plan.cleanup_stale()` + `core.sprites.cleanup_stale()`；`MC_TUI_SMOKE=1` 为无头自检（精确值 `'1'`，不交互、不联网，退出码 0/非 0/130） |
 | `tui/app.py` | 只做 UI：`MediaConverterTUI`（CSS / `BINDINGS` / `compose` / `@work(thread=True)` 启动器 / `call_from_thread` 落点 / 主题偏好）。弹窗与辅助函数已拆分到下面几行，并在本文件 re-export |
 | `tui/modals_files.py` | 文件相关弹窗：`OverwriteModal` / `TextPromptModal` / `BatchModal` / `CommandModal` |
 | `tui/modals_install.py` | `InstallFFmpegModal`（winget 自动安装询问 / 手动命令提示） |
@@ -22,7 +22,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
 
 ## 硬约束
 
-- **入口顺序**：`log_bridge.set_console_enabled(False)` 必须先于 `from tui.app import ...`；`configure_language()` 也要先，因为 `BINDINGS` 文案在类定义时生成，且启动空窗期的日志会糊掉终端界面。
+- **入口顺序**：`MC_TUI_SMOKE=1` 自检在任何日志 / 启动清理 / 用户数据初始化之前分流；正常路径 `log_bridge.set_console_enabled(False)` 必须先于 `from tui.app import ...`；`configure_language()` 也要先，因为 `BINDINGS` 文案在类定义时生成，且启动空窗期的日志会糊掉终端界面。自检模式传入 `MediaConverterTUI(smoke=True)`：不创建转换器、不读主题/更新偏好、不启动历史/预设后台加载与 FFmpeg 初始化、不挂文件日志。
 - **线程模型**：bootstrap / probe / convert / batch / crop detect 全部 `@work(thread=True)`；后台线程只能经 `call_from_thread`（统一走 `App._post()`）改 UI。
 - **模态互斥**：启动任务的 `action_*`（convert / batch / preview / probe / detect_crop）先查 `_reject_when_modal()`；`_on_overwrite_decided` / `_on_batch_text` 回调里再查一次 `_ensure_idle()`。Textual 的按键会冒泡到 App，不拦就会在覆盖确认窗上再叠一层。`check_action` 对 `q` / `r` / `ctrl+r` / `t` / `z` / `f` 在弹窗打开时也拦截；`on_button_pressed` 遇到弹窗按钮冒泡 `event.stop()`。
 - **远程/用户文本不可走 markup**：Release notes、FFmpeg stderr、文件路径、水印文字等进入 `Static` / 弹窗时必须 `markup=False` 或转义；否则 `[FIX]`、`[#123]`、`[hevc @ 0x…]` 会触发 `MarkupError`。日志面板同样 `markup=False`。

@@ -11,6 +11,7 @@
 """
 
 import asyncio
+import hashlib
 import importlib.util
 import logging
 import os
@@ -72,6 +73,20 @@ BOOTSTRAP_OK = {
     'ok': True, 'ffmpeg': 'ffmpeg.exe', 'source': 'system',
     'gpu_type': None, 'gpu_name': '',
 }
+
+
+def _snapshot_tree(root: Path):
+    """记录目录树内每个条目的类型 / mtime / 大小 / 哈希（自检无副作用断言用）。"""
+    entries = []
+    for path in sorted(root.rglob('*')):
+        rel = path.relative_to(root).as_posix()
+        info = path.stat()
+        if path.is_dir():
+            entries.append((rel, 'dir', info.st_mtime_ns))
+        else:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries.append((rel, 'file', info.st_mtime_ns, info.st_size, digest))
+    return entries
 
 
 # ==================== 共享 App 会话 ====================
@@ -1224,11 +1239,49 @@ class TestEntryStartup(unittest.TestCase):
 
     def test_entry_wires_cleanup_and_documents_smoke_switch(self):
         source = (ROOT / 'tui.py').read_text(encoding='utf-8')
-        smoke_gate = source.index("if os.environ.get('MC_TUI_SMOKE') == '1'")
-        self.assertLess(source.index('_cleanup_stale_runtime()'), smoke_gate,
-                        '启动清理必须在进入 App / 自检之前调用')
+        main_source = source[source.index('def main() -> int:'):]
+        smoke_gate = main_source.index("if os.environ.get('MC_TUI_SMOKE') == '1'")
+        self.assertLess(
+            smoke_gate, main_source.index('install_tui_logging()'),
+            '自检必须在安装日志（创建/打开 history/converter.log）之前执行')
+        self.assertLess(
+            smoke_gate, main_source.index('_cleanup_stale_runtime()'),
+            '自检必须在启动清理（可能删除 tmp/subs、tmp/sprites）之前执行')
         self.assertIn('退出码', source)
         self.assertIn('MEDIACONVERTER_NO_UPDATE_CHECK', source)
+
+    def test_smoke_mode_leaves_data_root_untouched(self):
+        """F-002：真实 TUI 自检不创建/修改/删除数据根内任何文件，也不做启动清理。"""
+        entry = self._load_entry()
+        with tempfile.TemporaryDirectory(prefix='mediaconverter-tui-smoke-') as tmp:
+            root = Path(tmp)
+            history = root / 'history'
+            history.mkdir(parents=True)
+            (history / 'converter.log').write_text('existing log\n', encoding='utf-8')
+            (history / '.tui_theme_pref').write_text('textual-light', encoding='utf-8')
+            (history / 'update.json').write_text('{"auto_check": false}', encoding='utf-8')
+            (history / 'history.json').write_text('{"recent": []}', encoding='utf-8')
+            (history / 'ffmpeg.sha256').write_text('deadbeef', encoding='utf-8')
+            subs = root / 'tmp' / 'subs'
+            subs.mkdir(parents=True)
+            stale = subs / 'stale.srt'
+            stale.write_text('stale', encoding='utf-8')
+            sprites = root / 'tmp' / 'sprites' / 'old'
+            sprites.mkdir(parents=True)
+            old = 1_500_000_000.0
+            for target in (stale, subs, sprites, sprites.parent, root / 'tmp'):
+                os.utime(target, (old, old))
+
+            before = _snapshot_tree(root)
+            env = {'MC_TUI_SMOKE': '1', 'MEDIACONVERTER_NO_UPDATE_CHECK': '1'}
+            with patch.object(app_paths, 'data_root', lambda: root), \
+                    patch.dict(os.environ, env):
+                self.assertEqual(entry.main(), 0)
+            self.assertEqual(
+                _snapshot_tree(root), before,
+                'TUI 自检不得新增/修改/删除数据根内任何文件')
+            self.assertTrue(stale.exists(), '自检不得删除 tmp/subs 残留')
+            self.assertTrue(sprites.exists(), '自检不得删除 tmp/sprites 残留')
 
 
 if __name__ == '__main__':

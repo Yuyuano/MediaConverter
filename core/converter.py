@@ -1532,11 +1532,19 @@ class MediaConverter:
                             False, failure_sink=failure_sink, on_log=emit_log)
                         return False
                     else:
-                        # 兼容旧调用 / 测试桩：命令可能直接把最终路径写出来。
-                        # 清理空临时文件后沿用旧语义（rc==0 即成功），不动旧文件。
+                        # state == 'missing'：FFmpeg 以 rc==0 退出却未生成任何临时输出。
+                        # 不能当作成功（历史 / UI 会指向不存在的文件），也不触碰旧成品。
                         self._remove_file(temp_path)
+                        emit_log('error',
+                                 '转换失败: FFmpeg 返回码 0 但未生成输出文件')
+                        self._report_failure(
+                            cmd, output_file, returncode,
+                            list(tail_lines) + ['Output file was not created'],
+                            False, failure_sink=failure_sink, on_log=emit_log)
+                        return False
                 elif segment_info is not None:
-                    if self._promote_segments(segment_info) is None:
+                    promoted = self._promote_segments(segment_info)
+                    if promoted is None:
                         if failure_sink is not None:
                             failure_sink.update({
                                 'returncode': None,
@@ -1547,12 +1555,30 @@ class MediaConverter:
                         self._remove_temp_segments(segment_info)
                         emit_log('error', '写入分段输出失败（请检查路径、权限与磁盘空间）')
                         return False
+                    if not promoted:
+                        # 分段命令 rc==0 但没有生成任何临时分段文件：同样必须判失败。
+                        self._remove_temp_segments(segment_info)
+                        emit_log('error',
+                                 '转换失败: FFmpeg 返回码 0 但未生成任何分段输出文件')
+                        self._report_failure(
+                            cmd, output_file, returncode,
+                            list(tail_lines) + ['No segment output files were created'],
+                            False, failure_sink=failure_sink, on_log=emit_log)
+                        return False
                     self._remove_temp_segments(segment_info)
                 try:
                     size = os.path.getsize(output_file) / 1024 / 1024
                 except OSError as e:
-                    logger.warning(f"输出文件大小获取失败: {e}")
-                    size = 0.0
+                    emit_log('error', f'转换失败: 无法读取输出文件（{e}）')
+                    logger.error(
+                        "输出文件无法读取: %s (%s)",
+                        _sanitize_log_text(output_file, 0),
+                        _sanitize_log_text(e, 0))
+                    self._report_failure(
+                        cmd, output_file, returncode,
+                        list(tail_lines) + [f'cannot read output file: {e}'],
+                        False, failure_sink=failure_sink, on_log=emit_log)
+                    return False
                 emit_log('info', f'转换成功: {size:.2f} MB')
                 logger.info("转换成功: %s -> %s (%.2f MB)",
                             _sanitize_log_text(exec_input, 0),
