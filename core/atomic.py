@@ -236,7 +236,7 @@ def _try_acquire_os_lock(fd: int) -> None:
     if pc.IS_WINDOWS:
         import msvcrt
         os.lseek(fd, 0, os.SEEK_SET)
-        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        getattr(msvcrt, 'locking')(fd, int(getattr(msvcrt, 'LK_NBLCK')), 1)
     else:
         import fcntl
         flock = getattr(fcntl, 'flock')
@@ -250,7 +250,7 @@ def _release_os_lock(fd: int) -> None:
         if pc.IS_WINDOWS:
             import msvcrt
             os.lseek(fd, 0, os.SEEK_SET)
-            msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            getattr(msvcrt, 'locking')(fd, int(getattr(msvcrt, 'LK_UNLCK')), 1)
         else:
             import fcntl
             getattr(fcntl, 'flock')(fd, int(getattr(fcntl, 'LOCK_UN')))

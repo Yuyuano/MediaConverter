@@ -120,9 +120,12 @@ def animations_enabled() -> bool:
     """
     if not IS_WINDOWS:
         return True
+    windll = getattr(ctypes, 'windll', None)
+    if windll is None:
+        return True
     try:
         value = ctypes.c_int(1)
-        ok = ctypes.windll.user32.SystemParametersInfoW(
+        ok = windll.user32.SystemParametersInfoW(
             _SPI_GETCLIENTAREAANIMATION, 0, ctypes.byref(value), 0)
         if not ok:
             return True
