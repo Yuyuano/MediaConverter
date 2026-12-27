@@ -13,6 +13,7 @@
   裁剪对话框临时帧清理、crop_overlay 拖动中不重排、_pending_clip_adds 多位置、
   edit_page 拆分后的控制器兼容层、启动清理接线。
 """
+import hashlib
 import os
 import sys
 import tempfile
@@ -51,6 +52,21 @@ from gui.workers.info_worker import (  # noqa: E402
     InfoWorker, ensure_converter_initialized,
 )
 from isolation import DataRootIsolation, temp_data_root  # noqa: E402
+import main as app_main  # noqa: E402
+
+
+def _snapshot_tree(root: Path):
+    """记录目录树内每个条目的类型 / mtime / 大小 / 哈希（自检无副作用断言用）。"""
+    entries = []
+    for path in sorted(root.rglob('*')):
+        rel = path.relative_to(root).as_posix()
+        info = path.stat()
+        if path.is_dir():
+            entries.append((rel, 'dir', info.st_mtime_ns))
+        else:
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            entries.append((rel, 'file', info.st_mtime_ns, info.st_size, digest))
+    return entries
 
 
 class _EditConverter:
@@ -1109,6 +1125,67 @@ class TestStructureAndWiring(_GuiBase):
         self.assertEqual(self.page._global_playhead(), 0.0)
         self.assertEqual(self.page._clip_offset(0), 0.0)
         self.assertFalse(self.page.has_unsaved_sequence())
+
+
+class TestGuiSmokeIsolation(unittest.TestCase):
+    """F-002：自检开关无用户数据副作用（放在 GUI 模块，避免无依赖文档 job 导入 PyQt6）。"""
+
+    def test_gui_smoke_test_leaves_data_root_untouched(self):
+        """F-002：真实自检不创建/修改/删除数据根内的历史、偏好、日志、图标或 tmp 残留。"""
+        from PyQt6.QtWidgets import QApplication
+        from core import paths as app_paths
+
+        with tempfile.TemporaryDirectory(prefix='mediaconverter-gui-smoke-') as tmp:
+            root = Path(tmp)
+            history = root / 'history'
+            history.mkdir(parents=True)
+            (history / '.theme_pref').write_text('{"theme": "dark"}', encoding='utf-8')
+            (history / 'converter.log').write_text('existing log\n', encoding='utf-8')
+            (history / 'history.json').write_text('{"recent": []}', encoding='utf-8')
+            subs = root / 'tmp' / 'subs'
+            subs.mkdir(parents=True)
+            stale = subs / 'stale.srt'
+            stale.write_text('stale', encoding='utf-8')
+            old = 1_600_000_000.0
+            for target in (stale, subs, root / 'tmp'):
+                os.utime(target, (old, old))
+
+            before = _snapshot_tree(root)
+            app = QApplication.instance() or QApplication([])
+            previous_qss = app.styleSheet()
+            try:
+                with patch.object(app_paths, 'data_root', lambda: root):
+                    self.assertEqual(app_main.gui_smoke_test(), 0)
+            finally:
+                app.setStyleSheet(previous_qss)
+
+            self.assertEqual(
+                _snapshot_tree(root), before,
+                'GUI 自检不得新增/修改/删除数据根内任何文件')
+            self.assertFalse((history / '.icons').exists())
+            self.assertTrue(stale.exists(), '自检不得删除用户 tmp 残留')
+
+    def test_theme_manager_isolated_mode_has_no_disk_side_effects(self):
+        """F-002：隔离模式在内存渲染并校验 SVG 图标，不读写偏好/图标缓存。"""
+        from PyQt6.QtWidgets import QApplication
+        from core import paths as app_paths
+        from gui.theme import ThemeManager
+
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory(prefix='mediaconverter-theme-isolated-') as tmp:
+            root = Path(tmp)
+            before = _snapshot_tree(root)
+            previous_qss = app.styleSheet()
+            try:
+                with patch.object(app_paths, 'data_root', lambda: root):
+                    manager = ThemeManager(app, ROOT, isolated=True)
+                    manager.load_theme(manager.current)
+                    self.assertTrue(manager.qss_text())
+                    self.assertTrue(manager.verify_icons())
+                    self.assertIsNone(manager.icon_dir)
+            finally:
+                app.setStyleSheet(previous_qss)
+            self.assertEqual(_snapshot_tree(root), before)
 
 
 if __name__ == '__main__':
