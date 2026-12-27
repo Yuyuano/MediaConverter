@@ -276,6 +276,22 @@
 - 授权范围：批准 backlog 第 1 项（mypy 纳入 CI）、第 5 项（`tests/` F401/F841 清理 + lint 门禁扩围）、第 6 项（a~g 残余收敛）；第 4 项（macOS 发版恢复）**未批准、未触碰**；第 2、3 项（F-012 实机目视、真实链路验证）留待后续验证步骤。
 - 修改范围：`.github/workflows/ci.yml`、`.github/workflows/release.yml`、`AGENTS.md`、`audit-report.md`、`core/Agent.md`、`core/converter.py`、`core/edit.py`、`core/options.py`、`core/presets.py`、`docs/CONTRIBUTING.md`、`docs/agent-guides/build-and-release.md`、`docs/agent-guides/testing.md`、`pyproject.toml`、`requirements-dev.txt`、`requirements.lock`、`ruff.toml`、`scripts/e2e_smoke.py`、`scripts/gen_requirements_lock.py`、`scripts/verify_release.py`、`tests/` 下 21 个测试文件
 - 窗口 3 复核结论：**可提交** —— 第 1 / 5 / 6a~6g 均判定“已关闭”；第 4 项确认未触碰（`release.yml` 仅新增 mypy 步骤，macOS 暂停矩阵/资产断言未变）；`mypy` 通过（37 source files：31 core + 6 scripts）；`requirements.lock` 27 包 / 342 哈希（仅新增 mypy 及其依赖，既有包版本/哈希零变化）；`ruff check . --no-cache` 全仓通过（`ruff.toml` select 含 F401/F841，删除 CI 生产路径专项步骤）；`gen_requirements_lock.py --check-direct` 通过且删除直接依赖漂移被拒；全量 2576 tests（skipped=20）通过；`audit-report.md` 仅编辑性修正（F-001～F-012 发现行内容完全未变）；未发现新增抑制注释/弱化断言/吞异常/误删引用/分层越界/新 P0/P1；未运行联网 `--check`/`--verify`、全新 venv 安装、真实 GitHub Actions 与真实 FFmpeg/打包流程。
-- 状态更新：backlog 第 1 项 → 已关闭；第 5 项 → 已关闭；第 6 项（6a~6g）→ 已关闭；第 4 项 → 未批准/不执行；第 2、3 项 → 待后续验证。
+- 状态更新：backlog 第 1 项 → 已关闭；第 5 项 → 已关闭；第 6 项（6a~6g）→ 已关闭；第 4 项 → 未批准/不执行；第 2、3 项 → 见 §10 验证结果。
 - 复核非阻断观察：① `tests/test_review_build.py` 对传递依赖由硬编码精确版本改为“存在 + 版本格式”断言（直接 pin 覆盖加强为全量）；② lock 中 `librt` 未带 PyPy 平台标记（生成器仅推导 `sys_platform` 的既有行为，CI CPython 3.12 满足依赖）；③ `_run_ffmpeg` docstring 写“分段成功后只填入”，实际为“整体成功返回前填入”，可后续对齐措辞（行为已符合失败为空契约）。
 - 建议提交信息：`ci: 纳入 mypy 与全仓 F401/F841 门禁，收敛批次 4 残余项`
+
+---
+
+## 10. 批准 backlog 验证记录（第 2、3 项）
+
+- 验证基线：`d4b236ad103c89ac2cc8c4b618430402d9aec374`（批次 4 提交后；`git status --short` clean）
+- 第 2 项（F-012 渲染核验，Windows Qt offscreen）：
+  - `QMessageBox` 转义文本渲染为字面 `<b>bad</b> <img src=x>.json`（不解析富文本/不加载图片）；未转义原文出现加粗与破图占位 `tmp/f012_raw.png`；`QToolTip` 同理（转义版显示字面标签，原文版加粗 + 破图）。截图：`tmp/f012_escaped.png` / `tmp/f012_raw.png` / `tmp/f012_tip_escaped.png` / `tmp/f012_tip_raw.png`（均 ignored）。
+  - 结论：防御性转义在本机 Qt6 文本引擎下有效；**Linux/macOS 实机桌面目视仍为残余人工确认项**（当前主机为 Windows，无实体 Linux/macOS 桌面）。
+- 第 3 项（真实链路验证，Windows 本机）：
+  - `scripts/e2e_smoke.py`：exit 0（复跑无警告），全部通过 —— 视频→mp4、视频→gif（480 宽/15fps 基线）、音频→mp3、图片→jpg、智能压缩反推码率、SHA256SUMS 解析/篡改检测、命令构建；使用系统 FFmpeg 9.1。
+  - `scripts/e2e_sequence_smoke.py --sweep`：exit 0，11 个场景全部通过（帧数 90 / 时长 3.000s / 色带顺序 / 音阶顺序 / 保留音轨）。
+  - `scripts/mpv_smoke.py --lib-dir libmpv`：exit 0，`PASS: libmpv 播放/滤镜/seek/逐帧/ab-loop 全通过（时长 3.00s，seek 后 1.50s）`。
+  - `build.py --ui both --variant slim`：exit 0，生成 `MediaConverter-slim`（207.2 MB）与 `MediaConverterTUI-slim`（27.7 MB）；冻结产物 `MC_GUI_SMOKE=1 ./MediaConverter-slim/MediaConverter-slim.exe` 与 `MC_TUI_SMOKE=1 ./MediaConverterTUI-slim/MediaConverterTUI-slim.exe` 均 exit 0；运行前后两产物目录均未创建 `history/` / `tmp/`（零副作用）；结束后 `git status --short` 为空。
+  - 未完成 / 环境受限：Inno Setup 安装包真实构建（本机 `which ISCC` 无命中，`Program Files (x86)/Inno Setup 6|7/ISCC.exe` 均不存在；按护栏未安装全局工具）；AppImage / dmg（需 Linux / macOS 主机）；远端 GitHub Actions 三平台 job（需 push 到 `origin/main`，本次未执行 push，需用户明确授权）；`full` 变体打包与真实安装/回滚未运行。
+- 收尾状态：本报告随验证记录提交后，工作区 clean；第 4 项（macOS 发版恢复）按用户决定保持不执行。
