@@ -28,7 +28,7 @@ from core.atomic import (
     file_lock,
     read_json_limited,
 )
-from core.options import ConvertOptions
+from core.options import ConvertOptions, sanitize_option_value
 
 logger = logging.getLogger('MediaConverter')
 
@@ -66,6 +66,8 @@ def options_to_dict(options: object) -> Dict[str, object]:
     """把 ``ConvertOptions`` / dataclass / 字典转成只含已知字段的普通字典。
 
     与历史记录一致：``None`` 与空串不下发，避免预设文件被无用键撑大。
+    所有字段值都经 :func:`core.options.sanitize_option_value` 做类型收敛，
+    畸形 JSON 里的字符串 / 浮点 / 非法布尔等不会透传给 UI 控件。
     """
     if is_dataclass(options):
         raw = asdict(cast(Any, options))
@@ -77,13 +79,10 @@ def options_to_dict(options: object) -> Dict[str, object]:
     for key, value in raw.items():
         if key not in _OPTION_FIELDS or value is None:
             continue
-        if isinstance(value, str):
-            value = value.strip()
-            if not value:
-                continue
-        if isinstance(value, list) and not value:
+        sanitized = sanitize_option_value(key, value)
+        if sanitized is None:
             continue
-        cleaned[key] = value
+        cleaned[key] = sanitized
     return cleaned
 
 

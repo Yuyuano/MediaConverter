@@ -5,6 +5,7 @@
 import os
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -233,10 +234,29 @@ class TestUpdateDialog(_GuiTestBase):
 
             package = self.dir / 'MediaConverter-v9.9.9-full.zip'
             package.write_bytes(b'zip')
-            dialog._on_downloaded(str(package))
+            digest = updater.file_sha256(package)
+            dialog._on_downloaded(str(package), digest)
+            self.assertEqual(self.settings.downloaded_sha256, digest)
             self.assertIn('更新包已就绪', dialog.status_label.text())
             self.assertEqual(dialog.btn_apply.text(), '立即更新')
             self.assertTrue(dialog.btn_apply.isEnabled())
+
+    def test_on_downloaded_uses_worker_sha256_without_ui_thread_hashing(self):
+        """F-005：下载完成槽必须直接使用 worker 回传的 SHA256，不在 UI 线程整包哈希。"""
+        with windows_platform():
+            dialog = self._dialog()
+            package = self.dir / 'MediaConverter-v9.9.9-full.zip'
+            package.write_bytes(b'zip')
+            digest = 'a' * 64
+            seen = []
+            with patch.object(updater, 'file_sha256',
+                              side_effect=lambda *a, **kw: seen.append(a)):
+                dialog._on_downloaded(str(package), digest)
+            self.assertEqual(seen, [], 'UI 线程不得计算更新包整文件 SHA256')
+            self.assertEqual(self.settings.downloaded_sha256, digest)
+            loaded = updater.UpdateSettings.load(self.dir / 'update.json')
+            self.assertEqual(loaded.downloaded_sha256, digest)
+            self.assertEqual(dialog.btn_apply.text(), '立即更新')
 
     def test_download_failed_status(self):
         dialog = self._dialog()
@@ -403,14 +423,44 @@ class TestUpdateWorkers(unittest.TestCase):
 
     def test_download_worker_success(self):
         # 下载器只支持 Windows；路径字符串按本机 Path 语义断言（Windows 为反斜杠）
-        with windows_platform():
+        with tempfile.TemporaryDirectory() as tmp, windows_platform():
+            target = Path(tmp) / 'update.zip'
+            target.write_bytes(b'zip')
+            digest = updater.file_sha256(target)
             worker = UpdateDownloadWorker(_asset())
             captured = []
-            worker.downloaded.connect(captured.append)
-            target = Path('C:/tmp/update.zip')
+            worker.downloaded.connect(lambda path, sha: captured.append((path, sha)))
             with patch.object(updater, 'download_update', return_value=target):
                 worker.run()
-            self.assertEqual(captured, [str(target)])
+            self.assertEqual(captured, [(str(target), digest)])
+            worker.deleteLater()
+
+    def test_download_worker_computes_sha256_off_caller_thread(self):
+        """F-005：下载 worker 在后台线程计算整包 SHA256 并随 downloaded 信号回传。"""
+        app = QApplication.instance() or QApplication([])
+        with tempfile.TemporaryDirectory() as tmp, windows_platform():
+            target = Path(tmp) / 'update.zip'
+            target.write_bytes(b'payload')
+            digest = updater.file_sha256(target)
+            captured = []
+            seen = []
+            real_sha = updater.file_sha256
+
+            def recording(path, *args, **kwargs):
+                seen.append(threading.get_ident())
+                return real_sha(path, *args, **kwargs)
+
+            worker = UpdateDownloadWorker(_asset())
+            worker.downloaded.connect(lambda path, sha: captured.append((path, sha)))
+            with patch.object(updater, 'download_update', return_value=target), \
+                    patch.object(updater, 'file_sha256', side_effect=recording):
+                worker.start()
+                self.assertTrue(worker.wait(5000), '下载 worker 应在超时前完成')
+                app.processEvents()
+            self.assertEqual(captured, [(str(target), digest)])
+            self.assertTrue(seen, '下载完成必须计算 SHA256')
+            self.assertTrue(all(tid != threading.get_ident() for tid in seen),
+                            '更新包 SHA256 必须在后台线程计算')
             worker.deleteLater()
 
     def test_download_worker_failure(self):

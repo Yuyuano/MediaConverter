@@ -51,7 +51,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - 批量对话框：取消后 `wait(10000)` 超时**不能**把 `_is_running` 置 False（否则随后到达的 `all_done` 被丢弃，按钮永久禁用）；`BatchWorker` 必须在 `finally` 里 emit `done`，线程释放只由原生 `finished` 驱动。
 - `main.py` 安装 `sys.excepthook` / `threading.excepthook` / `qInstallMessageHandler`（**在日志 handler 之前**）：PyQt6 对槽与 `QThread.run` 中逃出的异常默认 `qFatal`，GUI 是 `--windowed` 打包，不接管就会「窗口突然消失且无日志」。未捕获异常弹窗经 `_PopupThrottle` 会话级去重/限频（同一异常 60s、弹窗最小间隔 5s），工作线程异常只写日志。
 - 历史回放 `ParamPanel.apply_options()` 必须先 `_reset_controls()` 再写字段，否则没有裁剪 / 截取的记录会沿用上一条记录的参数。
-- 更新包缓存的 SHA256 复核走 `UpdateCacheWorker`（后台线程），不要在 `showEvent` 的 GUI 线程里哈希整包；`InstallFFmpegWorker` 持有 `cancel()` / `was_cancelled`，关窗/退出时先取消再等待（最多 3s），取消不误报安装失败。
+- 更新包缓存的 SHA256 复核走 `UpdateCacheWorker`（后台线程），下载完成后的整包 SHA256 由 `UpdateDownloadWorker` 在后台算好随 `downloaded(path, sha256)` 回传，`UpdateDialog._on_downloaded` 直接传给 `remember_download`，不要在 GUI 线程里哈希整包；「立即更新」调 `apply_update(..., verify_hash=False)` 把安装前复核交给更新器脚本（仍强制要求校验值非空合法）。`InstallFFmpegWorker` 持有 `cancel()` / `was_cancelled`，关窗/退出时先取消再等待（最多 3s），取消不误报安装失败。
 - **启动清理**：`MainWindow.showEvent` 首次显示时起守护线程 `_run_startup_cleanup()`，调用 `core.export_plan.cleanup_stale()` + `core.sprites.cleanup_stale()`；异常只写日志、不阻塞启动。
 - **退出 / 更新确认**：`_confirm_quit_with_pending_work()` 在真正退出、托盘「退出」、启动更新器前检查转换/导出/未保存剪辑序列/FFmpeg 安装；取消时把窗口还给用户（默认「否」）；托盘「关闭到托盘」不打断任务。
 - **对话框生命周期**：`exec()` 的对话框（信息 / 裁剪 / 批量 / 关闭确认等）用 `WA_DeleteOnClose` 或 `exec()` 后 `deleteLater()`，避免每次打开泄漏；`closeEvent` 清理完必须 `super().closeEvent(event)`。
@@ -132,7 +132,7 @@ GUI 与 `tui/` **互不 import**，只共享 `core/`。入口 `main.py`：建 `Q
 - GPU 展示：`param_panel.set_gpu_status(status)` 接收 `GPUStatus`；不可用时禁用复选框并把原因写进 tooltip；`hardware_type` 支持 `nvidia/amd/intel/apple/vaapi`，编码器优先用 `status.encoder`；厂商标签唯一来源 `gui/labels.py::GPU_VENDOR_LABELS`。
 - GPU 高级参数：转换页「编码设置 → 编码细节」、剪辑页「导出设置」与批量对话框都有 `combo_rate_control`（由 `core.options.RATE_CONTROLS` 生成）与 `check_lookahead` + `spin_lookahead`（0-`MAX_LOOKAHEAD`），控件配置统一走 `gui/widgets/rate_control.py::configure_rate_control()`；`get_options()` / 导出计划写入 `ConvertOptions.rate_control/lookahead`，`apply_options()` 负责回放。流复制时禁用。
 - **格式默认参数基线**：`convert_page._get_options(sel)` 会用 `core.options_builder.merge_options()` 把 `converter.get_default_opts(fmt, media_type)` 合并进来（界面值等于 `ConvertOptions()` 默认值时采用基线）。**智能压缩路径必须传 `with_baseline=False`**——它按目标大小自行反推码率，注入基线里的 `quality` 会和 `-b:v` 打架。新增第三条转换路径时同样要接这个合并，否则会重现「单文件页与批量页结果不一致」。
-- 参数预设：`param_panel` 顶部「参数预设」组（应用 / 保存 / 删除 / 导入 / 导出），走 `core.presets`；保存时带当前输出格式，应用后通过 `preset_applied` 信号让页面同步 `FormatSelector`。
+- 参数预设：`param_panel` 顶部「参数预设」组（应用 / 保存 / 删除 / 导入 / 导出），走 `core.presets`；保存时带当前输出格式，应用后通过 `preset_applied` 信号让页面同步 `FormatSelector`。`apply_options()` 入口用 `preset_store.options_to_dict()` 做防御性类型收敛，畸形预设 / 历史里的非数值类型不会触发 Qt 槽 `TypeError`。
 - 批量队列：`BatchDialog` 的「上移 / 下移」只在开始前调整提交顺序；「暂停 / 恢复」在运行中调用 `BatchWorker.pause()/resume()`，只阻止未开始任务，正在转换的任务继续完成。
 - **输出目录解析**：`helpers.resolve_output_dir()` 统一「默认输出目录 → 源目录」与 `validate_output_dir` 校验；转换 / 压缩 / 剪辑导出 / 批量都把实际输出目录写入 `ConvertOptions.output_dir`（`None` 或非法值会让 core 拒绝）。`_output_dir()` 只解析不建目录，`_ensure_output_dir()` 仅在真正开始导出时调用。
 - **背景与设置页性能**：背景滑条 `valueChanged` 只更新内存值 + 重置 160ms 防抖，`sliderReleased` / 复选框等即时控件走 `_flush_background_change()` 才 `AppSettings.set_background()` 落盘；壁纸解码限制 `min(2×主屏, 3840×2160)`，模糊结果按尺寸/参数缓存；`showEvent` 的缓存与历史统计在 `_StatsWorker` 后台线程执行。

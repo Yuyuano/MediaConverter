@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 import unittest
@@ -234,6 +235,69 @@ class TestParamPanel(unittest.TestCase):
                 self.assertEqual(panel.input_resolution.text(), '1280x720')
                 self.assertEqual(panel.spin_quality.value(), 18)
                 self.assertEqual(captured[0]['format'], 'mp4')
+
+    def test_apply_options_ignores_malformed_numeric_types(self):
+        """F-003：非法类型不得在 Qt 槽里抛 TypeError；应忽略并保持默认值。"""
+        panel = self._panel('video')
+        panel.apply_options({
+            'quality': 'high', 'crop_w': 'abc', 'crop_h': 80,
+            'width': 'bad', 'height': 'worse', 'fps': 'fast',
+            'lookahead': 'deep', 'replace_audio_file': 123,
+        })
+        self.assertEqual(panel.spin_quality.value(), 23)
+        self.assertEqual(panel.spin_crop_w.value(), 0)
+        self.assertEqual(panel.spin_crop_h.value(), 0)
+        self.assertEqual(panel.input_resolution.text(), '')
+        self.assertEqual(panel.input_fps.text(), '')
+        self.assertFalse(panel.check_lookahead.isChecked())
+
+    def test_apply_options_coerces_numeric_values(self):
+        """数值型字段的浮点值按 ConvertOptions 规则收敛为整数后再写入控件。"""
+        panel = self._panel('video')
+        panel.apply_options({
+            'quality': 23.5, 'crop_w': 100.0,
+            'crop_h': 80, 'crop_x': 10, 'crop_y': 20,
+        })
+        self.assertEqual(panel.spin_quality.value(), 23)
+        self.assertEqual(panel.spin_crop_w.value(), 100)
+        self.assertEqual(panel.spin_crop_h.value(), 80)
+        self.assertEqual(panel.spin_crop_x.value(), 10)
+        self.assertEqual(panel.spin_crop_y.value(), 20)
+
+    def test_apply_options_image_ignores_malformed_types(self):
+        panel = self._panel('image')
+        panel.apply_options({
+            'quality': 'ultra', 'width': '800',
+            'height': 600.0, 'crop_w': 'abc',
+        })
+        self.assertEqual(panel.spin_img_quality.value(), 85)
+        self.assertEqual(panel.spin_img_width.value(), 0)
+        self.assertEqual(panel.spin_img_height.value(), 600)
+        self.assertEqual(panel.spin_crop_w.value(), 0)
+
+    def test_malformed_imported_preset_can_be_applied(self):
+        """F-003 端到端：导入含非数值类型的预设后应用，不得抛出异常。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'presets.json'
+            source = Path(tmp) / 'import.json'
+            source.write_text(json.dumps({'presets': [{
+                'name': '损坏预设', 'media_type': 'video',
+                'options': {
+                    'quality': 'high', 'crop_w': 'abc',
+                    'width': 1280, 'height': 720,
+                },
+            }]}), encoding='utf-8')
+            preset_store.import_presets(source, path=path)
+            with patch.object(preset_store, 'presets_path', return_value=path):
+                panel = self._panel('video')
+                panel.refresh_presets()
+                captured = []
+                panel.preset_applied.connect(captured.append)
+                panel._apply_selected_preset()
+            self.assertEqual(panel.input_resolution.text(), '1280x720')
+            self.assertEqual(panel.spin_quality.value(), 23)
+            self.assertEqual(panel.spin_crop_w.value(), 0)
+            self.assertEqual(captured[0]['name'], '损坏预设')
 
 
 if __name__ == '__main__':

@@ -720,6 +720,7 @@ def apply_update(
     wait_pid: int,
     stage_dir: Optional[Path] = None,
     expected_sha256: Optional[str] = None,
+    verify_hash: bool = True,
 ) -> Path:
     """写出更新脚本并启动独立更新进程，返回脚本路径。
 
@@ -727,10 +728,13 @@ def apply_update(
     对应的进程结束，再安装 / 解压覆盖并重启新版本。
 
     Args:
-        expected_sha256: 下载时记录的更新包 SHA256。传入时会在写脚本**之前**
-            重新校验一次（纵深防御：防止缓存文件在下载与安装之间被替换）。
-            为空则跳过这次复核，由 :func:`core.updater.download_update` 的
-            下载期校验与 ``UpdateSettings.existing_download`` 的缓存校验兜住。
+        expected_sha256: 下载时记录的更新包 SHA256。必填：为空或格式非法一律
+            拒绝安装（fail-closed）。
+        verify_hash: 是否在写脚本**之前**由 Python 侧再校验一次文件内容
+            （默认 True，纵深防御：防止缓存文件在下载与安装之间被替换）。
+            GUI / TUI 在 UI 线程调用时可传 False，把这次复核交给更新器脚本
+            （脚本在解压 / 启动安装包前用 ``Get-FileHash`` 对同一期望值复核，
+            缺失或不匹配都会中止并保留原版本），避免整包读盘冻结界面。
 
     Note:
         仅 Windows 可用。非 Windows 平台在写任何文件之前就抛
@@ -772,12 +776,13 @@ def apply_update(
         expected = upd.normalize_sha256(expected_sha256)
         if not expected:
             raise upd.UpdateError('更新包校验值格式无效，已拒绝安装')
-        try:
-            actual = upd.file_sha256(package)
-        except OSError as exc:
-            raise upd.UpdateError(f'无法读取更新包：{exc}') from exc
-        if actual != expected:
-            raise upd.UpdateError('更新包校验失败（SHA256 不匹配），已拒绝安装')
+        if verify_hash:
+            try:
+                actual = upd.file_sha256(package)
+            except OSError as exc:
+                raise upd.UpdateError(f'无法读取更新包：{exc}') from exc
+            if actual != expected:
+                raise upd.UpdateError('更新包校验失败（SHA256 不匹配），已拒绝安装')
     else:
         raise upd.UpdateError('缺少更新包校验值，请重新下载更新包')
 

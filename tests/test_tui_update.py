@@ -545,6 +545,8 @@ class TestUpdateModalActions(_UpdateCase):
                 self.assertEqual(Path(args[0]), package)
                 self.assertEqual(args[1], modal._build_info)
                 self.assertEqual(args[2], os.getpid())
+                self.assertIs(apply_mock.call_args.kwargs.get('verify_hash'), False,
+                              'TUI 不得在 UI 线程重复整包哈希（由更新器脚本安装前复核）')
                 self.assertTrue(quit_mock.called)
                 self.assertEqual(settings.downloaded_version, '9.9.9')
 

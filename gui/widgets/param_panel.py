@@ -1206,6 +1206,10 @@ class ParamPanel(QWidget):
 
     def apply_options(self, options: dict):
         self._reset_controls()
+        # 防御性收敛：历史 / 预设 / 外部调用可能带来字符串、浮点等非法类型，
+        # 经同一套 ConvertOptions 规则过滤 / 转成合法值，避免 Qt 槽抛 TypeError。
+        options = (preset_store.options_to_dict(options)
+                   if isinstance(options, dict) else {})
         if self._media_type == 'video':
             w = options.get('width')
             h = options.get('height')

@@ -104,6 +104,59 @@ class TestPresetStore(unittest.TestCase):
         })
         self.assertEqual(cleaned, {'width': 1920})
 
+    def test_malformed_option_types_are_coerced_or_dropped(self):
+        """F-003：导入畸形 JSON 预设时只要字段类型非法就丢弃，绝不把原始值透传给 UI。"""
+        source = Path(self._tmp.name) / 'bad.json'
+        source.write_text(json.dumps({'presets': [{
+            'name': '坏预设', 'media_type': 'video',
+            'options': {
+                'quality': 'high',
+                'crop_w': 'abc',
+                'width': '1920',
+                'height': 720,
+                'fps': 29.97,
+                'use_gpu': 'yes',
+                'stream_copy': 1,
+                'extra_args': [123, ' -pix_fmt ', 'yuv420p', ''],
+                'rotate': 'spin',
+                'output_dir': 5,
+                'codec': 'libx264',
+                'lookahead': 'fast',
+                'trim_duration': 123,
+                'unknown': 'x',
+            },
+        }]}), encoding='utf-8')
+        imported, skipped = presets.import_presets(source, path=self.path)
+        self.assertEqual((imported, skipped), (1, 0))
+        loaded = presets.load_presets(self.path)
+        self.assertEqual(loaded[0]['options'], {
+            'height': 720,
+            'fps': 29.97,
+            'extra_args': ['-pix_fmt', 'yuv420p'],
+            'codec': 'libx264',
+        })
+
+    def test_malformed_preset_file_load_is_sanitized(self):
+        """已落盘的畸形预设文件在读取时同样收敛类型。"""
+        self.path.write_text(json.dumps({'presets': [{
+            'name': '旧文件', 'media_type': 'video',
+            'options': {'quality': 'high', 'crop_w': 'abc', 'height': 1080},
+        }]}), encoding='utf-8')
+        loaded = presets.load_presets(self.path)
+        self.assertEqual(loaded[0]['options'], {'height': 1080})
+
+    def test_numeric_option_types_are_coerced(self):
+        cleaned = presets.options_to_dict({
+            'quality': 23.5, 'crop_w': 100.0, 'crop_h': 80,
+            'width': 1280, 'height': 720, 'fps': 30,
+        })
+        self.assertEqual(cleaned, {
+            'quality': 23, 'crop_w': 100, 'crop_h': 80,
+            'width': 1280, 'height': 720, 'fps': 30,
+        })
+        self.assertIsInstance(cleaned['quality'], int)
+        self.assertIsInstance(cleaned['crop_w'], int)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -234,6 +234,18 @@ class TestWorkflowHardening(unittest.TestCase):
         self.assertGreaterEqual(self.ci.count('requirements.lock'), 6)
         self.assertGreaterEqual(self.release.count('requirements.lock'), 4)
 
+    def test_ci_checks_lock_pins_offline_before_install(self):
+        """F-006：CI 在安装依赖前离线校验 requirements 直接 pin 与 lock 一致。"""
+        marker = 'python scripts/gen_requirements_lock.py --check-direct'
+        self.assertIn(marker, self.ci)
+        install = self.ci.index(
+            'python -m pip install --require-hashes -r requirements.lock')
+        self.assertLess(self.ci.index(marker), install,
+                        '离线一致性检查必须在安装锁文件依赖之前运行')
+        # 检查步骤不能联网调 --check / --verify
+        self.assertNotIn('gen_requirements_lock.py --check\n', self.ci)
+        self.assertNotIn('gen_requirements_lock.py --verify', self.ci)
+
     def test_appimagetool_is_pinned_and_verified(self):
         for name, text in (('ci.yml', self.ci), ('release.yml', self.release)):
             with self.subTest(workflow=name):
@@ -1337,6 +1349,91 @@ class TestRequirementsLock(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn('--require-hashes', result.stdout)
         self.assertIn('--prefer-installed', result.stdout)
+        self.assertIn('--check-direct', result.stdout)
+
+    def test_lock_matches_direct_requirements_offline(self):
+        """F-006：仓库当前 requirements*.txt 的直接 pin 与 requirements.lock 完全一致。"""
+        gen_lock.check_lock_matches_direct_pins(
+            ROOT / 'requirements-dev.txt', ROOT / 'requirements.lock')
+
+    def test_offline_check_rejects_direct_pin_drift(self):
+        """F-006：只改 requirements.txt 的 pin 而不更新 lock，离线检查必须失败。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for name in ('requirements.txt', 'requirements-dev.txt', 'requirements.lock'):
+                shutil.copyfile(ROOT / name, tmp_dir / name)
+            req = tmp_dir / 'requirements.txt'
+            req.write_text(
+                req.read_text(encoding='utf-8').replace('PyQt6==6.12.1', 'PyQt6==6.12.2'),
+                encoding='utf-8')
+            with self.assertRaises(gen_lock.LockError) as ctx:
+                gen_lock.check_lock_matches_direct_pins(
+                    tmp_dir / 'requirements-dev.txt', tmp_dir / 'requirements.lock')
+            self.assertIn('PyQt6', str(ctx.exception))
+            self.assertIn('6.12.2', str(ctx.exception))
+
+    def test_offline_check_rejects_dev_pin_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for name in ('requirements.txt', 'requirements-dev.txt', 'requirements.lock'):
+                shutil.copyfile(ROOT / name, tmp_dir / name)
+            dev = tmp_dir / 'requirements-dev.txt'
+            dev.write_text(
+                dev.read_text(encoding='utf-8').replace('ruff==0.17.6', 'ruff==0.18.0'),
+                encoding='utf-8')
+            with self.assertRaises(gen_lock.LockError) as ctx:
+                gen_lock.check_lock_matches_direct_pins(
+                    dev, tmp_dir / 'requirements.lock')
+            self.assertIn('ruff', str(ctx.exception))
+
+    def test_offline_check_rejects_missing_or_unpinned_dependency(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            lock = tmp_dir / 'requirements.lock'
+            lock.write_text(
+                'PyQt6==6.12.1 \\\n    --hash=sha256:' + 'a' * 64 + '\n'
+                'textual==8.2.8 \\\n    --hash=sha256:' + 'b' * 64 + '\n',
+                encoding='utf-8')
+            missing = tmp_dir / 'missing.txt'
+            missing.write_text(
+                'PyQt6==6.12.1\ntextual==8.2.8\nnewpkg==1.0.0\n', encoding='utf-8')
+            with self.assertRaises(gen_lock.LockError) as ctx:
+                gen_lock.check_lock_matches_direct_pins(missing, lock)
+            self.assertIn('newpkg', str(ctx.exception))
+            unpinned = tmp_dir / 'unpinned.txt'
+            unpinned.write_text('PyQt6>=6.12.1\n', encoding='utf-8')
+            with self.assertRaises(gen_lock.LockError) as ctx:
+                gen_lock.check_lock_matches_direct_pins(unpinned, lock)
+            self.assertIn('精确 pin', str(ctx.exception))
+            absent = tmp_dir / 'absent.lock'
+            with self.assertRaises(gen_lock.LockError):
+                gen_lock.check_lock_matches_direct_pins(missing, absent)
+
+    def test_offline_check_cli_exit_codes_without_network(self):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            ok = gen_lock.main([
+                '--check-direct',
+                '--requirements', str(ROOT / 'requirements-dev.txt'),
+                '--output', str(ROOT / 'requirements.lock'),
+            ])
+        self.assertEqual(ok, 0, out.getvalue())
+        self.assertIn('一致', out.getvalue())
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            for name in ('requirements.txt', 'requirements-dev.txt', 'requirements.lock'):
+                shutil.copyfile(ROOT / name, tmp_dir / name)
+            req = tmp_dir / 'requirements.txt'
+            req.write_text(
+                req.read_text(encoding='utf-8').replace('PyQt6==6.12.1', 'PyQt6==6.12.2'),
+                encoding='utf-8')
+            with contextlib.redirect_stdout(io.StringIO()) as bad_out:
+                bad = gen_lock.main([
+                    '--check-direct',
+                    '--requirements', str(tmp_dir / 'requirements-dev.txt'),
+                    '--output', str(tmp_dir / 'requirements.lock'),
+                ])
+        self.assertEqual(bad, 1)
+        self.assertIn('PyQt6', bad_out.getvalue())
 
 
 # ---------------------------------------------------------------------------

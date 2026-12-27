@@ -534,6 +534,51 @@ class TestAtomicOutputReplacement(_TempCase):
         self.assertEqual(old1.read_bytes(), b'NEW1')
         self.assertEqual(list(self.dir.glob('.*mc-tmp*')), [])
 
+    def test_run_command_segments_out_lists_only_renamed_files(self):
+        """F-004：只报告本次真正改名的分段，上次多出的旧分段不混入也不删除。"""
+        src = self._make('in.mp4', b'source')
+        old0 = self._make('out_part_000.mp4', b'OLD0')
+        old1 = self._make('out_part_001.mp4', b'OLD1')
+        pattern = str(self.dir / 'out_part_%03d.mp4')
+        cmd = ['/fake/ffmpeg', '-y', '-i', str(src), '-f', 'segment', pattern]
+        captured = []
+
+        def make_proc(c):
+            tmp_pattern = c[-1]
+
+            def on_wait():
+                Path(tmp_pattern.replace('%03d', '000')).write_bytes(b'NEW0')
+
+            return _FakeProc(returncode=0, on_wait=on_wait)
+
+        segments_out = ['stale.mp4']
+        with patch('core.converter.subprocess.Popen', side_effect=self._popen_factory(make_proc, captured)), \
+                patch.object(self.conv, 'get_duration', return_value=10.0):
+            result = self.conv.run_command(
+                cmd, str(src), str(self.dir / 'out_part_000.mp4'),
+                segments_out=segments_out)
+        self.assertTrue(result)
+        self.assertEqual(segments_out, [str(self.dir / 'out_part_000.mp4')])
+        self.assertEqual(old0.read_bytes(), b'NEW0')
+        self.assertEqual(old1.read_bytes(), b'OLD1', '旧分段是用户既有文件，不得被清理')
+
+    def test_run_command_segment_failure_leaves_segments_out_empty(self):
+        src = self._make('in.mp4', b'source')
+        old0 = self._make('out_part_000.mp4', b'OLD0')
+        pattern = str(self.dir / 'out_part_%03d.mp4')
+        cmd = ['/fake/ffmpeg', '-y', '-i', str(src), '-f', 'segment', pattern]
+        captured = []
+        proc = _FakeProc(returncode=1, lines=['Error: disk full\n'])
+        segments_out = ['stale.mp4']
+        with patch('core.converter.subprocess.Popen', side_effect=self._popen_factory(lambda c: proc, captured)), \
+                patch.object(self.conv, 'get_duration', return_value=10.0):
+            result = self.conv.run_command(
+                cmd, str(src), str(self.dir / 'out_part_000.mp4'),
+                segments_out=segments_out)
+        self.assertFalse(result)
+        self.assertEqual(segments_out, [])
+        self.assertEqual(old0.read_bytes(), b'OLD0')
+
     def test_split_segments_failure_preserves_old_and_success_promotes(self):
         src = self._make('in.mp4', b'source')
         out_dir = self.dir / 'parts'

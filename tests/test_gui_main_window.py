@@ -1308,6 +1308,8 @@ class TestUpdateCheckFlow(_GuiTestBase):
         self.assertIs(args[1], self.build_info)
         self.assertEqual(args[2], os.getpid())
         self.assertEqual(kwargs['expected_sha256'], 'abc123')
+        self.assertIs(kwargs.get('verify_hash'), False,
+                      'GUI 不得在 UI 线程重复整包哈希（由更新器脚本安装前复核）')
         self.qTimer.singleShot.assert_called_once()
         self.assertEqual(self.qTimer.singleShot.call_args.args[0], 400)
         self.assertIn('正在更新', window._status_label.text())

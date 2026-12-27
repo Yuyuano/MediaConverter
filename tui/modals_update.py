@@ -899,10 +899,12 @@ class UpdateModal(ModalScreen[None]):
                 'Starting the updater; its window shows extraction progress, then the app restarts…',
             ))
         try:
-            # 安装前再复核一次 SHA256（纵深防御：缓存文件可能在下载与安装之间被替换）
+            # 不在 UI 线程重复整包哈希（80-110 MB）：expected 仍强制非空且格式合法，
+            # 更新器脚本在解压 / 启动安装包前用 Get-FileHash 复核。
             updater.apply_update(
                 self._package_path, self._build_info, os.getpid(),
-                expected_sha256=getattr(self._settings, 'downloaded_sha256', ''))
+                expected_sha256=getattr(self._settings, 'downloaded_sha256', ''),
+                verify_hash=False)
         except updater.UpdateError as exc:
             self._applying = False
             self._decided = False

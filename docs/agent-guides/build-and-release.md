@@ -85,6 +85,7 @@ python build_installer.py [--iscc "C:\Program Files (x86)\Inno Setup 7\ISCC.exe"
 
 - `ci.yml` 顶层声明最小权限 `permissions: contents: read`（与 `release.yml` / `docs.yml` 一致；不申请写权限）。
 - **依赖锁定**：CI 统一 `python -m pip install --require-hashes -r requirements.lock`（22 包 / 106 条哈希，覆盖三平台 wheel+sdist；`requirements.txt` / `requirements-dev.txt` 保留给本地开发）。升级 `requirements*.txt` 后用 `python scripts/gen_requirements_lock.py --prefer-installed` 重新生成锁文件并提交（`--check` 校验、`--verify` 预演安装）；删除所有裸 `pip install --upgrade pip`，避免工具漂移。
+- **锁文件离线门禁**：`ci.yml` 的 `lint` job 在安装依赖前运行 `python scripts/gen_requirements_lock.py --check-direct`（不联网、不调 pip：解析 `requirements-dev.txt` 含 `-r requirements.txt` 的直接 `name==version` pin，与 `requirements.lock` 逐包比对版本），同时 `tests/test_review_build.py::TestRequirementsLock` 在 `test` job 的三平台 unittest 里再跑同一校验与篡改样例。Dependabot 只改 `requirements*.txt` 不会更新 lock，只改声明的 PR 会直接失败；收到 PR 需本地执行 `--prefer-installed` 重新生成 `requirements.lock` 并提交。
 - 依赖安装与 `build.py` 白名单、AppImage 固定工具版本均见上；workflow 里的第三方 action 保持 40 位 SHA 钉版本。
 - **日志级别**：GUI/TUI 入口默认 `INFO`，仅 `MEDIACONVERTER_DEBUG=1`（精确值）时 `DEBUG`；`history/converter.log` 不再默认写 DEBUG 噪声。
 - **自检开关**（随发布产物分发，供 CI/打包验证；不读输入、不写用户数据、不联网）：

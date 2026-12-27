@@ -289,22 +289,23 @@ class UpdateDialog(QDialog):
             text = f"正在下载更新包… {updater.format_bytes(done)}"
         self.status_label.setText(text)
 
-    def _on_downloaded(self, path: str):
+    def _on_downloaded(self, path: str, sha256: str = ''):
         self._download_worker = None
         self.progress.setVisible(False)
-        self._use_package(Path(path), already_saved=False)
+        self._use_package(Path(path), already_saved=False, sha256=sha256)
         if self._apply_after_download:
             self._apply_after_download = False
             QTimer.singleShot(0, self._apply_now)
 
-    def _use_package(self, path: Path, already_saved: bool):
+    def _use_package(self, path: Path, already_saved: bool, sha256: str = ''):
         self._package_path = Path(path)
         try:
             size = self._package_path.stat().st_size
         except OSError:
             size = 0
         if not already_saved:
-            self._settings.remember_download(self._version, self._package_path)
+            self._settings.remember_download(
+                self._version, self._package_path, sha256)
         self.status_label.setText(
             f"更新包已就绪：{self._package_path.name}"
             + (f"（{updater.format_bytes(size)}）" if size else ''))

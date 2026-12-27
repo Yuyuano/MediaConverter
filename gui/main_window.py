@@ -1093,11 +1093,12 @@ class MainWindow(QMainWindow):
             self._set_status("已取消更新（有任务正在运行）")
             return
         try:
-            # 安装前再复核一次 SHA256（纵深防御：缓存文件可能在下载与安装之间被替换）
+            # 不在 UI 线程重复整包哈希（80-110 MB，会冻结界面）：expected 仍强制
+            # 非空且格式合法，更新器脚本在解压 / 启动安装包前用 Get-FileHash 复核。
             settings = getattr(self, '_update_settings', None)
             expected = getattr(settings, 'downloaded_sha256', '')
             updater.apply_update(package_path, self._build_info, os.getpid(),
-                                 expected_sha256=expected)
+                                 expected_sha256=expected, verify_hash=False)
         except updater.UpdateError as exc:
             logger.warning(f"启动更新失败: {exc}")
             if self._update_dialog is not None:

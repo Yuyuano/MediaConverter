@@ -516,6 +516,43 @@ class TestUpdateScriptHardening(unittest.TestCase):
         self.assertEqual(popen.call_args.kwargs.get('cwd'), str(fake_pwsh.parent))
         self.assertNotEqual(popen.call_args.kwargs.get('cwd'), str(updates))
 
+    def test_apply_update_can_defer_rehash_to_script(self):
+        """F-005：verify_hash=False 跳过 UI 线程重复哈希，脚本仍持期望值并复核。"""
+        fake_pwsh = self.dir / 'powershell.exe'
+        fake_pwsh.write_bytes(b'')
+        updates = self.dir / 'updates'
+        digest = _sha(self.package.read_bytes())
+        with windows_platform(), \
+                patch.object(updater, 'updates_dir', return_value=updates), \
+                patch.object(updater_script, '_powershell_executable',
+                             return_value=str(fake_pwsh)), \
+                patch.object(updater.subprocess, 'Popen') as popen, \
+                patch.object(updater, 'file_sha256') as sha_mock:
+            script_path = updater.apply_update(
+                self.package, self.build, wait_pid=123,
+                expected_sha256=digest, verify_hash=False)
+        self.assertTrue(script_path.is_file())
+        self.assertTrue(popen.called)
+        sha_mock.assert_not_called()
+        script = script_path.read_text(encoding='utf-8-sig')
+        self.assertIn(digest, script)
+        self.assertIn('Get-FileHash -LiteralPath $Package -Algorithm SHA256', script)
+
+    def test_apply_update_verify_hash_false_still_requires_expected(self):
+        """F-005：跳过 Python 侧重算也不得放松 fail-closed 的校验值要求。"""
+        updates = self.dir / 'updates'
+        with windows_platform(), \
+                patch.object(updater, 'updates_dir', return_value=updates), \
+                patch.object(updater.subprocess, 'Popen') as popen:
+            for bad in ('', 'not-a-hash'):
+                with self.subTest(expected=bad):
+                    with self.assertRaises(updater.UpdateError):
+                        updater.apply_update(
+                            self.package, self.build, wait_pid=123,
+                            expected_sha256=bad, verify_hash=False)
+        popen.assert_not_called()
+        self.assertFalse((updates / 'apply_update.ps1').exists())
+
     def test_apply_update_rejects_invalid_wait_pid(self):
         updates = self.dir / 'updates'
         with windows_platform(), \

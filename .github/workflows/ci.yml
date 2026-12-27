@@ -68,6 +68,11 @@ jobs:
             requirements-dev.txt
             requirements.lock
 
+      - name: 检查 requirements 与锁文件一致（离线）
+        # Dependabot 只改 requirements*.txt，不会自动更新 requirements.lock；
+        # 该检查不联网、不调 pip，直接 pin 漂移会在安装依赖前立即失败。
+        run: python scripts/gen_requirements_lock.py --check-direct
+
       - name: 安装 ruff
         # 从 requirements-dev.txt 装（锁版本），避免 ruff 规则集漂移导致本地/CI 结果不一致
         # --require-hashes：按 requirements.lock 校验每个包的 SHA256（含传递依赖），

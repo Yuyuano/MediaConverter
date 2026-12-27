@@ -78,7 +78,7 @@ TUI 与 `gui/` **互不 import**，只共享 `core/`。入口 `tui.py` 的顺序
   > 该弹窗现在住在 `tui/modals_install.py`，测试要 patch **使用点**：`patch('tui.modals_install.auto_install_supported')`；
   > patch `tui.app.auto_install_supported` 只影响 app 自己的流程，不会再影响弹窗。
 - Linux / macOS：不显示自动安装按钮，改展示 `pc.ffmpeg_install_hint()` 的可复制命令（brew / apt / dnf / pacman）+ `FFMPEG_PATH` 说明；阶段文案用「正在安装 FFmpeg…」。
-- 更新：`_apply_now()` 在 `pc.auto_update_supported()` 为 False 时**不调** `updater.apply_update()`，只打开 Release 页面并提示手动下载。更新包缓存复核与下载后 SHA256 都在后台线程计算（不卡事件循环）；下载传 `cancel` 事件，Esc / Later / Never / 关窗 / 卸载都会取消并停止写 `tmp/updates`；「下次再说」在下载中变为「取消下载」；手动下载路径展示成对的安全锚点（资产 SHA256 或 `SHA256SUMS` 位置，基于 `updater.normalize_sha256` / `find_sums_asset` 用 `t()` 成对文案，不直接使用中文单语的 `manual_checksum_hint()`）。
+- 更新：`_apply_now()` 在 `pc.auto_update_supported()` 为 False 时**不调** `updater.apply_update()`，只打开 Release 页面并提示手动下载；应用时传 `verify_hash=False`（`expected_sha256` 仍强制非空合法，由更新器脚本 `Get-FileHash` 复核）避免 UI 线程整包哈希。更新包缓存复核与下载后 SHA256 都在后台线程计算（不卡事件循环）；下载传 `cancel` 事件，Esc / Later / Never / 关窗 / 卸载都会取消并停止写 `tmp/updates`；「下次再说」在下载中变为「取消下载」；手动下载路径展示成对的安全锚点（资产 SHA256 或 `SHA256SUMS` 位置，基于 `updater.normalize_sha256` / `find_sums_asset` 用 `t()` 成对文案，不直接使用中文单语的 `manual_checksum_hint()`）。
 - 日志：`tui/log_bridge.py::install_tui_logging()` 默认 root `INFO`，仅 `MEDIACONVERTER_DEBUG=1` 时 `DEBUG`（与 GUI `main.py` 一致）；控制台 handler 级别参数保持不变。
 
 ## 测试入口

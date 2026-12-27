@@ -224,3 +224,61 @@ _FIELD_SANITIZERS = {
     'rate_control': _sanitize_rate_control,
     'lookahead': _sanitize_lookahead,
 }
+
+_BOOL_FIELDS = frozenset({
+    'use_gpu', 'stream_copy', 'remove_audio', 'flip_h', 'flip_v',
+})
+_STR_FIELDS = frozenset({'output_dir', 'replace_audio_file'})
+_ROTATIONS = frozenset({0, 90, 180, 270})
+
+
+def sanitize_option_value(name: str, value: object) -> object:
+    """按 ``ConvertOptions`` 字段规则收敛单个字段值（非法 / 空值返回 ``None``）。
+
+    供参数预设导入导出、历史回放等来自 JSON 的外部映射复用：
+
+    * 已有 sanitizer 的数值 / 枚举 / 正则字段沿用 ``ConvertOptions`` 的收敛规则
+      （例如 ``quality='high'`` → ``None``、``quality=23.5`` → ``23``）；
+    * 布尔 / 字符串 / 字符串列表 / 旋转角度只接受明确类型的值，其余丢弃；
+    * 未知字段返回 ``None``。
+    """
+    if name == 'codec':
+        # 旧历史 / 预设把音频编码器也存在 codec 字段（见音频页回放兼容），
+        # 因此这里接受视频或音频编码器；其余规则与 ConvertOptions 一致。
+        if value is None:
+            return None
+        if not isinstance(value, str):
+            logger.warning("无效编码器 %r，已忽略", value)
+            return None
+        text = value.strip()
+        if not text:
+            return None
+        if text not in _VALID_CODECS and text not in _VALID_AUDIO_CODECS:
+            logger.warning("未知编码器 '%s'，已忽略", text)
+            return None
+        return text
+    sanitizer = _FIELD_SANITIZERS.get(name)
+    if sanitizer is not None:
+        return sanitizer(value)
+    if value is None:
+        return None
+    if name in _BOOL_FIELDS:
+        return value if isinstance(value, bool) else None
+    if name in _STR_FIELDS:
+        if not isinstance(value, str):
+            return None
+        text = value.strip()
+        return text or None
+    if name == 'extra_args':
+        if not isinstance(value, (list, tuple)):
+            return None
+        items = [item.strip() for item in value
+                 if isinstance(item, str) and item.strip()]
+        return items or None
+    if name == 'rotate':
+        number = _finite_number(value)
+        if number is None or not number.is_integer():
+            return None
+        rotate = int(number)
+        return rotate if rotate in _ROTATIONS else None
+    return None

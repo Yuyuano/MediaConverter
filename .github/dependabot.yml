@@ -1,6 +1,10 @@
 # Dependabot：自动升级 Python 依赖与 GitHub Actions
 # 注：requirements.txt / requirements-dev.txt 中的直接依赖均为精确版本，
-#     升级 PR 会改动这里，合并前请本地跑一遍测试套件。
+#     升级 PR 会改动这里，但不会更新 requirements.lock（Dependabot 不生成带哈希的锁文件）。
+#     CI 会在安装依赖前运行离线门禁 `python scripts/gen_requirements_lock.py --check-direct`：
+#     只改 requirements*.txt 不改 lock 的 PR 会直接失败；收到 PR 后须在本地跑
+#     `python scripts/gen_requirements_lock.py --prefer-installed` 重新生成并提交
+#     requirements.lock，再跑完整测试套件。
 #     （传递依赖如 PyQt6-Qt6 / rich 不在 Dependabot 视野内，需手动关注。）
 version: 2
 updates:

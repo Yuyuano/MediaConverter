@@ -2,7 +2,8 @@
 
 比 ``ConvertWorker`` 多两件事：
 1. 内嵌字幕轨先抽取成临时 SRT 再烧录（``plan.extract_subtitle``）；
-2. 分段导出时输出是 ``xxx_part_%03d.mp4`` 多个文件，结束后收集结果。
+2. 分段导出时输出是 ``xxx_part_%03d.mp4`` 多个文件，结果只取 converter
+   回传的「本次真正改名产出」列表（不 glob 目录，避免混入上次的旧分段）。
 
 进度的 0-100% 仍由 ``MediaConverter._run_ffmpeg`` 基于源时长估算，取消 /
 超时 / 失败诊断 / 半成品清理与普通转换完全一致。
@@ -50,20 +51,18 @@ class EditExportWorker(MediaWorker):
                     return
 
             check_path = self.plan.produce_check_path
+            segment_paths = []
             success = self.converter.run_command(
                 self.plan.cmd, self.input_file, check_path,
-                progress_duration=self.plan.duration)
+                progress_duration=self.plan.duration,
+                segments_out=segment_paths)
             if success and self.plan.segment_pattern:
-                pattern = self.plan.segment_pattern
-                directory = Path(pattern).parent
-                name_pattern = Path(pattern).name
-                prefix, suffix = name_pattern.split('%03d', 1)
-                files = sorted(
-                    str(path) for path in directory.glob(f'{prefix}*{suffix}'))
+                files = sorted(segment_paths)
                 if files:
                     self.segments_ready.emit(files)
                     output = files[0]
                 else:
+                    # 本次没有产出任何分段（converter 已判失败时这里只是兜底）
                     success = False
             elif success:
                 output = self.plan.output_file

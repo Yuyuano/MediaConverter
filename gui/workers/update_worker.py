@@ -10,6 +10,7 @@ GUI 线程只负责渲染，网络与磁盘 IO 都在这里执行：
 """
 import logging
 import threading
+from pathlib import Path
 from typing import Optional
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -119,7 +120,7 @@ class UpdateDownloadWorker(QThread):
     """后台下载更新包（可取消）。"""
 
     progress = pyqtSignal(int, int)   # 已下载字节, 总字节（未知为 0）
-    downloaded = pyqtSignal(str)      # 本地路径
+    downloaded = pyqtSignal(str, str)  # 本地路径, 整包 SHA256（后台线程计算）
     failed = pyqtSignal(str)          # 失败原因
     cancelled = pyqtSignal()
 
@@ -165,8 +166,15 @@ class UpdateDownloadWorker(QThread):
             logger.error(f"下载更新包未预期异常: {exc}", exc_info=True)
             self._emit_failed(f'下载失败：{exc}')
         else:
+            # 整包 SHA256 在后台线程计算（包常上百 MB），UI 线程只落盘记录，
+            # 避免下载完成时阻塞界面（与 TUI 行为一致）。
+            sha256 = ''
             try:
-                self.downloaded.emit(str(path))
+                sha256 = updater.file_sha256(Path(path))
+            except OSError:
+                logger.warning('计算更新包 SHA256 失败', exc_info=True)
+            try:
+                self.downloaded.emit(str(path), sha256)
             except (RuntimeError, TypeError):
                 pass
 

@@ -29,11 +29,16 @@ PyPI 上游被投毒或依赖漂移时，CI 会无感知地把未经校验的代
     # 只校验仓库里的 requirements.lock 是否与当前解析结果一致（不写文件；需网络）
     python scripts/gen_requirements_lock.py --check
 
+    # 离线校验：requirements 直接依赖 pin 是否都已在锁文件里且版本一致（不联网、不调 pip）
+    python scripts/gen_requirements_lock.py --check-direct
+
     # 生成后再用 pip --require-hashes 预演安装（校验锁文件结构；需网络）
     python scripts/gen_requirements_lock.py --prefer-installed --verify
 
 维护约定：
 - 升级 ``requirements.txt`` / ``requirements-dev.txt`` 后必须重新生成本文件并提交；
+- CI 在安装依赖前运行 ``--check-direct`` 离线门禁，并跑 ``tests/test_review_build.py``
+  的离线一致性用例 —— Dependabot 只改 requirements*.txt 而不更新 lock 会直接失败；
 - CI 用 ``python -m pip install --require-hashes -r requirements.lock`` 安装；
   本地开发仍可 ``pip install -r requirements.txt`` / ``-r requirements-dev.txt``；
 - 锁文件里的哈希来自 PyPI 的 HTTPS 响应（与 pip-tools 相同的信息源）；如需更强保证，
@@ -62,6 +67,10 @@ HTTP_TIMEOUT_SECONDS = 90
 
 _HEX64 = re.compile(r'^[0-9a-f]{64}$')
 _REQ_NAME = re.compile(r'^\s*([A-Za-z0-9][A-Za-z0-9._-]*)')
+_PIN_LINE = re.compile(
+    r'^([A-Za-z0-9][A-Za-z0-9._-]*)\s*==\s*([A-Za-z0-9][A-Za-z0-9._+!-]*)(?:\s*;.*)?$')
+_LOCK_LINE = re.compile(
+    r'^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)(?:\s*;\s*(.*))?$')
 _MARKER_QUOTES = str.maketrans({"'": '"'})
 
 
@@ -122,6 +131,96 @@ def collect_direct_requirements(requirements_file: Path, seen: Optional[Set[Path
         if parsed is not None:
             entries.append(parsed)
     return entries
+
+
+def collect_direct_pins(requirements_file: Path,
+                        seen: Optional[Set[Path]] = None) -> List[Tuple[str, str]]:
+    """收集 requirements 文件（含 ``-r`` 递归）里直接依赖的 ``name==version`` 精确 pin。
+
+    Raises:
+        LockError: 直接依赖没有使用 ``==`` 精确版本（无法与锁文件逐版本比对）
+    """
+    seen = seen or set()
+    path = requirements_file.resolve()
+    if path in seen or not path.is_file():
+        return []
+    seen.add(path)
+    pins: List[Tuple[str, str]] = []
+    for raw in path.read_text(encoding='utf-8').splitlines():
+        text = raw.split('#', 1)[0].strip()
+        if not text:
+            continue
+        if text.startswith(('-r ', '--requirement ')):
+            nested = text.split(maxsplit=1)[1].strip()
+            pins.extend(collect_direct_pins(path.parent / nested, seen))
+            continue
+        if text.startswith('-'):
+            continue
+        match = _PIN_LINE.match(text)
+        if not match:
+            raise LockError(
+                f'{path.name} 的直接依赖必须使用 name==version 精确 pin: {text}')
+        pins.append((match.group(1), match.group(2)))
+    return pins
+
+
+def parse_lock_entries(lock_text: str) -> Dict[str, Tuple[str, str]]:
+    """解析锁文件里的 ``name==version`` 条目。
+
+    Returns:
+        Dict[str, Tuple[str, str]]: {规范化包名: (版本, 环境标记)}
+
+    Raises:
+        LockError: 同一包出现冲突版本
+    """
+    entries: Dict[str, Tuple[str, str]] = {}
+    for raw in lock_text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith('#') or line.startswith('--hash='):
+            continue
+        if line.endswith('\\'):
+            line = line[:-1].strip()
+        match = _LOCK_LINE.match(line)
+        if not match:
+            continue
+        name, version = match.group(1), match.group(2)
+        marker = (match.group(3) or '').strip()
+        key = normalize_name(name)
+        existing = entries.get(key)
+        if existing is not None and existing[0] != version:
+            raise LockError(
+                f'锁文件里 {name} 出现冲突版本: {existing[0]} / {version}')
+        entries[key] = (version, marker)
+    return entries
+
+
+def check_lock_matches_direct_pins(requirements_file: Path, lock_file: Path) -> None:
+    """离线校验锁文件包含每个直接依赖且版本与 requirements 精确 pin 一致。
+
+    不联网、不调用 pip：Dependabot 改了 ``requirements*.txt`` 却没重新生成
+    ``requirements.lock`` 时立即失败，避免「CI 绿但实际装的还是旧版本」。
+
+    Raises:
+        LockError: 锁文件缺失 / 直接依赖未精确 pin / 直接依赖缺失或版本不一致
+    """
+    if not lock_file.is_file():
+        raise LockError(f'锁文件不存在: {lock_file}')
+    pins = collect_direct_pins(requirements_file)
+    if not pins:
+        raise LockError(f'未找到直接依赖: {requirements_file}')
+    entries = parse_lock_entries(lock_file.read_text(encoding='utf-8'))
+    problems: List[str] = []
+    for name, version in pins:
+        entry = entries.get(normalize_name(name))
+        if entry is None:
+            problems.append(f'{name}=={version} 未出现在 {lock_file.name}')
+        elif entry[0] != version:
+            problems.append(f'{name} 声明 {version}，{lock_file.name} 为 {entry[0]}')
+    if problems:
+        raise LockError(
+            'requirements 与锁文件不一致，请运行 '
+            'python scripts/gen_requirements_lock.py --prefer-installed '
+            '重新生成并提交:\n  ' + '\n  '.join(problems))
 
 
 def _pip_env() -> Dict[str, str]:
@@ -411,6 +510,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
                         help='尽量沿用当前环境已安装的传递依赖版本（减少本地/CI 漂移）')
     parser.add_argument('--check', action='store_true',
                         help='只比较生成结果与现有锁文件是否一致（不写文件）')
+    parser.add_argument('--check-direct', action='store_true',
+                        help='离线校验 requirements 直接依赖 pin 与锁文件版本一致（不联网）')
     parser.add_argument('--verify', action='store_true',
                         help='生成后用 pip --require-hashes --dry-run 校验锁文件')
     return parser.parse_args(argv)
@@ -423,6 +524,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if not requirements.is_file():
         print(f'[!] 找不到 requirements 文件: {requirements}')
         return 2
+    if args.check_direct:
+        try:
+            check_lock_matches_direct_pins(requirements, output)
+        except LockError as exc:
+            print(f'[!] {exc}')
+            return 1
+        print(f'[+] {output.name} 与 {requirements.name} 的直接依赖 pin 一致（离线校验）')
+        return 0
     direct = {normalize_name(name) for name, _marker in collect_direct_requirements(requirements)}
     try:
         entries, markers = build_closure(requirements, direct, prefer_installed=args.prefer_installed)

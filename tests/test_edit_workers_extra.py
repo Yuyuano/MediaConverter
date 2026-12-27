@@ -10,6 +10,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(Path(__file__).parent))
 
 from core.converter import MediaConverter  # noqa: E402
+from core.export_plan import ExportPlan  # noqa: E402
+from gui.workers.edit_export_worker import EditExportWorker  # noqa: E402
 from gui.workers.info_worker import InfoWorker  # noqa: E402
 
 
@@ -232,6 +234,81 @@ class TestInfoWorkerStreams(unittest.TestCase):
         worker.info_ready.connect(lambda path, info: ready.append(info))
         worker.run()
         self.assertEqual(ready, [{'valid': True, 'duration': 3.0}])
+
+
+class _SegmentsConverter:
+    """只回传本次改名分段列表的 converter 替身。"""
+
+    def __init__(self, produced):
+        self.ffmpeg_path = '/fake/ffmpeg'
+        self.produced = list(produced)
+        self.received_out = None
+
+    def set_callbacks(self, **_kwargs):
+        pass
+
+    def reset_callbacks(self, owner=None):
+        pass
+
+    def init(self):
+        return True
+
+    def run_command(self, cmd, input_file, output_file,
+                    progress_duration=None, segments_out=None):
+        self.received_out = segments_out
+        if segments_out is not None:
+            segments_out.extend(self.produced)
+        return True
+
+
+class TestEditExportWorkerSegments(unittest.TestCase):
+    """F-004：worker 只使用 converter 回传的本次产物，不再 glob 目录。"""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory(prefix='mediaconverter-export-')
+        self.addCleanup(self._tmp.cleanup)
+        self.dir = Path(self._tmp.name)
+        self.source = self.dir / 'in.mp4'
+        self.source.write_bytes(b'src')
+        self.pattern = str(self.dir / 'out_part_%03d.mp4')
+        self.plan = ExportPlan(
+            cmd=['/fake/ffmpeg', '-y', '-i', str(self.source),
+                 '-f', 'segment', self.pattern],
+            output_file=str(self.dir / 'out_part_000.mp4'),
+            segment_pattern=self.pattern,
+            duration=10.0,
+        )
+
+    def test_segments_ready_ignores_stale_segments_from_previous_run(self):
+        old0 = self.dir / 'out_part_000.mp4'
+        old1 = self.dir / 'out_part_001.mp4'
+        old0.write_bytes(b'OLD0')
+        old1.write_bytes(b'OLD1')
+        produced = [str(old0)]
+        converter = _SegmentsConverter(produced)
+        worker = EditExportWorker(converter, self.plan, str(self.source))
+        segments, done = [], []
+        worker.segments_ready.connect(segments.append)
+        worker.done.connect(lambda ok, path: done.append((ok, path)))
+        worker.run()
+        self.assertEqual(worker.converter.received_out is not None, True,
+                         'run_command 必须收到分段结果输出参数')
+        self.assertEqual(segments, [produced])
+        self.assertEqual(done, [(True, str(old0))])
+        self.assertEqual(old1.read_bytes(), b'OLD1', '旧分段不得被删除或混入结果')
+
+    def test_segments_ready_fails_when_no_segment_produced(self):
+        old0 = self.dir / 'out_part_000.mp4'
+        old0.write_bytes(b'OLD0')
+        converter = _SegmentsConverter([])
+        worker = EditExportWorker(converter, self.plan, str(self.source))
+        segments, done = [], []
+        worker.segments_ready.connect(segments.append)
+        worker.done.connect(lambda ok, path: done.append((ok, path)))
+        worker.run()
+        self.assertEqual(segments, [])
+        self.assertEqual(done, [(False, '')])
+        self.assertEqual(old0.read_bytes(), b'OLD0')
 
 
 if __name__ == '__main__':

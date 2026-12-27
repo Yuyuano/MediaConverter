@@ -662,7 +662,8 @@ class MediaConverter:
                     opts: Optional[ConvertOptions] = None,
                     add_to_history: bool = False,
                     progress_duration: Optional[float] = None,
-                    owner=None) -> bool:
+                    owner=None,
+                    segments_out: Optional[List[str]] = None) -> bool:
         """执行一条由调用方构建的 FFmpeg 命令（剪辑页高级导出用）
 
         复用 ``_run_ffmpeg`` 的进度 / 取消 / 超时 / 失败诊断 / 半成品清理，
@@ -678,10 +679,15 @@ class MediaConverter:
             progress_duration: 真实输出时长（秒）；高级 / 多段导出的输出是
                 选区 span 或多段总时长，用它做进度基准，避免按源全时长估算
             owner: 可选取消作用域（批量队列按 owner 取消时使用）
+            segments_out: 可选输出参数；成功时写入**本次真正改名产出**的分段
+                路径列表（入口先清空，失败保持为空）。调用方必须用它而不是
+                目录 glob —— 上次导出遗留的旧分段不属于本次结果。
 
         Returns:
             bool: 是否成功
         """
+        if segments_out is not None:
+            segments_out.clear()
         if not self.ffmpeg_path:
             self._emit_log('error', 'FFmpeg 未初始化')
             return False
@@ -726,7 +732,8 @@ class MediaConverter:
             return self._run_ffmpeg(
                 cmd, input_file, output_file, Path(output_file).suffix.lower(),
                 opts, add_to_history, gen,
-                progress_duration=progress_duration, owner=owner)
+                progress_duration=progress_duration, owner=owner,
+                segments_out=segments_out)
         finally:
             self._release_output(validated_output)
 
@@ -1317,7 +1324,8 @@ class MediaConverter:
                     gen: Optional[int] = None,
                     failure_sink: Optional[Dict] = None,
                     progress_duration: Optional[float] = None,
-                    owner=None) -> bool:
+                    owner=None,
+                    segments_out: Optional[List[str]] = None) -> bool:
         """执行 FFmpeg 并回收结果。
 
         输出保护（P1 #4）：命令的输出目标会被改写到同目录唯一临时名，成功后再
@@ -1325,7 +1333,12 @@ class MediaConverter:
         已存在的旧输出原样保留。分段 pattern 同样先写临时前缀、成功后改名。
         回调在入口处加锁快照，逐次调用隔离异常；输出行进入 UI / 日志前统一清洗
         控制字符，错误行有界收集。
+
+        ``segments_out`` 传入时，入口先清空，分段成功后只填入本次改名的路径；
+        不会把目录里上次遗留的旧分段计入结果（也不删除它们）。
         """
+        if segments_out is not None:
+            segments_out.clear()
         process = None
         reader_thread = None
         snapshot = None
@@ -1565,6 +1578,8 @@ class MediaConverter:
                             list(tail_lines) + ['No segment output files were created'],
                             False, failure_sink=failure_sink, on_log=emit_log)
                         return False
+                    if segments_out is not None:
+                        segments_out.extend(promoted)
                     self._remove_temp_segments(segment_info)
                 try:
                     size = os.path.getsize(output_file) / 1024 / 1024
