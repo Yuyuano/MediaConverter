@@ -4,6 +4,34 @@ MediaConverter 的版本变更记录。版本号与 `core/constants.py` 的 `APP
 
 > 本文件自 v5.4 起开始记录；更早版本的变更请参考 README 的版本更新摘要。
 
+## v5.7.9（2026-12-27）
+
+独立审计与 backlog 收敛后的修复版本，重点修复输出判定、自检副作用与数据一致性边界，并固化类型/静态检查门禁。
+
+### 数据安全与转换正确性
+
+- **rc=0 空输出必须失败**：FFmpeg 返回码 0 但未生成临时输出或未生成任何分段文件时，不再显示“转换成功”、不写历史、不覆盖旧成品；输出大小读取失败同样判失败。
+- **分段导出只上报本次产物**：`run_command` 新增向后兼容的 `segments_out`，`EditExportWorker` 改用本次真正改名的分段列表，不再用目录 glob 把上次残留分段混入本次结果；失败时列表保持为空。
+- **预设类型收敛**：`options_to_dict` / `ParamPanel.apply_options` 对字段做类型收敛（复用 `core.options.sanitize_option_value`），畸形 JSON 的字符串/浮点不再触发 Qt `TypeError`；空串字段不下发，`0`/`False` 等合法值保留。
+- 旋转角度常量统一在 `core/options.py`，`core/edit.py` 复用；补充合法/非法角度回归。
+
+### 自检与更新
+
+- **GUI/TUI 自检零副作用**：GUI 自检使用 `ThemeManager(isolated=True)` 内存渲染并校验 SVG，不读写 `history/`；TUI 把 `MC_TUI_SMOKE` 门控提前到日志安装与启动清理之前，`MediaConverterTUI(smoke=True)` 不创建转换器/历史/预设/更新状态；自检不再创建或删除用户数据。
+- **GUI 更新包哈希移出 UI 线程**：下载 worker 在后台计算整包 SHA256 并随 `downloaded` 信号回传；GUI/TUI 立即更新时跳过 Python 侧重复哈希，安装前仍由更新器脚本 `Get-FileHash` 复核（保持 fail-closed）。
+- 导出预设提示与历史表格 tooltip 统一转义用户可控文本，避免 Qt AutoText 解析 `<...>` 富文本。
+
+### 平台兼容与依赖
+
+- winget 启动参数统一经 `core/platform_compat.no_window_new_process_group_kwargs()`，业务层不再直接拼 `CREATE_NEW_PROCESS_GROUP`。
+- 开发依赖新增 `mypy==2.5.0`，`requirements.lock` 更新为 27 包 / 342 条哈希；`gen_requirements_lock.py --check-direct` 增加直接依赖清单校验，可拦截“删除直接依赖但未更新 lock”的漂移。
+- `ruff.toml` 启用 `F401/F841` 全仓检查（清理生产 18 处、测试 34 处未使用导入/变量）；CI 的 `lint` job 增加 `mypy`（`core` + 6 个脚本），`release.yml` 测试闸门同样执行 mypy。
+- 文档与工作流同步（`AGENTS.md`、`docs/CONTRIBUTING.md`、`docs/agent-guides/*`）；macOS 发版继续暂停，本版发布 Windows（4 zip + 4 setup）与 Linux（2 tar.gz + AppImage）。
+
+### 测试
+
+- 全量 **2576 个用例通过**（`QT_QPA_PLATFORM=offscreen`，skipped=20），`ruff check .` 与 `mypy` 通过；补充空输出、预设畸形值、分段复用、GUI 更新哈希后台线程、自检零副作用、平台 helper 调用、旋转常量、依赖锁离线校验等回归。
+
 ## v5.7.8（2026-12-25）
 
 全面审查（代码 / 文档 / 仓库卫生 / UI 排版）后的修复版本。
